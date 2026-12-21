@@ -9,14 +9,32 @@ writes `metadata.csv`, an SFZ instrument and a JSON sampler map.
 
 ## Install
 
+Use **Python 3.10 or 3.11**. Python 3.12 and newer won't work: basic-pitch's
+dependencies (an older NumPy and TensorFlow) have no builds for them, so pip
+tries to compile NumPy and fails, e.g. with "Compiler cc cannot compile
+programs". Install into a virtual environment so the pins don't affect other
+projects:
+
 ```bash
-# Python 3.10 or 3.11
+python3.11 -m venv ~/pitch-splitter-env
+source ~/pitch-splitter-env/bin/activate     # Windows: %USERPROFILE%\pitch-splitter-env\Scripts\activate
 pip install basic-pitch soundfile "numpy<2" "setuptools<81" pyloudnorm
+python pitch_splitter.py --help
 ```
 
+Run `source ~/pitch-splitter-env/bin/activate` again in each new terminal
+before using the script.
+
+Getting Python 3.11:
+- **macOS:** the python.org 3.11.9 installer (includes tkinter for dialog
+  mode), or `brew install python@3.11 python-tk@3.11`.
+- **Windows:** the python.org 3.11.9 installer.
+- **Linux:** your distribution's `python3.11` and `python3.11-venv` packages.
+
 `numpy<2` and `setuptools<81` keep basic-pitch's TensorFlow 2.14 and its
-`resampy` dependency working. `pyloudnorm` is used for loudness
-normalization.
+`resampy` dependency working. On macOS with Python 3.11, basic-pitch runs its
+model with Apple's CoreML instead of TensorFlow. `pyloudnorm` is used for
+loudness normalization.
 
 Optional system tools:
 

@@ -6,8 +6,10 @@ By default it keeps the best take of each pitch and applies conservative
 loudness normalization, compression and formant-preserving pitch correction
 (--raw turns all of that off), and writes SFZ/JSON sampler mappings.
 
-Install (use Python 3.10 or 3.11; basic-pitch's TensorFlow pin does not
-support 3.13):
+Install (use Python 3.10 or 3.11; on 3.12+ pip fails trying to compile
+NumPy, because basic-pitch's dependencies have no builds for it):
+    python3.11 -m venv ~/pitch-splitter-env
+    source ~/pitch-splitter-env/bin/activate
     pip install basic-pitch soundfile "numpy<2" "setuptools<81" pyloudnorm
 
 Why the pins: basic-pitch installs TensorFlow 2.14, which crashes on import
