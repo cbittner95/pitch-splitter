@@ -12,32 +12,45 @@ with NumPy 2.x, and its `resampy` dependency still imports `pkg_resources`,
 which setuptools 81+ no longer provides.
 
 (tkinter ships with the python.org installers for macOS and Windows. On
-Debian/Ubuntu Linux you may also need:  sudo apt install python3-tk)
+Debian/Ubuntu Linux you may also need:  sudo apt install python3-tk.
+tkinter is only needed for dialog mode.)
 
 Usage:
-    python pitch_splitter.py
-Pick an input file, then a parent output folder, in the dialogs that open.
+    Dialog mode (needs a display):
+        python pitch_splitter.py
+    Pick an input file, then a parent output folder, in the dialogs that open.
+
+    Command-line mode (no dialogs, no display, no tkinter needed):
+        python pitch_splitter.py INPUT.wav [-o OUTPUT_PARENT_DIR] [options]
+        python pitch_splitter.py INPUT.wav -o out --json   # machine-readable summary
+    See `python pitch_splitter.py --help` for every option.
 """
 
 # ---------------------------------------------------------------------------
-# Configuration: edit these to taste
+# Configuration: edit these to taste (command-line flags override them)
 # ---------------------------------------------------------------------------
 MIN_NOTE_DURATION_S = 0.15  # drop notes shorter than this (seconds)
 MIN_CONFIDENCE = 0.3        # drop notes whose basic-pitch amplitude is below this (0-1)
-PAD_MS = 5.0                # pre-roll before the onset and tail after the offset (ms)
+PRE_ROLL_MS = 5.0           # padding kept before each detected onset (ms)
+TAIL_MS = 5.0               # padding kept after each detected offset (ms)
 FADE_MS = 5.0               # linear fade-in / fade-out length (ms) to prevent clicks
 OUTPUT_SUBTYPE = "PCM_24"   # uncompressed 24-bit PCM WAV
 # ---------------------------------------------------------------------------
 
+import argparse
+import contextlib
 import csv
+import json
+import os
 import sys
 import traceback
 from pathlib import Path
 
 import numpy as np
 import soundfile as sf
-import tkinter as tk
-from tkinter import filedialog, messagebox
+
+# Quiet TensorFlow's startup chatter (set before basic-pitch imports it).
+os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
 
 NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
 AUDIO_FILETYPES = [
@@ -92,7 +105,19 @@ def detect_notes(audio_path: Path):
     return note_events
 
 
-def process(input_path: Path, parent_dir: Path) -> tuple[Path, int, int]:
+def process(
+    input_path: Path,
+    parent_dir: Path,
+    min_duration_s: float = MIN_NOTE_DURATION_S,
+    min_confidence: float = MIN_CONFIDENCE,
+    pre_roll_ms: float = PRE_ROLL_MS,
+    tail_ms: float = TAIL_MS,
+    fade_ms: float = FADE_MS,
+) -> dict:
+    """Detect notes in input_path and write slices to a new folder in parent_dir.
+
+    Returns a summary dict (output folder, counts, settings, and one entry per slice).
+    """
     print(f"Input file:    {input_path}")
 
     # always_2d keeps the shape (frames, channels) for both mono and stereo.
@@ -107,29 +132,31 @@ def process(input_path: Path, parent_dir: Path) -> tuple[Path, int, int]:
     kept = [
         (float(start), float(end), int(pitch), float(amp))
         for start, end, pitch, amp, *_ in note_events
-        if (end - start) >= MIN_NOTE_DURATION_S and amp >= MIN_CONFIDENCE
+        if (end - start) >= min_duration_s and amp >= min_confidence
     ]
     # Sort by pitch, then by time, so slice indices follow the browser order.
     kept.sort(key=lambda n: (n[2], n[0]))
     print(
         f"Notes kept:    {len(kept)} "
-        f"(min duration {MIN_NOTE_DURATION_S}s, min confidence {MIN_CONFIDENCE})"
+        f"(min duration {min_duration_s}s, min confidence {min_confidence})"
     )
 
+    parent_dir.mkdir(parents=True, exist_ok=True)
     out_dir = unique_output_dir(parent_dir, input_path.stem)
-    out_dir.mkdir(parents=True)
+    out_dir.mkdir()
 
-    pad = int(round(PAD_MS / 1000.0 * sr))
-    fade_len = int(round(FADE_MS / 1000.0 * sr))
-    rows = []
+    pre = int(round(pre_roll_ms / 1000.0 * sr))
+    tail = int(round(tail_ms / 1000.0 * sr))
+    fade_len = int(round(fade_ms / 1000.0 * sr))
+    slices = []
 
     for idx, (start_s, end_s, pitch, conf) in enumerate(kept, start=1):
         # NOTE: this slices the ORIGINAL mixed waveform. basic-pitch tells us
         # *when* each note sounds, but it does not separate sources, so any
         # other notes overlapping this time window (chords, bass, drums, reverb
         # tails, ...) will still be audible in the slice.
-        start_frame = max(0, int(round(start_s * sr)) - pad)
-        end_frame = min(total_frames, int(round(end_s * sr)) + pad)
+        start_frame = max(0, int(round(start_s * sr)) - pre)
+        end_frame = min(total_frames, int(round(end_s * sr)) + tail)
         if end_frame <= start_frame:
             continue
 
@@ -143,11 +170,15 @@ def process(input_path: Path, parent_dir: Path) -> tuple[Path, int, int]:
 
         slice_start = start_frame / sr
         slice_end = end_frame / sr
-        rows.append([
-            filename, pitch, name,
-            f"{slice_start:.4f}", f"{slice_end:.4f}",
-            f"{slice_end - slice_start:.4f}", f"{conf:.4f}",
-        ])
+        slices.append({
+            "filename": filename,
+            "midi_note": pitch,
+            "note_name": name,
+            "start_time_s": round(slice_start, 4),
+            "end_time_s": round(slice_end, 4),
+            "duration_s": round(slice_end - slice_start, 4),
+            "confidence": round(conf, 4),
+        })
         print(f"  [{idx:3d}/{len(kept)}] {filename}")
 
     with open(out_dir / "metadata.csv", "w", newline="", encoding="utf-8") as f:
@@ -156,14 +187,131 @@ def process(input_path: Path, parent_dir: Path) -> tuple[Path, int, int]:
             "filename", "midi_note", "note_name",
             "start_time_s", "end_time_s", "duration_s", "confidence",
         ])
-        writer.writerows(rows)
+        for s in slices:
+            writer.writerow([
+                s["filename"], s["midi_note"], s["note_name"],
+                f"{s['start_time_s']:.4f}", f"{s['end_time_s']:.4f}",
+                f"{s['duration_s']:.4f}", f"{s['confidence']:.4f}",
+            ])
 
     print(f"Output folder: {out_dir}")
-    return out_dir, len(note_events), len(rows)
+    return {
+        "input_file": str(input_path),
+        "output_dir": str(out_dir),
+        "metadata_csv": str(out_dir / "metadata.csv"),
+        "sample_rate": sr,
+        "channels": channels,
+        "notes_detected": len(note_events),
+        "notes_kept": len(slices),
+        "settings": {
+            "min_duration_s": min_duration_s,
+            "min_confidence": min_confidence,
+            "pre_roll_ms": pre_roll_ms,
+            "tail_ms": tail_ms,
+            "fade_ms": fade_ms,
+        },
+        "slices": slices,
+    }
 
 
-def main() -> int:
-    root = tk.Tk()
+# ---------------------------------------------------------------------------
+# Command-line mode
+# ---------------------------------------------------------------------------
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Detect notes with basic-pitch and slice an audio file into one "
+            "24-bit WAV per note, named for Ableton (060_C3_001.wav), plus "
+            "metadata.csv. With no INPUT, opens file/folder dialogs instead."
+        ),
+        epilog=(
+            "examples:\n"
+            "  python pitch_splitter.py song.wav -o ./out\n"
+            "  python pitch_splitter.py song.wav -o ./out --min-confidence 0.2 --tail-ms 30\n"
+            "  python pitch_splitter.py song.wav -o ./out --json > result.json\n"
+            "\n"
+            "exit codes: 0 success, 1 processing error, 2 bad arguments.\n"
+            "With --json, progress goes to stderr and stdout holds only one JSON\n"
+            "object: output_dir, notes_detected, notes_kept, settings, slices[]."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "input", nargs="?", type=Path,
+        help="audio file to split (WAV, AIFF, FLAC). Omit to use the dialogs.",
+    )
+    parser.add_argument(
+        "-o", "--output-dir", type=Path, default=None,
+        help="parent folder for the new <input_stem>_slices folder "
+             "(created if missing; default: current directory)",
+    )
+    parser.add_argument("--min-duration", type=float, default=MIN_NOTE_DURATION_S,
+                        metavar="SECONDS",
+                        help=f"drop notes shorter than this (default: {MIN_NOTE_DURATION_S})")
+    parser.add_argument("--min-confidence", type=float, default=MIN_CONFIDENCE,
+                        metavar="0-1",
+                        help=f"drop notes below this amplitude/confidence (default: {MIN_CONFIDENCE})")
+    parser.add_argument("--pre-roll-ms", type=float, default=PRE_ROLL_MS, metavar="MS",
+                        help=f"padding before each onset (default: {PRE_ROLL_MS})")
+    parser.add_argument("--tail-ms", type=float, default=TAIL_MS, metavar="MS",
+                        help=f"padding after each note end (default: {TAIL_MS})")
+    parser.add_argument("--fade-ms", type=float, default=FADE_MS, metavar="MS",
+                        help=f"fade-in/out length to prevent clicks (default: {FADE_MS})")
+    parser.add_argument("--json", action="store_true",
+                        help="print a JSON summary to stdout; progress goes to stderr")
+    return parser
+
+
+def run_cli(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+    if not args.input.is_file():
+        parser.error(f"input file not found: {args.input}")
+    for name in ("min_duration", "pre_roll_ms", "tail_ms", "fade_ms"):
+        if getattr(args, name) < 0:
+            parser.error(f"--{name.replace('_', '-')} must be >= 0")
+
+    output_parent = args.output_dir if args.output_dir is not None else Path.cwd()
+    kwargs = dict(
+        min_duration_s=args.min_duration,
+        min_confidence=args.min_confidence,
+        pre_roll_ms=args.pre_roll_ms,
+        tail_ms=args.tail_ms,
+        fade_ms=args.fade_ms,
+    )
+
+    try:
+        if args.json:
+            # Keep stdout clean for the JSON (basic-pitch prints to stdout too).
+            with contextlib.redirect_stdout(sys.stderr):
+                summary = process(args.input, output_parent, **kwargs)
+            print(json.dumps(summary, indent=2))
+        else:
+            process(args.input, output_parent, **kwargs)
+    except Exception as exc:
+        traceback.print_exc()
+        if args.json:
+            print(json.dumps({"error": f"{type(exc).__name__}: {exc}"}))
+        return 1
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Dialog mode
+# ---------------------------------------------------------------------------
+def run_dialogs() -> int:
+    try:
+        import tkinter as tk
+        from tkinter import filedialog, messagebox
+        root = tk.Tk()
+    except Exception as exc:  # no tkinter installed, or no display available
+        print(
+            f"Cannot open dialogs ({type(exc).__name__}: {exc}).\n"
+            "Run in command-line mode instead, e.g.:\n"
+            "    python pitch_splitter.py INPUT.wav -o OUTPUT_DIR\n"
+            "See --help for all options.",
+            file=sys.stderr,
+        )
+        return 2
+
     root.withdraw()  # hide the empty main window; only the dialogs show
     root.attributes("-topmost", True)  # bring the dialogs to the front
     root.update()
@@ -186,7 +334,7 @@ def main() -> int:
             return 0
 
         try:
-            out_dir, detected, written = process(Path(input_file), Path(output_parent))
+            summary = process(Path(input_file), Path(output_parent))
         except Exception as exc:  # report any failure in a dialog too
             traceback.print_exc()
             messagebox.showerror(
@@ -196,12 +344,21 @@ def main() -> int:
 
         messagebox.showinfo(
             "Pitch Splitter: done",
-            f"Detected {detected} notes, wrote {written} slices to:\n\n{out_dir}",
+            f"Detected {summary['notes_detected']} notes, wrote "
+            f"{summary['notes_kept']} slices to:\n\n{summary['output_dir']}",
             parent=root,
         )
         return 0
     finally:
         root.destroy()
+
+
+def main(argv=None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.input is None:
+        return run_dialogs()
+    return run_cli(args, parser)
 
 
 if __name__ == "__main__":
