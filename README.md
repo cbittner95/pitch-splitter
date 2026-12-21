@@ -2,12 +2,28 @@
 
 Detects polyphonic notes in an audio clip with [basic-pitch](https://github.com/spotify/basic-pitch)
 and slices the clip into one 24-bit WAV per note, named for Ableton's browser
-(`060_C3_001.wav`, MIDI 60 = C3), plus a `metadata.csv`.
+(`060_C3_001.wav`, MIDI 60 = C3). It can keep only the best takes of each
+note, normalize, compress and pitch-correct the slices, and writes
+`metadata.csv`, an SFZ instrument and a JSON sampler map.
+
+## Install
 
 ```bash
 # Python 3.10 or 3.11
-pip install basic-pitch soundfile "numpy<2" "setuptools<81"
+pip install basic-pitch soundfile "numpy<2" "setuptools<81" pyloudnorm
 ```
+
+`numpy<2` and `setuptools<81` keep basic-pitch's TensorFlow 2.14 and its
+`resampy` dependency working. `pyloudnorm` is only needed for
+`--normalize-lufs`.
+
+Optional system tools:
+
+| Tool | Needed for | macOS | Debian/Ubuntu |
+| --- | --- | --- | --- |
+| ffmpeg | M4A/AAC, Opus, WMA, video files, and anything else soundfile can't read | `brew install ffmpeg` | `sudo apt install ffmpeg` |
+| Rubber Band CLI | `--pitch-correct` | `brew install rubberband` | `sudo apt install rubberband-cli` |
+| tkinter | dialog mode only | included with python.org Python | `sudo apt install python3-tk` |
 
 ## Dialog mode
 
@@ -15,16 +31,20 @@ pip install basic-pitch soundfile "numpy<2" "setuptools<81"
 python pitch_splitter.py
 ```
 
-Pick an input file (WAV/AIFF/FLAC), then a parent output folder. Needs a
-display and tkinter.
+Pick an input file, then a parent output folder. Uses the defaults at the top
+of the script. Needs a display and tkinter.
 
 ## Command-line mode (no display needed; for scripts and AI agents)
 
 ```bash
-python pitch_splitter.py INPUT.wav -o OUTPUT_PARENT_DIR [options]
-python pitch_splitter.py song.wav -o ./out --min-confidence 0.2 --tail-ms 30
+python pitch_splitter.py INPUT -o OUTPUT_PARENT_DIR [options]
+python pitch_splitter.py song.mp3 -o ./out --min-confidence 0.2 --tail-ms 30
+python pitch_splitter.py keys.m4a -o ./out --takes-per-pitch 2 \
+    --normalize-lufs -18 --compress --pitch-correct
 python pitch_splitter.py song.wav -o ./out --json > result.json
 ```
+
+### Detection and slicing
 
 | Option | Default | Meaning |
 | --- | --- | --- |
@@ -33,21 +53,87 @@ python pitch_splitter.py song.wav -o ./out --json > result.json
 | `--min-confidence` | 0.3 | Drop notes below this amplitude/confidence (0–1) |
 | `--pre-roll-ms` | 5 | Padding before each note onset |
 | `--tail-ms` | 5 | Padding after each note end |
-| `--fade-ms` | 5 | Fade-in/out length to prevent clicks |
+| `--fade-ms` | 5 | Fade-in/out length to prevent clicks (applied last) |
+
+### Take selection (per pitch, before any processing)
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--takes-per-pitch N` | 0 (keep all) | Keep only the N best takes of each pitch. Extra kept takes become round robins. |
+| `--rank-by` | `score` | `score`, `rms`, `peak`, `confidence` or `duration` |
+
+Every take is ranked within its pitch even when all are kept (`take_rank` in
+the metadata). `score` is a weighted mix of confidence (0.4), RMS (0.3),
+duration (0.2) and peak (0.1), each divided by the best value among takes of
+the same pitch. The weights are `SCORE_WEIGHTS` at the top of the script.
+
+### Processing (all off by default)
+
+Order: loudness normalization → compression → pitch correction → peak
+ceiling → fades.
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--normalize-lufs LUFS` | off | Normalize each slice to this integrated loudness, e.g. `-18`. Slices shorter than 400 ms are measured with a shortened gating block. |
+| `--compress` | off | Compress each slice (peak detector, channels linked) |
+| `--comp-threshold-db` | -20 | Threshold |
+| `--comp-ratio` | 3 | Ratio (≥ 1) |
+| `--comp-attack-ms` | 5 | Attack |
+| `--comp-release-ms` | 60 | Release |
+| `--comp-makeup-db` | auto | Gain after compression. Auto restores each slice's loudness from before compression, so a normalization target still holds. |
+| `--pitch-correct` | off | Snap each slice to the nearest semitone with Rubber Band, preserving formants |
+| `--pitch-tolerance-cents` | 3 | Leave slices this close to the semitone untouched |
+| `--peak-ceiling-db` | -1 | When any processing is on, lower slices whose peak exceeds this |
+
+Pitch correction measures each slice's detuning with librosa's pYIN, using
+only readings within ±50 cents of the detected note, then shifts by the
+opposite amount. Slices with no stable reading are left unchanged (empty
+`pitch_offset_cents`). Because slices come from a mix, overlapping notes can
+make the reading less precise.
+
+### Sampler export and JSON output
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--zone-mode` | `spread` | `spread`: zones fill the keys between root notes and reach 12 semitones beyond the lowest and highest. `root`: each zone is only its root key. |
 | `--json` | off | Print one JSON object to stdout (progress goes to stderr) |
 
-The JSON has `output_dir`, `metadata_csv`, `notes_detected`, `notes_kept`,
-`settings` and a `slices` list (filename, MIDI note, note name, start/end
-time, duration, confidence). On failure it is `{"error": "..."}`.
+The JSON has `output_dir`, `decoder`, `metadata_csv`, `sfz`, `sampler_map`,
+`notes_detected`, `notes_passed_filters`, `notes_kept`, `settings` and a
+`slices` list. On failure it is `{"error": "..."}`.
 
-Exit codes: `0` success, `1` processing error, `2` bad arguments (or dialog
-mode requested with no display/tkinter).
+Exit codes: `0` success, `1` processing error, `2` bad arguments, a missing
+tool for a requested feature, or dialog mode with no display/tkinter.
 
 ## Output
 
-Slices go in `<input_stem>_slices` (or `_slices_2`, `_slices_3`, ... if that
-exists); nothing is overwritten. Defaults are constants at the top of the
-script; command-line flags override them for one run.
+A new `<input_stem>_slices` folder (or `_slices_2`, `_slices_3`, ...; nothing
+is overwritten) containing:
+
+- **`NNN_Note_III.wav`**: 24-bit PCM WAVs at the input's sample rate and
+  channel count, sorted by pitch, then time.
+- **`metadata.csv`**: the original seven columns (`filename`, `midi_note`,
+  `note_name`, `start_time_s`, `end_time_s`, `duration_s`, `confidence`)
+  followed by `take_rank`, `takes_at_pitch`, `score`, `rms_db`, `peak_db`
+  and, when that processing step ran, `lufs_before`, `gain_db`,
+  `comp_max_gr_db`, `comp_makeup_db`, `pitch_offset_cents`,
+  `pitch_shift_cents` and `peak_limit_db`.
+- **`<input_stem>.sfz`**: one `<group>` per root note with `lokey`/`hikey`/
+  `pitch_keycenter`. Several takes of a note become round robins
+  (`seq_length`/`seq_position`, best take first). Opens in SFZ players and
+  samplers that import SFZ.
+- **`sampler_map.json`**: the same zones and round-robin groups as plain
+  JSON, for other samplers or scripts.
+
+With no processing flags, the WAVs are identical to earlier versions of the
+script.
+
+Input formats: WAV, AIFF and FLAC (plus MP3/OGG where libsndfile supports them)
+are read directly. Anything else is decoded once by ffmpeg to a temporary
+32-bit float WAV at its original sample rate and channel count.
 
 Slices come from the original mixed waveform, so notes that overlap a slice's
 time window (other chord tones, etc.) remain audible in it.
+
+Not implemented yet: batch processing of multiple files, a noise gate, and
+key/scale detection.

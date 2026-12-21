@@ -1,19 +1,24 @@
 #!/usr/bin/env python3
 """
 pitch_splitter.py - Detect polyphonic notes in an audio clip with basic-pitch
-and slice the clip into one 24-bit WAV sample per note, named for Ableton.
+and slice the clip into one 24-bit WAV sample per note, named for Ableton,
+with optional best-take selection, loudness normalization, compression,
+formant-preserving pitch correction, and SFZ/JSON sampler mappings.
 
 Install (use Python 3.10 or 3.11; basic-pitch's TensorFlow pin does not
 support 3.13):
-    pip install basic-pitch soundfile "numpy<2" "setuptools<81"
+    pip install basic-pitch soundfile "numpy<2" "setuptools<81" pyloudnorm
 
 Why the pins: basic-pitch installs TensorFlow 2.14, which crashes on import
 with NumPy 2.x, and its `resampy` dependency still imports `pkg_resources`,
 which setuptools 81+ no longer provides.
 
-(tkinter ships with the python.org installers for macOS and Windows. On
-Debian/Ubuntu Linux you may also need:  sudo apt install python3-tk.
-tkinter is only needed for dialog mode.)
+Optional system tools:
+  - ffmpeg: reads formats soundfile can't (M4A/AAC, Opus, WMA, video files...).
+      macOS: brew install ffmpeg   Debian/Ubuntu: sudo apt install ffmpeg
+  - Rubber Band CLI: needed for --pitch-correct.
+      macOS: brew install rubberband   Debian/Ubuntu: sudo apt install rubberband-cli
+  - tkinter: needed only for dialog mode (Debian/Ubuntu: sudo apt install python3-tk).
 
 Usage:
     Dialog mode (needs a display):
@@ -21,9 +26,13 @@ Usage:
     Pick an input file, then a parent output folder, in the dialogs that open.
 
     Command-line mode (no dialogs, no display, no tkinter needed):
-        python pitch_splitter.py INPUT.wav [-o OUTPUT_PARENT_DIR] [options]
-        python pitch_splitter.py INPUT.wav -o out --json   # machine-readable summary
+        python pitch_splitter.py INPUT [-o OUTPUT_PARENT_DIR] [options]
+        python pitch_splitter.py INPUT -o out --json   # machine-readable summary
     See `python pitch_splitter.py --help` for every option.
+
+Pipeline: decode -> detect notes -> filter -> slice -> rank/select takes per
+pitch -> normalize -> compress -> pitch-correct -> peak ceiling -> fades ->
+write WAVs, metadata.csv, <stem>.sfz and sampler_map.json.
 """
 
 # ---------------------------------------------------------------------------
@@ -35,15 +44,44 @@ PRE_ROLL_MS = 5.0           # padding kept before each detected onset (ms)
 TAIL_MS = 5.0               # padding kept after each detected offset (ms)
 FADE_MS = 5.0               # linear fade-in / fade-out length (ms) to prevent clicks
 OUTPUT_SUBTYPE = "PCM_24"   # uncompressed 24-bit PCM WAV
+
+# Take selection (per MIDI pitch)
+TAKES_PER_PITCH = 0         # keep the N best takes of each pitch; 0 = keep all
+RANK_BY = "score"           # score | rms | peak | confidence | duration
+# Weights of the composite "score". Each metric is first divided by the best
+# value among takes of the same pitch, so it lies in 0-1.
+SCORE_WEIGHTS = {"confidence": 0.4, "rms": 0.3, "duration": 0.2, "peak": 0.1}
+
+# Processing (all off by default, so output matches the unprocessed slices)
+NORMALIZE_LUFS = None       # e.g. -18.0 to normalize each slice's loudness; None = off
+COMPRESS = False
+COMP_THRESHOLD_DB = -20.0
+COMP_RATIO = 3.0
+COMP_ATTACK_MS = 5.0
+COMP_RELEASE_MS = 60.0
+COMP_MAKEUP_DB = None       # dB added after compression; None = auto (restore pre-compression loudness)
+PITCH_CORRECT = False       # snap slices to the nearest semitone (formant-preserving)
+PITCH_TOLERANCE_CENTS = 3.0 # leave slices this close to the semitone untouched
+PEAK_CEILING_DB = -1.0      # sample-peak limit applied after any processing (dBFS)
+
+# Sampler mapping
+ZONE_MODE = "spread"        # spread: fill key gaps between roots; root: one key per root
+ZONE_EDGE_SEMITONES = 12    # in spread mode, how far the lowest/highest zones extend
 # ---------------------------------------------------------------------------
 
 import argparse
 import contextlib
 import csv
+import importlib.util
 import json
+import math
 import os
+import shutil
+import subprocess
 import sys
+import tempfile
 import traceback
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 import numpy as np
@@ -54,14 +92,64 @@ os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
 
 NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
 AUDIO_FILETYPES = [
-    ("Audio files", "*.wav *.WAV *.aif *.aiff *.AIF *.AIFF *.flac *.FLAC"),
-    ("WAV", "*.wav *.WAV"),
-    ("AIFF", "*.aif *.aiff *.AIF *.AIFF"),
-    ("FLAC", "*.flac *.FLAC"),
+    ("Audio files", "*.wav *.aif *.aiff *.flac *.mp3 *.ogg *.oga *.opus "
+                    "*.m4a *.aac *.wma *.mp4 *.WAV *.AIF *.AIFF *.FLAC *.MP3 *.M4A"),
+    ("WAV / AIFF / FLAC", "*.wav *.aif *.aiff *.flac *.WAV *.AIF *.AIFF *.FLAC"),
+    ("MP3 / OGG / Opus", "*.mp3 *.ogg *.oga *.opus *.MP3 *.OGG"),
+    ("M4A / AAC / MP4", "*.m4a *.aac *.mp4 *.M4A *.AAC *.MP4"),
     ("All files", "*.*"),
 ]
+RANK_METRICS = ("score", "rms", "peak", "confidence", "duration")
 
 
+@dataclass
+class Settings:
+    """All tunable options for one run (defaults come from the constants above)."""
+    min_duration_s: float = MIN_NOTE_DURATION_S
+    min_confidence: float = MIN_CONFIDENCE
+    pre_roll_ms: float = PRE_ROLL_MS
+    tail_ms: float = TAIL_MS
+    fade_ms: float = FADE_MS
+    takes_per_pitch: int = TAKES_PER_PITCH
+    rank_by: str = RANK_BY
+    normalize_lufs: float | None = NORMALIZE_LUFS
+    compress: bool = COMPRESS
+    comp_threshold_db: float = COMP_THRESHOLD_DB
+    comp_ratio: float = COMP_RATIO
+    comp_attack_ms: float = COMP_ATTACK_MS
+    comp_release_ms: float = COMP_RELEASE_MS
+    comp_makeup_db: float | None = COMP_MAKEUP_DB
+    pitch_correct: bool = PITCH_CORRECT
+    pitch_tolerance_cents: float = PITCH_TOLERANCE_CENTS
+    peak_ceiling_db: float = PEAK_CEILING_DB
+    zone_mode: str = ZONE_MODE
+
+    @property
+    def any_processing(self) -> bool:
+        return self.normalize_lufs is not None or self.compress or self.pitch_correct
+
+
+@dataclass
+class Take:
+    """One sliced note: its source position, raw audio, ranking and processing info."""
+    pitch: int
+    note_name: str
+    confidence: float
+    start_frame: int
+    end_frame: int
+    audio: np.ndarray = field(repr=False)  # (frames, channels) float32
+    rms_db: float = 0.0
+    peak_db: float = 0.0
+    score: float = 0.0
+    take_rank: int = 0        # 1 = best take of this pitch
+    takes_at_pitch: int = 0   # candidates of this pitch before selection
+    filename: str = ""
+    processing: dict = field(default_factory=dict)
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
 def midi_to_ableton_name(midi: int) -> str:
     """MIDI note number -> Ableton-style name, where MIDI 60 = C3 (sharps only)."""
     octave = midi // 12 - 2
@@ -76,6 +164,18 @@ def unique_output_dir(parent: Path, stem: str) -> Path:
         candidate = parent / f"{stem}_slices_{n}"
         n += 1
     return candidate
+
+
+def to_db(x: float) -> float:
+    return 20.0 * math.log10(x) if x > 0 else -math.inf
+
+
+def peak_of(x: np.ndarray) -> float:
+    return float(np.max(np.abs(x))) if x.size else 0.0
+
+
+def rms_of(x: np.ndarray) -> float:
+    return float(np.sqrt(np.mean(np.square(x, dtype=np.float64)))) if x.size else 0.0
 
 
 def apply_fades(segment: np.ndarray, fade_len: int) -> np.ndarray:
@@ -93,6 +193,42 @@ def apply_fades(segment: np.ndarray, fade_len: int) -> np.ndarray:
     return segment
 
 
+# ---------------------------------------------------------------------------
+# 1. Input decoding
+# ---------------------------------------------------------------------------
+def load_audio(input_path: Path, tmp_dir: Path):
+    """Read input_path as float32 (frames, channels) at its own sample rate.
+
+    soundfile handles WAV/AIFF/FLAC (and MP3/OGG with libsndfile >= 1.1).
+    Anything else is decoded once by ffmpeg to a temporary 32-bit float WAV,
+    which is then used for both note detection and slicing.
+    Returns (audio, sample_rate, analysis_path, decoder_name).
+    """
+    try:
+        audio, sr = sf.read(str(input_path), dtype="float32", always_2d=True)
+        return audio, sr, input_path, "soundfile"
+    except Exception as sf_exc:
+        ffmpeg = shutil.which("ffmpeg")
+        if ffmpeg is None:
+            raise RuntimeError(
+                f"soundfile cannot read {input_path.name} ({sf_exc}) and ffmpeg "
+                "was not found on PATH. Install ffmpeg to read this format."
+            ) from sf_exc
+
+    decoded = tmp_dir / "decoded.wav"
+    cmd = [ffmpeg, "-nostdin", "-v", "error", "-y", "-i", str(input_path),
+           "-map", "0:a:0", "-vn", "-c:a", "pcm_f32le", str(decoded)]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode != 0:
+        raise RuntimeError(f"ffmpeg could not decode {input_path.name}: "
+                           f"{result.stderr.strip() or 'unknown error'}")
+    audio, sr = sf.read(str(decoded), dtype="float32", always_2d=True)
+    return audio, sr, decoded, "ffmpeg"
+
+
+# ---------------------------------------------------------------------------
+# 2. Note detection
+# ---------------------------------------------------------------------------
 def detect_notes(audio_path: Path):
     """Run basic-pitch and return its note events.
 
@@ -105,52 +241,289 @@ def detect_notes(audio_path: Path):
     return note_events
 
 
-def process(
-    input_path: Path,
-    parent_dir: Path,
-    min_duration_s: float = MIN_NOTE_DURATION_S,
-    min_confidence: float = MIN_CONFIDENCE,
-    pre_roll_ms: float = PRE_ROLL_MS,
-    tail_ms: float = TAIL_MS,
-    fade_ms: float = FADE_MS,
-) -> dict:
+# ---------------------------------------------------------------------------
+# 3. Selection and ranking (runs on raw slices, before any processing)
+# ---------------------------------------------------------------------------
+def rank_and_select(takes: list[Take], rank_by: str, takes_per_pitch: int) -> list[Take]:
+    """Score takes within each pitch, set take_rank, and keep the best N per pitch."""
+    groups: dict[int, list[Take]] = {}
+    for t in takes:
+        groups.setdefault(t.pitch, []).append(t)
+
+    kept = []
+    for group in groups.values():
+        metrics = {
+            "confidence": [t.confidence for t in group],
+            "rms": [10 ** (t.rms_db / 20) if t.rms_db > -math.inf else 0.0 for t in group],
+            "peak": [10 ** (t.peak_db / 20) if t.peak_db > -math.inf else 0.0 for t in group],
+            "duration": [float(t.end_frame - t.start_frame) for t in group],
+        }
+        # Divide by the best value in the group so every metric lies in 0-1.
+        rel = {k: [v / max(vals) if max(vals) > 0 else 0.0 for v in vals]
+               for k, vals in metrics.items()}
+        for i, t in enumerate(group):
+            if rank_by == "score":
+                t.score = sum(w * rel[k][i] for k, w in SCORE_WEIGHTS.items())
+            else:
+                t.score = rel[rank_by][i]
+        group.sort(key=lambda t: (-t.score, t.start_frame))
+        for rank, t in enumerate(group, start=1):
+            t.take_rank = rank
+            t.takes_at_pitch = len(group)
+        kept.extend(group if takes_per_pitch <= 0 else group[:takes_per_pitch])
+    return kept
+
+
+# ---------------------------------------------------------------------------
+# 4. Per-slice processing
+# ---------------------------------------------------------------------------
+def measure_lufs(x: np.ndarray, sr: int) -> float:
+    """Integrated loudness (ITU-R BS.1770 via pyloudnorm).
+
+    The standard 400 ms gating block is shortened for slices shorter than that,
+    so short notes still get a K-weighted loudness estimate.
+    """
+    import pyloudnorm
+
+    block = min(0.400, x.shape[0] / sr)
+    if block <= 0:
+        return -math.inf
+    return float(pyloudnorm.Meter(sr, block_size=block).integrated_loudness(x))
+
+
+def loudness_db(x: np.ndarray, sr: int) -> float:
+    """LUFS if pyloudnorm is installed, otherwise RMS in dBFS."""
+    if importlib.util.find_spec("pyloudnorm") is not None:
+        return measure_lufs(x, sr)
+    return to_db(rms_of(x))
+
+
+def normalize_loudness(x: np.ndarray, sr: int, target_lufs: float, info: dict) -> np.ndarray:
+    lufs = measure_lufs(x, sr)
+    info["lufs_before"] = round(lufs, 2) if math.isfinite(lufs) else None
+    if not math.isfinite(lufs):
+        info["gain_db"] = 0.0  # silent slice: nothing to normalize
+        return x
+    gain_db = target_lufs - lufs
+    info["gain_db"] = round(gain_db, 2)
+    return (x * 10 ** (gain_db / 20)).astype(np.float32)
+
+
+def compress(x: np.ndarray, sr: int, s: Settings, info: dict) -> np.ndarray:
+    """Feed-forward peak compressor with linked channels and attack/release smoothing.
+
+    Gain reduction is computed on 1 ms blocks and interpolated back to samples.
+    """
+    n = x.shape[0]
+    hop = max(1, int(sr * 0.001))
+    n_blocks = -(-n // hop)
+    env = np.max(np.abs(x), axis=1)
+    env = np.pad(env, (0, n_blocks * hop - n)).reshape(n_blocks, hop).max(axis=1)
+    level_db = 20 * np.log10(np.maximum(env, 1e-9))
+    over = np.maximum(level_db - s.comp_threshold_db, 0.0)
+    target_gr = over * (1.0 - 1.0 / s.comp_ratio)
+
+    a_att = math.exp(-hop / (sr * max(s.comp_attack_ms, 1e-3) / 1000))
+    a_rel = math.exp(-hop / (sr * max(s.comp_release_ms, 1e-3) / 1000))
+    gr = np.empty(n_blocks)
+    g = 0.0
+    for i, t in enumerate(target_gr):
+        coef = a_att if t > g else a_rel
+        g = coef * g + (1.0 - coef) * t
+        gr[i] = g
+
+    centers = np.arange(n_blocks) * hop + hop / 2
+    gain = 10 ** (-np.interp(np.arange(n), centers, gr) / 20)
+    y = x * gain[:, np.newaxis]
+    makeup = s.comp_makeup_db
+    if makeup is None:  # auto: bring loudness back to where it was before compression
+        before, after = loudness_db(x, sr), loudness_db(y, sr)
+        makeup = before - after if math.isfinite(before) and math.isfinite(after) else 0.0
+    info["comp_max_gr_db"] = round(float(gr.max()) if n_blocks else 0.0, 2)
+    info["comp_makeup_db"] = round(makeup, 2)
+    return (y * 10 ** (makeup / 20)).astype(np.float32)
+
+
+def estimate_offset_cents(x: np.ndarray, sr: int, midi: int) -> float | None:
+    """Median detuning (cents) of the slice from its MIDI note, via librosa's pYIN.
+
+    pYIN searches +/-2 semitones around the detected note (real notes drift and
+    wobble, so a tighter search misses them), and only frames within +/-50 cents
+    of the note are used. That keeps other notes in the mixed slice, and
+    overtones basic-pitch reported as notes, from steering the estimate.
+    Returns None when fewer than 3 frames qualify.
+    """
+    import librosa
+
+    fmin = float(librosa.midi_to_hz(midi - 2))
+    fmax = float(librosa.midi_to_hz(midi + 2))
+    # About four periods of the lowest searched pitch per analysis frame.
+    frame_length = max(2048, 1 << math.ceil(math.log2(4 * sr / fmin)))
+    mono = x.mean(axis=1)
+    if mono.shape[0] < frame_length // 2:
+        return None
+    resolution, hop = 0.01, frame_length // 4  # 1-cent bins
+    # pyin's default transition limit spans more bins than this window holds;
+    # allow at most 1 semitone of movement per frame instead.
+    max_rate = sr / (12 * hop)  # octaves per second
+    f0, voiced, _ = librosa.pyin(mono, fmin=fmin, fmax=fmax, sr=sr,
+                                 frame_length=frame_length, hop_length=hop,
+                                 resolution=resolution, max_transition_rate=max_rate)
+    cents = 1200 * np.log2(f0[voiced & np.isfinite(f0)] / librosa.midi_to_hz(midi))
+    cents = cents[np.abs(cents) < 50]
+    if cents.size < 3:
+        return None
+    return float(np.median(cents))
+
+
+def rubberband_shift(x: np.ndarray, sr: int, semitones: float) -> np.ndarray:
+    """Formant-preserving pitch shift with the Rubber Band CLI (the engine
+    pyrubberband wraps), using 32-bit float temp files to keep full resolution."""
+    exe = shutil.which("rubberband")
+    with tempfile.TemporaryDirectory() as td:
+        src, dst = Path(td, "in.wav"), Path(td, "out.wav")
+        sf.write(str(src), x, sr, subtype="FLOAT")
+        for engine in (["--fine"], []):  # --fine (R3) needs Rubber Band 3.x
+            cmd = [exe, "-q", *engine, "--formant", f"--pitch={semitones:.6f}",
+                   str(src), str(dst)]
+            result = subprocess.run(cmd, capture_output=True, text=True)
+            if result.returncode == 0:
+                break
+        else:
+            raise RuntimeError(f"rubberband failed: {result.stderr.strip()}")
+        y, _ = sf.read(str(dst), dtype="float32", always_2d=True)
+    n = x.shape[0]
+    if y.shape[0] >= n:
+        return y[:n]
+    return np.pad(y, ((0, n - y.shape[0]), (0, 0)))
+
+
+def pitch_correct(x: np.ndarray, sr: int, midi: int, s: Settings, info: dict) -> np.ndarray:
+    offset = estimate_offset_cents(x, sr, midi)
+    info["pitch_offset_cents"] = round(offset, 1) if offset is not None else None
+    if offset is None or abs(offset) < s.pitch_tolerance_cents:
+        info["pitch_shift_cents"] = 0.0
+        return x
+    info["pitch_shift_cents"] = round(-offset, 1)
+    return rubberband_shift(x, sr, -offset / 100.0)
+
+
+def process_take(take: Take, sr: int, s: Settings) -> np.ndarray:
+    """Normalize -> compress -> pitch-correct -> peak ceiling -> fades."""
+    x, info = take.audio, take.processing
+    if s.normalize_lufs is not None:
+        x = normalize_loudness(x, sr, s.normalize_lufs, info)
+    if s.compress:
+        x = compress(x, sr, s, info)
+    if s.pitch_correct:
+        x = pitch_correct(x, sr, take.pitch, s, info)
+    if s.any_processing:
+        ceiling = 10 ** (s.peak_ceiling_db / 20)
+        peak = peak_of(x)
+        info["peak_limit_db"] = 0.0
+        if peak > ceiling:
+            info["peak_limit_db"] = round(to_db(ceiling / peak), 2)
+            x = x * (ceiling / peak)
+    return apply_fades(x, int(round(s.fade_ms / 1000.0 * sr)))
+
+
+# ---------------------------------------------------------------------------
+# 5. Sampler exports
+# ---------------------------------------------------------------------------
+def key_zones(roots: list[int], mode: str) -> dict[int, tuple[int, int]]:
+    """Map each root note to a (lokey, hikey) range."""
+    roots = sorted(set(roots))
+    if mode == "root":
+        return {r: (r, r) for r in roots}
+    zones = {}
+    for i, r in enumerate(roots):
+        lo = (roots[i - 1] + r) // 2 + 1 if i > 0 else max(0, r - ZONE_EDGE_SEMITONES)
+        hi = (r + roots[i + 1]) // 2 if i < len(roots) - 1 else min(127, r + ZONE_EDGE_SEMITONES)
+        zones[r] = (lo, hi)
+    return zones
+
+
+def write_sampler_files(out_dir: Path, stem: str, takes: list[Take], sr: int,
+                        mode: str, source: str) -> tuple[Path, Path]:
+    """Write <stem>.sfz and sampler_map.json. Takes of one pitch form a
+    round-robin group, ordered best take first."""
+    by_pitch: dict[int, list[Take]] = {}
+    for t in sorted(takes, key=lambda t: (t.pitch, t.take_rank)):
+        by_pitch.setdefault(t.pitch, []).append(t)
+    zones = key_zones(list(by_pitch), mode)
+
+    lines = [
+        f"// Generated by pitch_splitter.py from {source}",
+        "// One <group> per root note; multiple takes of a note are round robins",
+        "// (seq_length / seq_position), best take first.",
+        "<control>",
+        "default_path=./",
+        "<global>",
+        "ampeg_release=0.05",
+    ]
+    zone_list = []
+    for pitch, group in by_pitch.items():
+        lo, hi = zones[pitch]
+        header = f"<group> lokey={lo} hikey={hi} pitch_keycenter={pitch}"
+        if len(group) > 1:
+            header += f" seq_length={len(group)}"
+        lines += ["", f"// {midi_to_ableton_name(pitch)}", header]
+        rr = []
+        for pos, t in enumerate(group, start=1):
+            region = f"<region> sample={t.filename}"
+            if len(group) > 1:
+                region += f" seq_position={pos}"
+            lines.append(region)
+            rr.append({"sample": t.filename, "seq_position": pos,
+                       "take_rank": t.take_rank, "score": round(t.score, 4),
+                       "confidence": round(t.confidence, 4)})
+        zone_list.append({"root_note": pitch, "root_name": midi_to_ableton_name(pitch),
+                          "lokey": lo, "hikey": hi, "round_robin_count": len(group),
+                          "round_robin": rr})
+
+    sfz_path = out_dir / f"{stem}.sfz"
+    sfz_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    map_path = out_dir / "sampler_map.json"
+    map_path.write_text(json.dumps({
+        "source": source, "sample_rate": sr, "zone_mode": mode,
+        "note_naming": "Ableton (MIDI 60 = C3)", "zones": zone_list,
+    }, indent=2) + "\n", encoding="utf-8")
+    return sfz_path, map_path
+
+
+# ---------------------------------------------------------------------------
+# Pipeline
+# ---------------------------------------------------------------------------
+def process(input_path: Path, parent_dir: Path, settings: Settings | None = None) -> dict:
     """Detect notes in input_path and write slices to a new folder in parent_dir.
 
     Returns a summary dict (output folder, counts, settings, and one entry per slice).
     """
+    s = settings or Settings()
     print(f"Input file:    {input_path}")
 
-    # always_2d keeps the shape (frames, channels) for both mono and stereo.
-    audio, sr = sf.read(str(input_path), dtype="float32", always_2d=True)
-    total_frames, channels = audio.shape
-    print(f"Audio:         {sr} Hz, {channels} channel(s), {total_frames / sr:.2f} s")
+    with tempfile.TemporaryDirectory() as td:
+        audio, sr, analysis_path, decoder = load_audio(input_path, Path(td))
+        total_frames, channels = audio.shape
+        print(f"Audio:         {sr} Hz, {channels} channel(s), "
+              f"{total_frames / sr:.2f} s (decoded with {decoder})")
 
-    print("Running basic-pitch note detection (this can take a moment)...")
-    note_events = detect_notes(input_path)
+        print("Running basic-pitch note detection (this can take a moment)...")
+        note_events = detect_notes(analysis_path)
     print(f"Notes detected: {len(note_events)}")
 
-    kept = [
+    candidates = [
         (float(start), float(end), int(pitch), float(amp))
         for start, end, pitch, amp, *_ in note_events
-        if (end - start) >= min_duration_s and amp >= min_confidence
+        if (end - start) >= s.min_duration_s and amp >= s.min_confidence
     ]
-    # Sort by pitch, then by time, so slice indices follow the browser order.
-    kept.sort(key=lambda n: (n[2], n[0]))
-    print(
-        f"Notes kept:    {len(kept)} "
-        f"(min duration {min_duration_s}s, min confidence {min_confidence})"
-    )
+    print(f"Notes kept:    {len(candidates)} "
+          f"(min duration {s.min_duration_s}s, min confidence {s.min_confidence})")
 
-    parent_dir.mkdir(parents=True, exist_ok=True)
-    out_dir = unique_output_dir(parent_dir, input_path.stem)
-    out_dir.mkdir()
-
-    pre = int(round(pre_roll_ms / 1000.0 * sr))
-    tail = int(round(tail_ms / 1000.0 * sr))
-    fade_len = int(round(fade_ms / 1000.0 * sr))
-    slices = []
-
-    for idx, (start_s, end_s, pitch, conf) in enumerate(kept, start=1):
+    pre = int(round(s.pre_roll_ms / 1000.0 * sr))
+    tail = int(round(s.tail_ms / 1000.0 * sr))
+    takes = []
+    for start_s, end_s, pitch, conf in candidates:
         # NOTE: this slices the ORIGINAL mixed waveform. basic-pitch tells us
         # *when* each note sounds, but it does not separate sources, so any
         # other notes overlapping this time window (chords, bass, drums, reverb
@@ -159,59 +532,89 @@ def process(
         end_frame = min(total_frames, int(round(end_s * sr)) + tail)
         if end_frame <= start_frame:
             continue
+        seg = audio[start_frame:end_frame]
+        takes.append(Take(pitch, midi_to_ableton_name(pitch), conf, start_frame,
+                          end_frame, seg, rms_db=to_db(rms_of(seg)), peak_db=to_db(peak_of(seg))))
 
-        segment = apply_fades(audio[start_frame:end_frame], fade_len)
+    takes = rank_and_select(takes, s.rank_by, s.takes_per_pitch)
+    if s.takes_per_pitch > 0:
+        print(f"Takes kept:    {len(takes)} (best {s.takes_per_pitch} per pitch, "
+              f"ranked by {s.rank_by})")
+    # Sort by pitch, then by time, so slice indices follow the browser order.
+    takes.sort(key=lambda t: (t.pitch, t.start_frame))
+
+    parent_dir.mkdir(parents=True, exist_ok=True)
+    out_dir = unique_output_dir(parent_dir, input_path.stem)
+    out_dir.mkdir()
+
+    slices = []
+    for idx, t in enumerate(takes, start=1):
+        t.filename = f"{t.pitch:03d}_{t.note_name}_{idx:03d}.wav"
+        segment = process_take(t, sr, s)
         if channels == 1:
             segment = segment[:, 0]  # write mono files as mono
+        sf.write(str(out_dir / t.filename), segment, sr, subtype=OUTPUT_SUBTYPE)
 
-        name = midi_to_ableton_name(pitch)
-        filename = f"{pitch:03d}_{name}_{idx:03d}.wav"
-        sf.write(str(out_dir / filename), segment, sr, subtype=OUTPUT_SUBTYPE)
-
-        slice_start = start_frame / sr
-        slice_end = end_frame / sr
+        slice_start, slice_end = t.start_frame / sr, t.end_frame / sr
         slices.append({
-            "filename": filename,
-            "midi_note": pitch,
-            "note_name": name,
+            "filename": t.filename,
+            "midi_note": t.pitch,
+            "note_name": t.note_name,
             "start_time_s": round(slice_start, 4),
             "end_time_s": round(slice_end, 4),
             "duration_s": round(slice_end - slice_start, 4),
-            "confidence": round(conf, 4),
+            "confidence": round(t.confidence, 4),
+            "take_rank": t.take_rank,
+            "takes_at_pitch": t.takes_at_pitch,
+            "score": round(t.score, 4),
+            "rms_db": round(t.rms_db, 2) if math.isfinite(t.rms_db) else None,
+            "peak_db": round(t.peak_db, 2) if math.isfinite(t.peak_db) else None,
+            **t.processing,
         })
-        print(f"  [{idx:3d}/{len(kept)}] {filename}")
+        print(f"  [{idx:3d}/{len(takes)}] {t.filename}")
 
-    with open(out_dir / "metadata.csv", "w", newline="", encoding="utf-8") as f:
-        writer = csv.writer(f)
-        writer.writerow([
-            "filename", "midi_note", "note_name",
-            "start_time_s", "end_time_s", "duration_s", "confidence",
-        ])
-        for s in slices:
-            writer.writerow([
-                s["filename"], s["midi_note"], s["note_name"],
-                f"{s['start_time_s']:.4f}", f"{s['end_time_s']:.4f}",
-                f"{s['duration_s']:.4f}", f"{s['confidence']:.4f}",
-            ])
+    write_metadata_csv(out_dir / "metadata.csv", slices)
+    sfz_path, map_path = write_sampler_files(out_dir, input_path.stem, takes, sr,
+                                             s.zone_mode, input_path.name)
 
     print(f"Output folder: {out_dir}")
     return {
         "input_file": str(input_path),
+        "decoder": decoder,
         "output_dir": str(out_dir),
         "metadata_csv": str(out_dir / "metadata.csv"),
+        "sfz": str(sfz_path),
+        "sampler_map": str(map_path),
         "sample_rate": sr,
         "channels": channels,
         "notes_detected": len(note_events),
+        "notes_passed_filters": len(candidates),
         "notes_kept": len(slices),
-        "settings": {
-            "min_duration_s": min_duration_s,
-            "min_confidence": min_confidence,
-            "pre_roll_ms": pre_roll_ms,
-            "tail_ms": tail_ms,
-            "fade_ms": fade_ms,
-        },
+        "settings": asdict(s),
         "slices": slices,
     }
+
+
+CSV_COLUMNS = [
+    "filename", "midi_note", "note_name", "start_time_s", "end_time_s", "duration_s",
+    "confidence", "take_rank", "takes_at_pitch", "score", "rms_db", "peak_db",
+    "lufs_before", "gain_db", "comp_max_gr_db", "comp_makeup_db", "pitch_offset_cents",
+    "pitch_shift_cents", "peak_limit_db",
+]
+
+
+def write_metadata_csv(path: Path, slices: list[dict]) -> None:
+    """The first seven columns are the original ones; processing columns are
+    left empty when that step was off."""
+    fixed4 = {"start_time_s", "end_time_s", "duration_s", "confidence", "score"}
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(CSV_COLUMNS)
+        for row in slices:
+            writer.writerow([
+                f"{row[c]:.4f}" if c in fixed4 else ("" if row.get(c) is None else row[c])
+                for c in CSV_COLUMNS
+            ])
 
 
 # ---------------------------------------------------------------------------
@@ -222,70 +625,138 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "Detect notes with basic-pitch and slice an audio file into one "
             "24-bit WAV per note, named for Ableton (060_C3_001.wav), plus "
-            "metadata.csv. With no INPUT, opens file/folder dialogs instead."
+            "metadata.csv, an SFZ instrument and sampler_map.json. "
+            "With no INPUT, opens file/folder dialogs instead."
         ),
         epilog=(
             "examples:\n"
             "  python pitch_splitter.py song.wav -o ./out\n"
-            "  python pitch_splitter.py song.wav -o ./out --min-confidence 0.2 --tail-ms 30\n"
+            "  python pitch_splitter.py song.mp3 -o ./out --min-confidence 0.2 --tail-ms 30\n"
+            "  python pitch_splitter.py keys.m4a -o ./out --takes-per-pitch 2 \\\n"
+            "      --normalize-lufs -18 --compress --pitch-correct\n"
             "  python pitch_splitter.py song.wav -o ./out --json > result.json\n"
             "\n"
-            "exit codes: 0 success, 1 processing error, 2 bad arguments.\n"
+            "exit codes: 0 success, 1 processing error, 2 bad arguments or missing tool.\n"
             "With --json, progress goes to stderr and stdout holds only one JSON\n"
-            "object: output_dir, notes_detected, notes_kept, settings, slices[]."
+            "object: output_dir, sfz, sampler_map, notes_detected, notes_kept,\n"
+            "settings, slices[]."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
         "input", nargs="?", type=Path,
-        help="audio file to split (WAV, AIFF, FLAC). Omit to use the dialogs.",
+        help="audio file to split (WAV, AIFF, FLAC; MP3, OGG, M4A and more via "
+             "ffmpeg). Omit to use the dialogs.",
     )
     parser.add_argument(
         "-o", "--output-dir", type=Path, default=None,
         help="parent folder for the new <input_stem>_slices folder "
              "(created if missing; default: current directory)",
     )
-    parser.add_argument("--min-duration", type=float, default=MIN_NOTE_DURATION_S,
-                        metavar="SECONDS",
-                        help=f"drop notes shorter than this (default: {MIN_NOTE_DURATION_S})")
-    parser.add_argument("--min-confidence", type=float, default=MIN_CONFIDENCE,
-                        metavar="0-1",
-                        help=f"drop notes below this amplitude/confidence (default: {MIN_CONFIDENCE})")
-    parser.add_argument("--pre-roll-ms", type=float, default=PRE_ROLL_MS, metavar="MS",
-                        help=f"padding before each onset (default: {PRE_ROLL_MS})")
-    parser.add_argument("--tail-ms", type=float, default=TAIL_MS, metavar="MS",
-                        help=f"padding after each note end (default: {TAIL_MS})")
-    parser.add_argument("--fade-ms", type=float, default=FADE_MS, metavar="MS",
-                        help=f"fade-in/out length to prevent clicks (default: {FADE_MS})")
+
+    g = parser.add_argument_group("detection and slicing")
+    g.add_argument("--min-duration", type=float, default=MIN_NOTE_DURATION_S,
+                   metavar="SECONDS",
+                   help=f"drop notes shorter than this (default: {MIN_NOTE_DURATION_S})")
+    g.add_argument("--min-confidence", type=float, default=MIN_CONFIDENCE, metavar="0-1",
+                   help=f"drop notes below this amplitude/confidence (default: {MIN_CONFIDENCE})")
+    g.add_argument("--pre-roll-ms", type=float, default=PRE_ROLL_MS, metavar="MS",
+                   help=f"padding before each onset (default: {PRE_ROLL_MS})")
+    g.add_argument("--tail-ms", type=float, default=TAIL_MS, metavar="MS",
+                   help=f"padding after each note end (default: {TAIL_MS})")
+    g.add_argument("--fade-ms", type=float, default=FADE_MS, metavar="MS",
+                   help=f"fade-in/out length to prevent clicks (default: {FADE_MS})")
+
+    g = parser.add_argument_group("take selection (per pitch, before processing)")
+    g.add_argument("--takes-per-pitch", type=int, default=TAKES_PER_PITCH, metavar="N",
+                   help="keep only the N best takes of each pitch; extra kept takes "
+                        "become round robins (default: 0 = keep all)")
+    g.add_argument("--rank-by", choices=RANK_METRICS, default=RANK_BY,
+                   help="how takes are ranked; 'score' combines confidence, RMS, "
+                        f"duration and peak (default: {RANK_BY})")
+
+    g = parser.add_argument_group("processing (all off by default)")
+    g.add_argument("--normalize-lufs", type=float, default=NORMALIZE_LUFS, metavar="LUFS",
+                   help="normalize each slice's loudness to this level, e.g. -18 "
+                        "(needs pyloudnorm)")
+    g.add_argument("--compress", action="store_true", default=COMPRESS,
+                   help="compress each slice after normalization")
+    g.add_argument("--comp-threshold-db", type=float, default=COMP_THRESHOLD_DB, metavar="DB",
+                   help=f"compressor threshold (default: {COMP_THRESHOLD_DB})")
+    g.add_argument("--comp-ratio", type=float, default=COMP_RATIO, metavar="RATIO",
+                   help=f"compressor ratio, >= 1 (default: {COMP_RATIO})")
+    g.add_argument("--comp-attack-ms", type=float, default=COMP_ATTACK_MS, metavar="MS",
+                   help=f"compressor attack (default: {COMP_ATTACK_MS})")
+    g.add_argument("--comp-release-ms", type=float, default=COMP_RELEASE_MS, metavar="MS",
+                   help=f"compressor release (default: {COMP_RELEASE_MS})")
+    g.add_argument("--comp-makeup-db", type=float, default=COMP_MAKEUP_DB, metavar="DB",
+                   help="gain added after compression (default: auto, which restores "
+                        "each slice's loudness from before compression)")
+    g.add_argument("--pitch-correct", action="store_true", default=PITCH_CORRECT,
+                   help="snap each slice to the nearest semitone with Rubber Band, "
+                        "preserving formants (needs the rubberband CLI)")
+    g.add_argument("--pitch-tolerance-cents", type=float, default=PITCH_TOLERANCE_CENTS,
+                   metavar="CENTS",
+                   help=f"skip correction when within this many cents (default: {PITCH_TOLERANCE_CENTS})")
+    g.add_argument("--peak-ceiling-db", type=float, default=PEAK_CEILING_DB, metavar="DB",
+                   help="lower processed slices whose peak exceeds this dBFS "
+                        f"(default: {PEAK_CEILING_DB}; only when processing is on)")
+
+    g = parser.add_argument_group("sampler export")
+    g.add_argument("--zone-mode", choices=("spread", "root"), default=ZONE_MODE,
+                   help="spread: zones fill the keys between root notes; root: each "
+                        f"zone is only its root key (default: {ZONE_MODE})")
+
     parser.add_argument("--json", action="store_true",
                         help="print a JSON summary to stdout; progress goes to stderr")
     return parser
 
 
+def settings_from_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Settings:
+    for name in ("min_duration", "pre_roll_ms", "tail_ms", "fade_ms",
+                 "comp_attack_ms", "comp_release_ms", "pitch_tolerance_cents",
+                 "takes_per_pitch"):
+        if getattr(args, name) < 0:
+            parser.error(f"--{name.replace('_', '-')} must be >= 0")
+    if args.comp_ratio < 1:
+        parser.error("--comp-ratio must be >= 1")
+    if args.normalize_lufs is not None and args.normalize_lufs > 0:
+        parser.error("--normalize-lufs must be <= 0")
+    if args.peak_ceiling_db > 0:
+        parser.error("--peak-ceiling-db must be <= 0")
+    if args.normalize_lufs is not None and importlib.util.find_spec("pyloudnorm") is None:
+        parser.error("--normalize-lufs needs pyloudnorm: pip install pyloudnorm")
+    if args.pitch_correct and shutil.which("rubberband") is None:
+        parser.error("--pitch-correct needs the Rubber Band CLI on PATH "
+                     "(brew install rubberband / sudo apt install rubberband-cli)")
+
+    return Settings(
+        min_duration_s=args.min_duration, min_confidence=args.min_confidence,
+        pre_roll_ms=args.pre_roll_ms, tail_ms=args.tail_ms, fade_ms=args.fade_ms,
+        takes_per_pitch=args.takes_per_pitch, rank_by=args.rank_by,
+        normalize_lufs=args.normalize_lufs, compress=args.compress,
+        comp_threshold_db=args.comp_threshold_db, comp_ratio=args.comp_ratio,
+        comp_attack_ms=args.comp_attack_ms, comp_release_ms=args.comp_release_ms,
+        comp_makeup_db=args.comp_makeup_db, pitch_correct=args.pitch_correct,
+        pitch_tolerance_cents=args.pitch_tolerance_cents,
+        peak_ceiling_db=args.peak_ceiling_db, zone_mode=args.zone_mode,
+    )
+
+
 def run_cli(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     if not args.input.is_file():
         parser.error(f"input file not found: {args.input}")
-    for name in ("min_duration", "pre_roll_ms", "tail_ms", "fade_ms"):
-        if getattr(args, name) < 0:
-            parser.error(f"--{name.replace('_', '-')} must be >= 0")
-
+    settings = settings_from_args(args, parser)
     output_parent = args.output_dir if args.output_dir is not None else Path.cwd()
-    kwargs = dict(
-        min_duration_s=args.min_duration,
-        min_confidence=args.min_confidence,
-        pre_roll_ms=args.pre_roll_ms,
-        tail_ms=args.tail_ms,
-        fade_ms=args.fade_ms,
-    )
 
     try:
         if args.json:
             # Keep stdout clean for the JSON (basic-pitch prints to stdout too).
             with contextlib.redirect_stdout(sys.stderr):
-                summary = process(args.input, output_parent, **kwargs)
+                summary = process(args.input, output_parent, settings)
             print(json.dumps(summary, indent=2))
         else:
-            process(args.input, output_parent, **kwargs)
+            process(args.input, output_parent, settings)
     except Exception as exc:
         traceback.print_exc()
         if args.json:
@@ -295,7 +766,7 @@ def run_cli(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
 
 
 # ---------------------------------------------------------------------------
-# Dialog mode
+# Dialog mode (uses the default settings from the top of the file)
 # ---------------------------------------------------------------------------
 def run_dialogs() -> int:
     try:
