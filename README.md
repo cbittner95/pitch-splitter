@@ -2,9 +2,10 @@
 
 Detects polyphonic notes in an audio clip with [basic-pitch](https://github.com/spotify/basic-pitch)
 and slices the clip into one 24-bit WAV per note, named for Ableton's browser
-(`060_C3_001.wav`, MIDI 60 = C3). It can keep only the best takes of each
-note, normalize, compress and pitch-correct the slices, and writes
-`metadata.csv`, an SFZ instrument and a JSON sampler map.
+(`060_C3_001.wav`, MIDI 60 = C3). By default it keeps the best take of each
+pitch and applies conservative loudness normalization, compression and
+formant-preserving pitch correction (`--raw` turns all of that off). It also
+writes `metadata.csv`, an SFZ instrument and a JSON sampler map.
 
 ## Install
 
@@ -14,8 +15,8 @@ pip install basic-pitch soundfile "numpy<2" "setuptools<81" pyloudnorm
 ```
 
 `numpy<2` and `setuptools<81` keep basic-pitch's TensorFlow 2.14 and its
-`resampy` dependency working. `pyloudnorm` is only needed for
-`--normalize-lufs`.
+`resampy` dependency working. `pyloudnorm` is used for loudness
+normalization.
 
 Optional system tools:
 
@@ -24,6 +25,11 @@ Optional system tools:
 | ffmpeg | M4A/AAC, Opus, WMA, video files, and anything else soundfile can't read | `brew install ffmpeg` | `sudo apt install ffmpeg` |
 | Rubber Band CLI | `--pitch-correct` | `brew install rubberband` | `sudo apt install rubberband-cli` |
 | tkinter | dialog mode only | included with python.org Python | `sudo apt install python3-tk` |
+
+If pyloudnorm or Rubber Band is missing, the default normalization or pitch
+correction is skipped with a warning and the rest of the run goes ahead.
+Asking for that step with a flag (`--normalize-lufs`, `--pitch-correct`)
+exits with an error instead.
 
 ## Dialog mode
 
@@ -39,8 +45,8 @@ of the script. Needs a display and tkinter.
 ```bash
 python pitch_splitter.py INPUT -o OUTPUT_PARENT_DIR [options]
 python pitch_splitter.py song.mp3 -o ./out --min-confidence 0.2 --tail-ms 30
-python pitch_splitter.py keys.m4a -o ./out --takes-per-pitch 2 \
-    --normalize-lufs -18 --compress --pitch-correct
+python pitch_splitter.py keys.m4a -o ./out --takes-per-pitch 3 --no-pitch-correct
+python pitch_splitter.py song.wav -o ./out --raw   # every take, no processing
 python pitch_splitter.py song.wav -o ./out --json > result.json
 ```
 
@@ -59,7 +65,7 @@ python pitch_splitter.py song.wav -o ./out --json > result.json
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `--takes-per-pitch N` | 0 (keep all) | Keep only the N best takes of each pitch. Extra kept takes become round robins. |
+| `--takes-per-pitch N` | 1 (0 with `--raw`) | Keep only the N best takes of each pitch; 0 keeps all. Extra kept takes become round robins. |
 | `--rank-by` | `score` | `score`, `rms`, `peak`, `confidence` or `duration` |
 
 Every take is ranked within its pitch even when all are kept (`take_rank` in
@@ -67,22 +73,24 @@ the metadata). `score` is a weighted mix of confidence (0.4), RMS (0.3),
 duration (0.2) and peak (0.1), each divided by the best value among takes of
 the same pitch. The weights are `SCORE_WEIGHTS` at the top of the script.
 
-### Processing (all off by default)
+### Processing (on by default, conservative settings)
 
 Order: loudness normalization → compression → pitch correction → peak
 ceiling → fades.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `--normalize-lufs LUFS` | off | Normalize each slice to this integrated loudness, e.g. `-18`. Slices shorter than 400 ms are measured with a shortened gating block. |
-| `--compress` | off | Compress each slice (peak detector, channels linked) |
-| `--comp-threshold-db` | -20 | Threshold |
-| `--comp-ratio` | 3 | Ratio (≥ 1) |
-| `--comp-attack-ms` | 5 | Attack |
-| `--comp-release-ms` | 60 | Release |
+| `--raw` | off | Keep every take and skip normalization, compression and pitch correction: the original unprocessed output. Flags given alongside it still apply (e.g. `--raw --compress`). |
+| `--normalize-lufs LUFS` | -18 | Normalize each slice to this integrated loudness. Slices shorter than 400 ms are measured with a shortened gating block. |
+| `--no-normalize` | | Skip loudness normalization |
+| `--compress` / `--no-compress` | on | Compress each slice (peak detector, channels linked) |
+| `--comp-threshold-db` | -12 | Threshold |
+| `--comp-ratio` | 2 | Ratio (≥ 1) |
+| `--comp-attack-ms` | 10 | Attack (slow enough to let each note's attack through) |
+| `--comp-release-ms` | 100 | Release |
 | `--comp-makeup-db` | auto | Gain after compression. Auto restores each slice's loudness from before compression, so a normalization target still holds. |
-| `--pitch-correct` | off | Snap each slice to the nearest semitone with Rubber Band, preserving formants |
-| `--pitch-tolerance-cents` | 3 | Leave slices this close to the semitone untouched |
+| `--pitch-correct` / `--no-pitch-correct` | on | Snap each slice to the nearest semitone with Rubber Band, preserving formants |
+| `--pitch-tolerance-cents` | 5 | Leave slices this close to the semitone untouched |
 | `--peak-ceiling-db` | -1 | When any processing is on, lower slices whose peak exceeds this |
 
 Pitch correction measures each slice's detuning with librosa's pYIN, using
@@ -99,8 +107,8 @@ make the reading less precise.
 | `--json` | off | Print one JSON object to stdout (progress goes to stderr) |
 
 The JSON has `output_dir`, `decoder`, `metadata_csv`, `sfz`, `sampler_map`,
-`notes_detected`, `notes_passed_filters`, `notes_kept`, `settings` and a
-`slices` list. On failure it is `{"error": "..."}`.
+`notes_detected`, `notes_passed_filters`, `notes_kept`, `settings`,
+`warnings` (steps skipped for a missing tool) and a `slices` list. On failure it is `{"error": "..."}`.
 
 Exit codes: `0` success, `1` processing error, `2` bad arguments, a missing
 tool for a requested feature, or dialog mode with no display/tkinter.
@@ -125,8 +133,7 @@ is overwritten) containing:
 - **`sampler_map.json`**: the same zones and round-robin groups as plain
   JSON, for other samplers or scripts.
 
-With no processing flags, the WAVs are identical to earlier versions of the
-script.
+With `--raw`, the WAVs are identical to the script's original output.
 
 Input formats: WAV, AIFF and FLAC (plus MP3/OGG where libsndfile supports them)
 are read directly. Anything else is decoded once by ffmpeg to a temporary

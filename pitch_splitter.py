@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """
 pitch_splitter.py - Detect polyphonic notes in an audio clip with basic-pitch
-and slice the clip into one 24-bit WAV sample per note, named for Ableton,
-with optional best-take selection, loudness normalization, compression,
-formant-preserving pitch correction, and SFZ/JSON sampler mappings.
+and slice the clip into one 24-bit WAV sample per note, named for Ableton.
+By default it keeps the best take of each pitch and applies conservative
+loudness normalization, compression and formant-preserving pitch correction
+(--raw turns all of that off), and writes SFZ/JSON sampler mappings.
 
 Install (use Python 3.10 or 3.11; basic-pitch's TensorFlow pin does not
 support 3.13):
@@ -13,7 +14,8 @@ Why the pins: basic-pitch installs TensorFlow 2.14, which crashes on import
 with NumPy 2.x, and its `resampy` dependency still imports `pkg_resources`,
 which setuptools 81+ no longer provides.
 
-Optional system tools:
+Optional system tools (if pyloudnorm or Rubber Band is missing, the default
+normalization or pitch correction is skipped with a warning):
   - ffmpeg: reads formats soundfile can't (M4A/AAC, Opus, WMA, video files...).
       macOS: brew install ffmpeg   Debian/Ubuntu: sudo apt install ffmpeg
   - Rubber Band CLI: needed for --pitch-correct.
@@ -46,22 +48,22 @@ FADE_MS = 5.0               # linear fade-in / fade-out length (ms) to prevent c
 OUTPUT_SUBTYPE = "PCM_24"   # uncompressed 24-bit PCM WAV
 
 # Take selection (per MIDI pitch)
-TAKES_PER_PITCH = 0         # keep the N best takes of each pitch; 0 = keep all
+TAKES_PER_PITCH = 1         # keep the N best takes of each pitch; 0 = keep all
 RANK_BY = "score"           # score | rms | peak | confidence | duration
 # Weights of the composite "score". Each metric is first divided by the best
 # value among takes of the same pitch, so it lies in 0-1.
 SCORE_WEIGHTS = {"confidence": 0.4, "rms": 0.3, "duration": 0.2, "peak": 0.1}
 
-# Processing (all off by default, so output matches the unprocessed slices)
-NORMALIZE_LUFS = None       # e.g. -18.0 to normalize each slice's loudness; None = off
-COMPRESS = False
-COMP_THRESHOLD_DB = -20.0
-COMP_RATIO = 3.0
-COMP_ATTACK_MS = 5.0
-COMP_RELEASE_MS = 60.0
+# Processing: on by default with conservative settings (--raw turns it all off)
+NORMALIZE_LUFS = -18.0      # loudness target for each slice; None = off
+COMPRESS = True
+COMP_THRESHOLD_DB = -12.0   # gentle: only peaks above this are reduced
+COMP_RATIO = 2.0
+COMP_ATTACK_MS = 10.0       # slow enough to let each note's attack through
+COMP_RELEASE_MS = 100.0
 COMP_MAKEUP_DB = None       # dB added after compression; None = auto (restore pre-compression loudness)
-PITCH_CORRECT = False       # snap slices to the nearest semitone (formant-preserving)
-PITCH_TOLERANCE_CENTS = 3.0 # leave slices this close to the semitone untouched
+PITCH_CORRECT = True        # snap slices to the nearest semitone (formant-preserving)
+PITCH_TOLERANCE_CENTS = 5.0 # leave slices this close to the semitone untouched
 PEAK_CEILING_DB = -1.0      # sample-peak limit applied after any processing (dBFS)
 
 # Sampler mapping
@@ -193,6 +195,34 @@ def apply_fades(segment: np.ndarray, fade_len: int) -> np.ndarray:
     return segment
 
 
+def drop_unavailable_steps(s: Settings, explicit: set[str] = frozenset()) -> list[str]:
+    """Turn off processing steps whose library or tool is missing.
+
+    A step named in `explicit` (asked for with a flag) raises ToolMissing
+    instead; a step that is only on by default is skipped with a warning.
+    Returns the warnings.
+    """
+    missing = {}
+    if s.normalize_lufs is not None and importlib.util.find_spec("pyloudnorm") is None:
+        missing["normalize"] = ("Loudness normalization", "pyloudnorm is not installed "
+                                "(pip install pyloudnorm)")
+    if s.pitch_correct and shutil.which("rubberband") is None:
+        missing["pitch_correct"] = ("Pitch correction", "the Rubber Band CLI is not on PATH "
+                                    "(brew install rubberband / sudo apt install rubberband-cli)")
+    for step, (label, reason) in missing.items():
+        if step in explicit:
+            raise ToolMissing(f"{label} needs a missing tool: {reason}")
+    if "normalize" in missing:
+        s.normalize_lufs = None
+    if "pitch_correct" in missing:
+        s.pitch_correct = False
+    return [f"{label} skipped: {reason}" for label, reason in missing.values()]
+
+
+class ToolMissing(Exception):
+    pass
+
+
 # ---------------------------------------------------------------------------
 # 1. Input decoding
 # ---------------------------------------------------------------------------
@@ -285,7 +315,9 @@ def measure_lufs(x: np.ndarray, sr: int) -> float:
     """
     import pyloudnorm
 
-    block = min(0.400, x.shape[0] / sr)
+    # One sample shorter than the slice, so float rounding can't make the block
+    # longer than the audio (pyloudnorm rejects that).
+    block = min(0.400, (x.shape[0] - 1) / sr)
     if block <= 0:
         return -math.inf
     return float(pyloudnorm.Meter(sr, block_size=block).integrated_loudness(x))
@@ -632,8 +664,8 @@ def build_parser() -> argparse.ArgumentParser:
             "examples:\n"
             "  python pitch_splitter.py song.wav -o ./out\n"
             "  python pitch_splitter.py song.mp3 -o ./out --min-confidence 0.2 --tail-ms 30\n"
-            "  python pitch_splitter.py keys.m4a -o ./out --takes-per-pitch 2 \\\n"
-            "      --normalize-lufs -18 --compress --pitch-correct\n"
+            "  python pitch_splitter.py keys.m4a -o ./out --takes-per-pitch 3 --no-pitch-correct\n"
+            "  python pitch_splitter.py song.wav -o ./out --raw   # every take, no processing\n"
             "  python pitch_splitter.py song.wav -o ./out --json > result.json\n"
             "\n"
             "exit codes: 0 success, 1 processing error, 2 bad arguments or missing tool.\n"
@@ -668,19 +700,28 @@ def build_parser() -> argparse.ArgumentParser:
                    help=f"fade-in/out length to prevent clicks (default: {FADE_MS})")
 
     g = parser.add_argument_group("take selection (per pitch, before processing)")
-    g.add_argument("--takes-per-pitch", type=int, default=TAKES_PER_PITCH, metavar="N",
+    g.add_argument("--takes-per-pitch", type=int, default=None, metavar="N",
                    help="keep only the N best takes of each pitch; extra kept takes "
-                        "become round robins (default: 0 = keep all)")
+                        f"become round robins; 0 = keep all (default: {TAKES_PER_PITCH}, "
+                        "or 0 with --raw)")
     g.add_argument("--rank-by", choices=RANK_METRICS, default=RANK_BY,
                    help="how takes are ranked; 'score' combines confidence, RMS, "
                         f"duration and peak (default: {RANK_BY})")
 
-    g = parser.add_argument_group("processing (all off by default)")
-    g.add_argument("--normalize-lufs", type=float, default=NORMALIZE_LUFS, metavar="LUFS",
-                   help="normalize each slice's loudness to this level, e.g. -18 "
-                        "(needs pyloudnorm)")
-    g.add_argument("--compress", action="store_true", default=COMPRESS,
-                   help="compress each slice after normalization")
+    g = parser.add_argument_group(
+        "processing (on by default with conservative settings)")
+    g.add_argument("--raw", action="store_true",
+                   help="keep every take and skip normalization, compression and pitch "
+                        "correction (the original unprocessed output); flags given "
+                        "alongside it still apply")
+    g.add_argument("--normalize-lufs", type=float, default=None, metavar="LUFS",
+                   help=f"loudness target for each slice (default: {NORMALIZE_LUFS}; "
+                        "needs pyloudnorm)")
+    g.add_argument("--no-normalize", action="store_true",
+                   help="skip loudness normalization")
+    g.add_argument("--compress", action=argparse.BooleanOptionalAction, default=None,
+                   help=f"compress each slice after normalization (default: "
+                        f"{'on' if COMPRESS else 'off'})")
     g.add_argument("--comp-threshold-db", type=float, default=COMP_THRESHOLD_DB, metavar="DB",
                    help=f"compressor threshold (default: {COMP_THRESHOLD_DB})")
     g.add_argument("--comp-ratio", type=float, default=COMP_RATIO, metavar="RATIO",
@@ -692,9 +733,10 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--comp-makeup-db", type=float, default=COMP_MAKEUP_DB, metavar="DB",
                    help="gain added after compression (default: auto, which restores "
                         "each slice's loudness from before compression)")
-    g.add_argument("--pitch-correct", action="store_true", default=PITCH_CORRECT,
+    g.add_argument("--pitch-correct", action=argparse.BooleanOptionalAction, default=None,
                    help="snap each slice to the nearest semitone with Rubber Band, "
-                        "preserving formants (needs the rubberband CLI)")
+                        "preserving formants; needs the rubberband CLI (default: "
+                        f"{'on' if PITCH_CORRECT else 'off'})")
     g.add_argument("--pitch-tolerance-cents", type=float, default=PITCH_TOLERANCE_CENTS,
                    metavar="CENTS",
                    help=f"skip correction when within this many cents (default: {PITCH_TOLERANCE_CENTS})")
@@ -712,11 +754,13 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def settings_from_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Settings:
+def settings_from_args(args: argparse.Namespace,
+                       parser: argparse.ArgumentParser) -> tuple[Settings, list[str]]:
+    """Build Settings from the flags; returns (settings, warnings)."""
     for name in ("min_duration", "pre_roll_ms", "tail_ms", "fade_ms",
                  "comp_attack_ms", "comp_release_ms", "pitch_tolerance_cents",
                  "takes_per_pitch"):
-        if getattr(args, name) < 0:
+        if (getattr(args, name) or 0) < 0:
             parser.error(f"--{name.replace('_', '-')} must be >= 0")
     if args.comp_ratio < 1:
         parser.error("--comp-ratio must be >= 1")
@@ -724,36 +768,55 @@ def settings_from_args(args: argparse.Namespace, parser: argparse.ArgumentParser
         parser.error("--normalize-lufs must be <= 0")
     if args.peak_ceiling_db > 0:
         parser.error("--peak-ceiling-db must be <= 0")
-    if args.normalize_lufs is not None and importlib.util.find_spec("pyloudnorm") is None:
-        parser.error("--normalize-lufs needs pyloudnorm: pip install pyloudnorm")
-    if args.pitch_correct and shutil.which("rubberband") is None:
-        parser.error("--pitch-correct needs the Rubber Band CLI on PATH "
-                     "(brew install rubberband / sudo apt install rubberband-cli)")
+    if args.no_normalize and args.normalize_lufs is not None:
+        parser.error("--no-normalize and --normalize-lufs can't be used together")
 
-    return Settings(
+    def pick(value, default):  # a flag given on the command line wins over --raw
+        return value if value is not None else default
+
+    if args.no_normalize:
+        normalize = None
+    else:
+        normalize = pick(args.normalize_lufs, None if args.raw else NORMALIZE_LUFS)
+    settings = Settings(
         min_duration_s=args.min_duration, min_confidence=args.min_confidence,
         pre_roll_ms=args.pre_roll_ms, tail_ms=args.tail_ms, fade_ms=args.fade_ms,
-        takes_per_pitch=args.takes_per_pitch, rank_by=args.rank_by,
-        normalize_lufs=args.normalize_lufs, compress=args.compress,
+        takes_per_pitch=pick(args.takes_per_pitch, 0 if args.raw else TAKES_PER_PITCH),
+        rank_by=args.rank_by, normalize_lufs=normalize,
+        compress=pick(args.compress, False if args.raw else COMPRESS),
         comp_threshold_db=args.comp_threshold_db, comp_ratio=args.comp_ratio,
         comp_attack_ms=args.comp_attack_ms, comp_release_ms=args.comp_release_ms,
-        comp_makeup_db=args.comp_makeup_db, pitch_correct=args.pitch_correct,
+        comp_makeup_db=args.comp_makeup_db,
+        pitch_correct=pick(args.pitch_correct, False if args.raw else PITCH_CORRECT),
         pitch_tolerance_cents=args.pitch_tolerance_cents,
         peak_ceiling_db=args.peak_ceiling_db, zone_mode=args.zone_mode,
     )
+    explicit = set()
+    if args.normalize_lufs is not None:
+        explicit.add("normalize")
+    if args.pitch_correct:
+        explicit.add("pitch_correct")
+    try:
+        warnings = drop_unavailable_steps(settings, explicit)
+    except ToolMissing as exc:
+        parser.error(str(exc))
+    return settings, warnings
 
 
 def run_cli(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     if not args.input.is_file():
         parser.error(f"input file not found: {args.input}")
-    settings = settings_from_args(args, parser)
+    settings, warnings = settings_from_args(args, parser)
     output_parent = args.output_dir if args.output_dir is not None else Path.cwd()
+    for w in warnings:
+        print(f"Warning: {w}", file=sys.stderr)
 
     try:
         if args.json:
             # Keep stdout clean for the JSON (basic-pitch prints to stdout too).
             with contextlib.redirect_stdout(sys.stderr):
                 summary = process(args.input, output_parent, settings)
+            summary["warnings"] = warnings
             print(json.dumps(summary, indent=2))
         else:
             process(args.input, output_parent, settings)
@@ -804,8 +867,12 @@ def run_dialogs() -> int:
             print("No output folder chosen. Exiting.")
             return 0
 
+        settings = Settings()
+        warnings = drop_unavailable_steps(settings)
+        for w in warnings:
+            print(f"Warning: {w}", file=sys.stderr)
         try:
-            summary = process(Path(input_file), Path(output_parent))
+            summary = process(Path(input_file), Path(output_parent), settings)
         except Exception as exc:  # report any failure in a dialog too
             traceback.print_exc()
             messagebox.showerror(
@@ -816,7 +883,8 @@ def run_dialogs() -> int:
         messagebox.showinfo(
             "Pitch Splitter: done",
             f"Detected {summary['notes_detected']} notes, wrote "
-            f"{summary['notes_kept']} slices to:\n\n{summary['output_dir']}",
+            f"{summary['notes_kept']} slices to:\n\n{summary['output_dir']}"
+            + "".join(f"\n\nWarning: {w}" for w in warnings),
             parent=root,
         )
         return 0
