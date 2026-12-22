@@ -26,8 +26,8 @@ Run `source ~/pitch-splitter-env/bin/activate` again in each new terminal
 before using the script.
 
 Getting Python 3.11:
-- **macOS:** the python.org 3.11.9 installer (includes tkinter for dialog
-  mode), or `brew install python@3.11 python-tk@3.11`.
+- **macOS:** the python.org 3.11.9 installer (includes tkinter for the
+  GUI), or `brew install python@3.11 python-tk@3.11`.
 - **Windows:** the python.org 3.11.9 installer.
 - **Linux:** your distribution's `python3.11` and `python3.11-venv` packages.
 
@@ -42,21 +42,37 @@ Optional system tools:
 | --- | --- | --- | --- |
 | ffmpeg | M4A/AAC, Opus, WMA, video files, and anything else soundfile can't read | `brew install ffmpeg` | `sudo apt install ffmpeg` |
 | Rubber Band CLI | `--pitch-correct` | `brew install rubberband` | `sudo apt install rubberband-cli` |
-| tkinter | dialog mode only | included with python.org Python | `sudo apt install python3-tk` |
+| tkinter | the GUI only | included with python.org Python | `sudo apt install python3-tk` |
 
 If pyloudnorm or Rubber Band is missing, the default normalization or pitch
 correction is skipped with a warning and the rest of the run goes ahead.
 Asking for that step with a flag (`--normalize-lufs`, `--pitch-correct`)
 exits with an error instead.
 
-## Dialog mode
+## GUI
 
 ```bash
-python pitch_splitter.py
+python pitch_splitter.py          # or: python pitch_splitter.py --gui [INPUT]
 ```
 
-Pick an input file, then a parent output folder. Uses the defaults at the top
-of the script. Needs a display and tkinter.
+Opens a window (needs a display and tkinter):
+
+- **Files:** choose one or more audio files, or a folder (its audio files are
+  processed, not subfolders). Leave **Output** blank to save next to each
+  input, or choose a folder. Each input gets its own `<name>_slices` folder.
+- **Slicing:** Best take only, minimum duration (ms), minimum confidence,
+  padding before/after (ms), Ableton note names (C3 = MIDI 60).
+- **Processing:** loudness normalization with a LUFS target, gentle
+  compression, and Rubber Band pitch correction after slicing (each slice) or
+  before slicing (whole recording). A step whose tool isn't installed is
+  greyed out.
+- **Export:** `metadata.csv`, `sampler_map.json`, `.sfz` instrument.
+- **Run** processes in the background, so the window stays responsive. The log
+  shows progress, detected pitches and any ffmpeg or Rubber Band warnings.
+  **Open output folder** opens the result when it's done.
+
+The GUI starts from the defaults at the top of the script. Settings it doesn't
+show (compressor details, zone mode, ranking metric) use those defaults.
 
 ## Command-line mode (no display needed; for scripts and AI agents)
 
@@ -84,6 +100,7 @@ python pitch_splitter.py song.wav -o ./out --json > result.json
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `--takes-per-pitch N` | 1 (0 with `--raw`) | Keep only the N best takes of each pitch; 0 keeps all. Extra kept takes become round robins. |
+| `--best-only` | | Export only the single best take of each pitch (same as `--takes-per-pitch 1`). Also applies with `--raw`. |
 | `--rank-by` | `score` | `score`, `rms`, `peak`, `confidence` or `duration` |
 
 Every take is ranked within its pitch even when all are kept (`take_rank` in
@@ -108,7 +125,8 @@ ceiling → fades.
 | `--comp-release-ms` | 100 | Release |
 | `--comp-makeup-db` | auto | Gain after compression. Auto restores each slice's loudness from before compression, so a normalization target still holds. |
 | `--pitch-correct` / `--no-pitch-correct` | on | Snap each slice to the nearest semitone with Rubber Band, preserving formants |
-| `--pitch-tolerance-cents` | 5 | Leave slices this close to the semitone untouched |
+| `--pitch-correct-stage` | `after` | `after`: correct each slice separately. `before`: measure the whole recording's overall tuning (median of all detected notes) and correct it once, then slice. |
+| `--pitch-tolerance-cents` | 5 | Leave slices (or, with `before`, the recording) this close to the semitone untouched |
 | `--peak-ceiling-db` | -1 | When any processing is on, lower slices whose peak exceeds this |
 
 Pitch correction measures each slice's detuning with librosa's pYIN, using
@@ -117,19 +135,25 @@ opposite amount. Slices with no stable reading are left unchanged (empty
 `pitch_offset_cents`). Because slices come from a mix, overlapping notes can
 make the reading less precise.
 
-### Sampler export and JSON output
+### Naming, export and JSON output
 
 | Option | Default | Meaning |
 | --- | --- | --- |
+| `--note-naming` | `ableton` | `ableton`: MIDI 60 = C3. `standard`: MIDI 60 = C4. Affects file names and metadata. |
+| `--no-metadata` | | Don't write `metadata.csv` |
+| `--no-sampler-map` | | Don't write `sampler_map.json` |
+| `--no-sfz` | | Don't write the `.sfz` instrument |
 | `--zone-mode` | `spread` | `spread`: zones fill the keys between root notes and reach 12 semitones beyond the lowest and highest. `root`: each zone is only its root key. |
 | `--json` | off | Print one JSON object to stdout (progress goes to stderr) |
 
 The JSON has `output_dir`, `decoder`, `metadata_csv`, `sfz`, `sampler_map`,
-`notes_detected`, `notes_passed_filters`, `notes_kept`, `settings`,
+`notes_detected`, `notes_passed_filters`, `notes_kept`,
+`global_pitch_offset_cents`/`global_pitch_shift_cents` (with
+`--pitch-correct-stage before`), `settings`,
 `warnings` (steps skipped for a missing tool) and a `slices` list. On failure it is `{"error": "..."}`.
 
 Exit codes: `0` success, `1` processing error, `2` bad arguments, a missing
-tool for a requested feature, or dialog mode with no display/tkinter.
+tool for a requested feature, or the GUI with no display/tkinter.
 
 ## Output
 
@@ -146,8 +170,12 @@ is overwritten) containing:
   `pitch_shift_cents` and `peak_limit_db`.
 - **`<input_stem>.sfz`**: one `<group>` per root note with `lokey`/`hikey`/
   `pitch_keycenter`. Several takes of a note become round robins
-  (`seq_length`/`seq_position`, best take first). Opens in SFZ players and
-  samplers that import SFZ.
+  (`seq_length`/`seq_position`, best take first); with Best take only there
+  is one region per note. Sample paths are bare filenames, so they resolve
+  from the `.sfz` file's own folder: keep the `.sfz` and WAVs together. The
+  file is written in the plainest SFZ form for wide compatibility (sforzando,
+  sfizz, mobile players like SFZ Studio): one setting per line, CRLF line
+  endings, no comments, `<control>` or `default_path`.
 - **`sampler_map.json`**: the same zones and round-robin groups as plain
   JSON, for other samplers or scripts.
 
