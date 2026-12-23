@@ -2,3 +2,9 @@ __pycache__/
 *.pyc
 *_slices/
 *_slices_*/
+.venv/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+build/
+dist/

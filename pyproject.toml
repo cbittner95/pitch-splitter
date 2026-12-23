@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools>=61,<81"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pitch-splitter"
+version = "0.1.0"
+description = "Detect polyphonic notes with basic-pitch and slice audio into Ableton-named WAV samples and SFZ maps."
+readme = "README.md"
+requires-python = ">=3.10"
+# basic-pitch installs TensorFlow 2.14 (Python 3.10/3.11), which crashes with
+# NumPy 2.x, and its resampy dependency requires pkg_resources (setuptools<81).
+dependencies = [
+    "basic-pitch",
+    "librosa",
+    "numpy<2",
+    "pyloudnorm",
+    "setuptools<81",
+    "soundfile",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7",
+    "ruff>=0.4",
+]
+
+[project.scripts]
+pitch-splitter = "pitch_splitter:main"
+
+[tool.setuptools]
+py-modules = ["pitch_splitter"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W"]
+ignore = ["E402"]  # os.environ.setdefault runs before some imports
