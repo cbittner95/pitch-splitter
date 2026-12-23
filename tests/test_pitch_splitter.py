@@ -3,6 +3,7 @@ import importlib.util
 import json
 import math
 import subprocess
+import time
 from pathlib import Path
 
 import numpy as np
@@ -212,13 +213,17 @@ def test_write_sampler_files_and_metadata_csv(tmp_path: Path):
     t2.score = 0.6
     t2.filename = "060_C3_002.wav"
 
-    sfz_path, map_path = ps.write_sampler_files(
-        tmp_path, "demo", [t2, t1], sr, "spread", "demo.wav"
-    )
-    sfz = sfz_path.read_text(encoding="utf-8")
-    assert "lokey=48 hikey=72 pitch_keycenter=60 seq_length=2" in sfz
-    assert "sample=060_C3_001.wav seq_position=1" in sfz
-    assert "sample=060_C3_002.wav seq_position=2" in sfz
+    sfz_path, map_path = tmp_path / "demo.sfz", tmp_path / "sampler_map.json"
+    ps.write_sfz(sfz_path, [t2, t1], "spread")
+    ps.write_sampler_map(map_path, [t2, t1], sr, "spread", "demo.wav")
+    # Plain form: one opcode per line, CRLF, no comments/<control>/default_path
+    assert sfz_path.read_bytes().decode("ascii").split("\r\n") == [
+        "<group>", "lokey=48", "hikey=72", "pitch_keycenter=60", "ampeg_release=0.05",
+        "seq_length=2",
+        "<region>", "sample=060_C3_001.wav", "seq_position=1",
+        "<region>", "sample=060_C3_002.wav", "seq_position=2",
+        "",
+    ]
 
     data = json.loads(map_path.read_text(encoding="utf-8"))
     assert data["version"] == ps.__version__
@@ -463,16 +468,17 @@ def test_velocity_layer_export_and_ampeg_release(tmp_path: Path):
     loud.take_rank = 3
     loud.filename = "060_C3_003.wav"
 
-    sfz_path, map_path = ps.write_sampler_files(
-        tmp_path, "vel", [loud, soft, mid], sr, "root", "vel.wav",
-        export_mode="velocity", ampeg_release_s=0.25,
-    )
-    sfz = sfz_path.read_text(encoding="utf-8")
+    sfz_path, map_path = tmp_path / "vel.sfz", tmp_path / "sampler_map.json"
+    takes = [loud, soft, mid]
+    ps.write_sfz(sfz_path, takes, "root", export_mode="velocity", ampeg_release_s=0.25)
+    ps.write_sampler_map(map_path, takes, sr, "root", "vel.wav",
+                         export_mode="velocity", ampeg_release_s=0.25)
+    sfz = sfz_path.read_text(encoding="utf-8")  # universal newlines: CRLF -> LF
     assert "ampeg_release=0.25" in sfz
     assert "seq_length=" not in sfz
-    assert "sample=060_C3_001.wav lovel=1 hivel=42" in sfz
-    assert "sample=060_C3_002.wav lovel=43 hivel=84" in sfz
-    assert "sample=060_C3_003.wav lovel=85 hivel=127" in sfz
+    assert "sample=060_C3_001.wav\nlovel=1\nhivel=42" in sfz
+    assert "sample=060_C3_002.wav\nlovel=43\nhivel=84" in sfz
+    assert "sample=060_C3_003.wav\nlovel=85\nhivel=127" in sfz
 
     data = json.loads(map_path.read_text(encoding="utf-8"))
     assert data["export_mode"] == "velocity"
@@ -542,3 +548,126 @@ def test_settings_from_args_priority_2_flags(tmp_path: Path):
     with pytest.raises(SystemExit) as exc:
         ps.settings_from_args(bad_args, parser)
     assert exc.value.code == 2
+
+
+def test_note_naming_applies_to_names_and_filters(tmp_path: Path):
+    assert ps.midi_to_note_name(60, "ableton") == "C3"
+    assert ps.midi_to_note_name(60, "standard") == "C4"
+    assert ps.parse_note_name("C4", "standard") == 60
+    assert ps.parse_note_name("C-1", "standard") == 0
+
+    parser = ps.build_parser()
+    args = parser.parse_args(["x.wav", "--raw", "--note-naming", "standard", "--min-note", "C4"])
+    s, _ = ps.settings_from_args(args, parser)
+    assert s.min_note == 60
+
+
+def test_best_only_and_stage_flags():
+    parser = ps.build_parser()
+    s, _ = ps.settings_from_args(parser.parse_args(["x.wav", "--raw", "--best-only"]), parser)
+    assert s.takes_per_pitch == 1
+
+    args = parser.parse_args(["x.wav", "--raw", "--pitch-correct-stage", "before"])
+    s, warnings = ps.settings_from_args(args, parser)
+    assert s.pitch_correct_stage == "before"
+    assert any("pitch-correction options ignored" in w for w in warnings)
+
+    args = parser.parse_args(["x.wav", "--best-only", "--takes-per-pitch", "3"])
+    with pytest.raises(SystemExit) as exc:
+        ps.settings_from_args(args, parser)
+    assert exc.value.code == 2
+
+
+def test_export_toggles_naming_and_log_callback(tmp_path: Path, monkeypatch, capsys):
+    wav_path = tmp_path / "clip.wav"
+    sf.write(str(wav_path), sine(261.63), 44100)
+    monkeypatch.setattr(
+        ps, "detect_notes", lambda _p: [(0.0, 0.4, 60, 0.9, []), (0.0, 0.4, 130, 0.9, [])])
+    s = ps.Settings(
+        normalize_lufs=None, compress=False, pitch_correct=False, note_naming="standard",
+        write_metadata=False, write_sampler_map=False, write_sfz=False,
+    )
+    messages: list[str] = []
+    summary = ps.process(wav_path, tmp_path / "out", s, log=messages.append)
+    assert [p.name for p in Path(summary["output_dir"]).iterdir()] == ["060_C4_001.wav"]
+    assert summary["metadata_csv"] is summary["sfz"] is summary["sampler_map"] is None
+    assert any("Pitches:" in m and "C4" in m for m in messages)
+    assert any("Warning: Skipped 1" in m for m in messages)
+    captured = capsys.readouterr()
+    assert captured.out == captured.err == ""
+
+
+def test_pitch_correct_before_slicing_shifts_recording_once(tmp_path: Path, monkeypatch):
+    wav_path = tmp_path / "clip.wav"
+    sf.write(str(wav_path), sine(261.63, duration_s=1.5), 44100)
+    monkeypatch.setattr(ps, "detect_notes", lambda _p: [
+        (0.0, 0.4, 60, 0.9, []),
+        (0.5, 0.9, 64, 0.9, []),
+        (1.0, 1.4, 67, 0.9, [-3, 3]),  # bent: excluded from the tuning estimate
+    ])
+    offsets = {60: 20.0, 64: 30.0, 67: -45.0}
+    monkeypatch.setattr(ps, "estimate_offset_cents", lambda _x, _sr, midi: offsets[midi])
+    shifts = []
+
+    def fake_shift(x, _sr, semitones, _log=print):
+        shifts.append((x.shape[0], semitones))
+        return x
+
+    monkeypatch.setattr(ps, "rubberband_shift", fake_shift)
+    s = ps.Settings(normalize_lufs=None, compress=False, pitch_correct=True,
+                    pitch_correct_stage="before", skip_bend_cents=100.0)
+    summary = ps.process(wav_path, tmp_path / "out", s)
+    assert shifts == [(66150, pytest.approx(-0.25))]
+    assert summary["global_pitch_offset_cents"] == 25.0
+    assert summary["global_pitch_shift_cents"] == -25.0
+
+    # A dry run never processes audio
+    s.dry_run = True
+    assert ps.process(wav_path, tmp_path / "out", s)["global_pitch_shift_cents"] is None
+    assert len(shifts) == 1
+
+
+def test_collect_inputs(tmp_path: Path):
+    for name in ("b.wav", "a.MP3", "notes.txt"):
+        (tmp_path / name).write_bytes(b"")
+    names = [p.name for p in ps.collect_inputs(str(tmp_path))]
+    assert names == ["a.MP3", "b.wav"]
+    pair = f"{tmp_path / 'b.wav'}; {tmp_path / 'a.MP3'}"
+    assert [p.name for p in ps.collect_inputs(pair)] == ["b.wav", "a.MP3"]
+    assert ps.collect_inputs(" ; ") == []
+    with pytest.raises(FileNotFoundError):
+        ps.collect_inputs(str(tmp_path / "missing.wav"))
+
+
+def test_gui_form_and_batch_run(tmp_path: Path, monkeypatch):
+    tk = pytest.importorskip("tkinter")
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        pytest.skip("no display")
+    try:
+        for name in ("one.wav", "two.wav"):
+            sf.write(str(tmp_path / name), sine(261.63), 44100)
+        monkeypatch.setattr(ps, "detect_notes", lambda _p: [(0.0, 0.4, 60, 0.9, [])])
+        gui = ps.PitchSplitterGUI(root, tmp_path)
+        gui.v_norm.set(False)
+        gui.v_pitch.set(False)
+        gui.v_ableton.set(False)
+        gui.v_min_dur.set("nan")
+        with pytest.raises(ValueError, match="finite"):
+            gui.settings_from_form()
+        gui.v_min_dur.set("100")
+        assert gui.settings_from_form().min_duration_s == 0.1
+
+        gui.run()
+        deadline = time.monotonic() + 30
+        while gui.running and time.monotonic() < deadline:
+            root.update()
+            time.sleep(0.01)
+        assert not gui.running
+        assert len(gui.outputs) == 2
+        for stem in ("one", "two"):
+            assert (tmp_path / f"{stem}_slices" / "060_C4_001.wav").is_file()
+        assert "2 folder(s) written" in gui.v_status.get()
+    finally:
+        root.destroy()

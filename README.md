@@ -9,15 +9,32 @@ writes `metadata.csv`, an SFZ instrument and a JSON sampler map.
 
 ## Install
 
+Use **Python 3.10 or 3.11**. Python 3.12 and newer won't work: basic-pitch's
+dependencies (an older NumPy and TensorFlow) have no builds for them, so pip
+tries to compile NumPy and fails, e.g. with "Compiler cc cannot compile
+programs". Install into a virtual environment so the pins don't affect other
+projects:
+
 ```bash
-# Python 3.10 or 3.11
+python3.11 -m venv ~/pitch-splitter-env
+source ~/pitch-splitter-env/bin/activate     # Windows: %USERPROFILE%\pitch-splitter-env\Scripts\activate
 pip install basic-pitch soundfile librosa "numpy<2" "setuptools<81" pyloudnorm
 # Or install this repo in editable mode (also adds the `pitch-splitter` CLI):
 pip install -e ".[dev]"
 ```
 
+Run `source ~/pitch-splitter-env/bin/activate` again in each new terminal
+before using the script.
+
+Getting Python 3.11:
+- **macOS:** the python.org 3.11.9 installer (includes tkinter for the
+  GUI), or `brew install python@3.11 python-tk@3.11`.
+- **Windows:** the python.org 3.11.9 installer.
+- **Linux:** your distribution's `python3.11` and `python3.11-venv` packages.
+
 `numpy<2` and `setuptools<81` keep basic-pitch's TensorFlow 2.14 and its
-`resampy` dependency working. `pyloudnorm` is used for loudness
+`resampy` dependency working. On macOS with Python 3.11, basic-pitch runs its
+model with Apple's CoreML instead of TensorFlow. `pyloudnorm` is used for loudness
 normalization, and `librosa` is used for pitch-correction detuning analysis.
 
 Optional system tools:
@@ -26,21 +43,38 @@ Optional system tools:
 | --- | --- | --- | --- |
 | ffmpeg | M4A/AAC, Opus, WMA, video files, and anything else soundfile can't read | `brew install ffmpeg` | `sudo apt install ffmpeg` |
 | Rubber Band CLI | `--pitch-correct` (alongside `librosa`) | `brew install rubberband` | `sudo apt install rubberband-cli` |
-| tkinter | dialog mode only | included with python.org Python | `sudo apt install python3-tk` |
+| tkinter | the GUI only | included with python.org Python | `sudo apt install python3-tk` |
 
 If `pyloudnorm`, `librosa`, or Rubber Band is missing, the default normalization
 or pitch correction is skipped with a warning and the rest of the run goes ahead.
 Asking for that step with a flag (`--normalize-lufs`, `--pitch-correct`)
 exits with an error instead.
 
-## Dialog mode
+## GUI
 
 ```bash
-python pitch_splitter.py
+python pitch_splitter.py          # or: python pitch_splitter.py --gui [INPUT]
 ```
 
-Pick an input file, then a parent output folder. Uses the defaults at the top
-of the script. Needs a display and tkinter.
+Opens a window (needs a display and tkinter):
+
+- **Files:** choose one or more audio files, or a folder (its audio files are
+  processed, not subfolders). Leave **Output** blank to save next to each
+  input, or choose a folder. Each input gets its own `<name>_slices` folder.
+- **Slicing:** Best take only, minimum duration (ms), minimum confidence,
+  padding before/after (ms), Ableton note names (C3 = MIDI 60).
+- **Processing:** loudness normalization with a LUFS target, gentle
+  compression, and Rubber Band pitch correction after slicing (each slice) or
+  before slicing (whole recording). A step whose tool isn't installed is
+  greyed out.
+- **Export:** `metadata.csv`, `sampler_map.json`, `.sfz` instrument.
+- **Run** processes in the background, so the window stays responsive. The log
+  shows progress, detected pitches and any ffmpeg or Rubber Band warnings.
+  **Open output folder** opens the result when it's done.
+
+The GUI starts from the defaults at the top of the script. Settings it doesn't
+show (compressor details, fades, note-range and overlap filters, zone and
+export mode, ranking metric) use those defaults.
 
 ## Command-line mode (no display needed; for scripts and AI agents)
 
@@ -59,7 +93,7 @@ python pitch_splitter.py song.wav -o ./out --json > result.json
 | `-o`, `--output-dir` | current directory | Parent folder for the new slices folder (created if missing) |
 | `--min-duration` | 0.15 | Drop notes shorter than this many seconds |
 | `--min-confidence` | 0.3 | Drop notes below this amplitude/confidence (0–1) |
-| `--min-note` / `--max-note` | none | Drop notes outside this MIDI number or note name (e.g. `C1`, `96`) |
+| `--min-note` / `--max-note` | none | Drop notes outside this MIDI number or note name (e.g. `C1`, `96`). Octaves follow `--note-naming`. |
 | `--max-overlap` | none | Drop notes overlapped by other detected notes more than this fraction (0–1) |
 | `--merge-gap-ms` | none | Merge overlapping or closely spaced detections of the same pitch (ms) |
 | `--pre-roll-ms` | 5 | Padding before each note onset |
@@ -74,6 +108,7 @@ python pitch_splitter.py song.wav -o ./out --json > result.json
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `--takes-per-pitch N` | 1 (0 with `--raw`) | Keep only the N best takes of each pitch; 0 keeps all. Extra kept takes become round robins or velocity layers. |
+| `--best-only` | | Export only the single best take of each pitch (same as `--takes-per-pitch 1`). Also applies with `--raw`. |
 | `--rank-by` | `score` | `score`, `isolation`, `rms`, `peak`, `confidence` or `duration` |
 
 Every take is ranked within its pitch even when all are kept (`take_rank` in
@@ -99,7 +134,8 @@ ceiling → fades.
 | `--comp-release-ms` | 100 | Release |
 | `--comp-makeup-db` | auto | Gain after compression. Auto restores each slice's loudness from before compression, so a normalization target still holds. |
 | `--pitch-correct` / `--no-pitch-correct` | on | Snap each slice to the nearest semitone with Rubber Band, preserving formants |
-| `--pitch-tolerance-cents` | 5 | Leave slices this close to the semitone untouched |
+| `--pitch-correct-stage` | `after` | `after`: correct each slice separately. `before`: measure the whole recording's overall tuning (median of all kept notes) and correct it once, then slice. |
+| `--pitch-tolerance-cents` | 5 | Leave slices (or, with `before`, the recording) this close to the semitone untouched |
 | `--skip-bend-cents` | off | Skip pitch correction when basic-pitch's pitch-bend range reaches this many cents (1/3-semitone bin resolution) |
 | `--peak-ceiling-db` | -1 | When any processing is on, lower slices whose peak exceeds this |
 | `--true-peak` | off | Use 4×-oversampled inter-sample peak measurement for `--peak-ceiling-db` (needs `scipy`) |
@@ -110,24 +146,29 @@ of the detected note, then shifts by the opposite amount. Slices with no stable
 reading are left unchanged (empty `pitch_offset_cents`). Because slices come
 from a mix, overlapping notes can make the reading less precise.
 
-### Sampler export and JSON output
+### Naming, export and JSON output
 
 | Option | Default | Meaning |
 | --- | --- | --- |
+| `--note-naming` | `ableton` | `ableton`: MIDI 60 = C3. `standard`: MIDI 60 = C4. Affects file names and metadata. |
+| `--no-metadata` | | Don't write `metadata.csv` |
+| `--no-sampler-map` | | Don't write `sampler_map.json` |
+| `--no-sfz` | | Don't write the `.sfz` instrument |
 | `--zone-mode` | `spread` | `spread`: zones fill the keys between root notes and reach 12 semitones beyond the lowest and highest. `root`: each zone is only its root key. |
 | `--export-mode` | `round-robin` | `round-robin`: multiple takes cycle (`seq_length`/`seq_position`). `velocity`: map takes softest-to-loudest across `lovel`/`hivel`. |
-| `--ampeg-release` | 0.05 | SFZ global `ampeg_release` time in seconds |
+| `--ampeg-release` | 0.05 | SFZ `ampeg_release` time in seconds |
 | `--dry-run` | off | Detect, filter and rank notes without processing or writing any files |
 | `--json` | off | Print one JSON object to stdout (progress goes to stderr) |
 
 The JSON has `version`, `schema_version`, `dry_run`, `output_dir`, `decoder`,
 `metadata_csv`, `sfz`, `sampler_map`, `notes_detected`, `notes_passed_filters`,
-`notes_kept`, `settings`, `warnings` (skipped steps, ignored flags, or
+`notes_kept`, `global_pitch_offset_cents`/`global_pitch_shift_cents` (set with
+`--pitch-correct-stage before`), `settings`, `warnings` (skipped steps, ignored flags, or
 empty-result notices) and a `slices` list. On failure (including exit code 2
 argument/tool errors) it is `{"error": "..."}`.
 
 Exit codes: `0` success, `1` processing error, `2` bad arguments, a missing
-tool for a requested feature, or dialog mode with no display/tkinter, `130` interrupted.
+tool for a requested feature, or the GUI with no display/tkinter, `130` interrupted.
 
 ## Output
 
@@ -145,8 +186,12 @@ is overwritten) containing:
 - **`<input_stem>.sfz`**: one `<group>` per root note with `lokey`/`hikey`/
   `pitch_keycenter`. Several takes of a note become round robins
   (`seq_length`/`seq_position`, best take first) or velocity layers
-  (`lovel`/`hivel`, softest to loudest, with `--export-mode velocity`). Opens in
-  SFZ players and samplers that import SFZ.
+  (`lovel`/`hivel`, softest to loudest, with `--export-mode velocity`). Sample
+  paths are bare filenames, so they resolve from the `.sfz` file's own folder:
+  keep the `.sfz` and WAVs together. The file is written in the plainest SFZ
+  form for wide compatibility (sforzando, sfizz, mobile players like SFZ
+  Studio): one setting per line, CRLF line endings, no comments, `<control>`
+  or `default_path`.
 - **`sampler_map.json`**: the same zones and round-robin or velocity-layer
   groups as plain JSON, for other samplers or scripts.
 
@@ -159,5 +204,5 @@ are read directly. Anything else is decoded once by ffmpeg to a temporary
 Slices come from the original mixed waveform, so notes that overlap a slice's
 time window (other chord tones, etc.) remain audible in it.
 
-Not implemented yet: batch processing of multiple files, a noise gate, and
-key/scale detection.
+Not implemented yet: batch processing of multiple files from the command line
+(the GUI can), a noise gate, and key/scale detection.
