@@ -61,20 +61,29 @@ Opens a window (needs a display and tkinter):
 - **Files:** choose one or more audio files, or a folder (its audio files are
   processed, not subfolders). Leave **Output** blank to save next to each
   input, or choose a folder. Each input gets its own `<name>_slices` folder.
-- **Slicing:** Best take only, minimum duration (ms), minimum confidence,
-  padding before/after (ms), Ableton note names (C3 = MIDI 60).
-- **Processing:** loudness normalization with a LUFS target, gentle
-  compression, and Rubber Band pitch correction after slicing (each slice) or
-  before slicing (whole recording). A step whose tool isn't installed is
-  greyed out.
-- **Export:** `metadata.csv`, `sampler_map.json`, `.sfz` instrument.
+- **Detection & Slicing** tab: minimum duration (ms) and confidence, optional
+  note range (MIDI numbers or names like `C1`, `F#4`), overlap filter and
+  merge gap, padding, fades and fade curve, takes per pitch (0 = all, 1 = best
+  only, 2+ = round robins/layers) and the ranking metric.
+- **Processing** tab: loudness normalization (LUFS target, maximum gain),
+  compression (threshold, ratio, attack, release, makeup gain), Rubber Band
+  pitch correction after slicing (each slice) or before slicing (whole
+  recording) with its tolerance and bend limit, peak ceiling and true peak.
+  A step's options are greyed out while it's off, and a step whose tool isn't
+  installed can't be switched on.
+- **Export** tab: note naming (MIDI 60 = C3 or C4), zone mode, export mode, SFZ
+  release time, and which of `metadata.csv`, `sampler_map.json` and the `.sfz`
+  instrument to write.
+- **Load preset… / Save preset… / Reset defaults:** presets are JSON files
+  holding every setting (not the input and output paths). When one is loaded,
+  unknown keys are ignored, missing ones use the defaults, and steps whose tool
+  isn't installed are switched off with a warning in the log.
 - **Run** processes in the background, so the window stays responsive. The log
   shows progress, detected pitches and any ffmpeg or Rubber Band warnings.
   **Open output folder** opens the result when it's done.
 
-The GUI starts from the defaults at the top of the script. Settings it doesn't
-show (compressor details, fades, note-range and overlap filters, zone and
-export mode, ranking metric) use those defaults.
+The GUI starts from the defaults at the top of the script. Fields marked
+"blank = ..." are optional.
 
 ## Command-line mode (no display needed; for scripts and AI agents)
 

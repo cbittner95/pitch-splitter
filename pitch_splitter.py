@@ -122,7 +122,8 @@ import tempfile
 import threading
 import traceback
 from collections import Counter
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
+from decimal import Decimal
 from pathlib import Path
 
 import numpy as np
@@ -140,6 +141,7 @@ AUDIO_FILETYPES = [
     ("M4A / AAC / MP4", "*.m4a *.aac *.mp4 *.M4A *.AAC *.MP4"),
     ("All files", "*.*"),
 ]
+PRESET_FILETYPES = [("Pitch Splitter presets", "*.json"), ("All files", "*.*")]
 RANK_METRICS = ("score", "isolation", "rms", "peak", "confidence", "duration")
 FADE_CURVES = ("cosine", "linear")
 EXPORT_MODES = ("round-robin", "velocity")
@@ -1533,6 +1535,105 @@ def open_folder(path: str) -> None:
         subprocess.Popen(["xdg-open", path])
 
 
+# Settings the GUI edits as text: field -> (label, min, max, blank allowed).
+# The limits match the command-line checks in settings_from_args().
+NUMBER_RULES: dict[str, tuple[str, float | None, float | None, bool]] = {
+    "min_duration_s": ("Min duration", 0, None, False),
+    "min_confidence": ("Min confidence", 0, 1, False),
+    "min_note": ("Min note", 0, 127, True),
+    "max_note": ("Max note", 0, 127, True),
+    "max_overlap": ("Max overlap", 0, 1, True),
+    "merge_gap_ms": ("Merge gap", 0, None, True),
+    "pre_roll_ms": ("Padding before", 0, None, False),
+    "tail_ms": ("Padding after", 0, None, False),
+    "fade_in_ms": ("Fade in", 0, None, False),
+    "fade_out_ms": ("Fade out", 0, None, False),
+    "takes_per_pitch": ("Takes per pitch", 0, None, False),
+    "normalize_lufs": ("Target LUFS", None, 0, True),
+    "max_gain_db": ("Max gain", 0, None, True),
+    "comp_threshold_db": ("Compressor threshold", None, None, False),
+    "comp_ratio": ("Compressor ratio", 1, None, False),
+    "comp_attack_ms": ("Compressor attack", 0, None, False),
+    "comp_release_ms": ("Compressor release", 0, None, False),
+    "comp_makeup_db": ("Compressor makeup gain", None, None, True),
+    "pitch_tolerance_cents": ("Pitch tolerance", 0, None, False),
+    "skip_bend_cents": ("Skip bends", 0, None, True),
+    "peak_ceiling_db": ("Peak ceiling", None, 0, False),
+    "ampeg_release_s": ("Release time", 0, None, False),
+}
+INTEGER_FIELDS = {"min_note", "max_note", "takes_per_pitch"}
+CHOICE_RULES = {
+    "fade_curve": ("Fade curve", FADE_CURVES),
+    "rank_by": ("Rank by", RANK_METRICS),
+    "pitch_correct_stage": ("Pitch correction stage", ("after", "before")),
+    "note_naming": ("Note naming", ("ableton", "standard")),
+    "zone_mode": ("Zone mode", ("spread", "root")),
+    "export_mode": ("Export mode", EXPORT_MODES),
+}
+
+
+def check_setting(name: str, value):
+    """Return `value` as the type Settings.<name> expects, or raise ValueError."""
+    if name in CHOICE_RULES:
+        label, choices = CHOICE_RULES[name]
+        if value not in choices:
+            raise ValueError(f"{label} must be one of: {', '.join(choices)}")
+        return value
+    if name not in NUMBER_RULES:
+        if not isinstance(value, bool):
+            raise ValueError(f"{name} must be true or false")
+        return value
+
+    label, lo, hi, optional = NUMBER_RULES[name]
+    if value is None and optional:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{label} must be a number")
+    try:
+        number = float(value)
+    except OverflowError:  # an integer too large for a float
+        number = math.inf
+    if not math.isfinite(number):
+        raise ValueError(f"{label} must be a finite number")
+    if (lo is not None and number < lo) or (hi is not None and number > hi):
+        limits = (f"between {lo} and {hi}" if lo is not None and hi is not None
+                  else f">= {lo}" if lo is not None else f"<= {hi}")
+        raise ValueError(f"{label} must be {limits}")
+    if name in INTEGER_FIELDS:
+        if not number.is_integer():
+            raise ValueError(f"{label} must be a whole number")
+        return int(value)
+    return number
+
+
+def settings_from_dict(data: dict) -> Settings:
+    """Validated Settings from a preset's {field: value} mapping.
+
+    Missing fields take their defaults and unknown keys are ignored. Notes may be
+    MIDI numbers or names. dry_run is always False: it isn't a GUI option."""
+    if not isinstance(data, dict):
+        raise ValueError("a preset must be a JSON object of settings")
+    values = asdict(Settings())
+    values.update((k, v) for k, v in data.items() if k in values)
+    values["dry_run"] = False
+    naming = check_setting("note_naming", values["note_naming"])
+    for name in ("min_note", "max_note"):
+        if isinstance(values[name], str):
+            values[name] = parse_note_name(values[name], naming)
+    s = Settings(**{name: check_setting(name, value) for name, value in values.items()})
+    if s.min_note is not None and s.max_note is not None and s.min_note > s.max_note:
+        raise ValueError("Min note must be <= Max note")
+    return s
+
+
+def format_number(value: float | None) -> str:
+    """Shortest text that reads back as exactly `value` (blank for None)."""
+    if value is None:
+        return ""
+    short = f"{value:g}"
+    return short if float(short) == value else repr(value)
+
+
 class PitchSplitterGUI:
     """Tkinter front end. Processing runs on a worker thread; it talks to the
     window only through a queue that the Tk main loop polls."""
@@ -1545,7 +1646,6 @@ class PitchSplitterGUI:
         self.queue: queue.Queue = queue.Queue()
         self.outputs: list[str] = []
         self.running = False
-        d = Settings()
         self.pitch_missing = [
             name for name, found in (
                 ("Rubber Band CLI", shutil.which("rubberband")),
@@ -1553,37 +1653,23 @@ class PitchSplitterGUI:
             ) if found is None
         ]
         self.have_ln = importlib.util.find_spec("pyloudnorm") is not None
+        self.have_scipy = importlib.util.find_spec("scipy") is not None
 
         root.title("Pitch Splitter")
-        root.minsize(700, 640)
-        V = tk.StringVar
-        self.v_inputs = V(value=str(prefill) if prefill else "")
-        self.v_output = V()
-        self.v_best = tk.BooleanVar(value=d.takes_per_pitch == 1)
-        self.v_min_dur = V(value=f"{d.min_duration_s * 1000:g}")
-        self.v_min_conf = V(value=f"{d.min_confidence:g}")
-        self.v_pre = V(value=f"{d.pre_roll_ms:g}")
-        self.v_tail = V(value=f"{d.tail_ms:g}")
-        self.v_ableton = tk.BooleanVar(value=d.note_naming == "ableton")
-        self.v_norm = tk.BooleanVar(value=d.normalize_lufs is not None and self.have_ln)
-        self.v_lufs = V(value=f"{d.normalize_lufs if d.normalize_lufs is not None else -18.0:g}")
-        self.v_comp = tk.BooleanVar(value=d.compress)
-        self.v_pitch = tk.BooleanVar(value=d.pitch_correct and not self.pitch_missing)
-        self.v_stage = V(value=d.pitch_correct_stage)
-        self.v_csv = tk.BooleanVar(value=d.write_metadata)
-        self.v_map = tk.BooleanVar(value=d.write_sampler_map)
-        self.v_sfz = tk.BooleanVar(value=d.write_sfz)
-        self.v_status = V(value="Ready")
+        root.minsize(720, 720)
+        self.v_inputs = tk.StringVar(value=str(prefill) if prefill else "")
+        self.v_output = tk.StringVar()
+        self.v_status = tk.StringVar(value="Ready")
+        self._create_setting_vars()
 
         frm = ttk.Frame(root, padding=10)
         frm.pack(fill="both", expand=True)
         frm.columnconfigure(0, weight=1)
-        frm.columnconfigure(1, weight=1)
         frm.rowconfigure(4, weight=1)
 
         # Files
         io = ttk.LabelFrame(frm, text="Files", padding=8)
-        io.grid(row=0, column=0, columnspan=2, sticky="ew")
+        io.grid(row=0, column=0, sticky="ew")
         io.columnconfigure(1, weight=1)
         ttk.Label(io, text="Input").grid(row=0, column=0, sticky="w")
         ttk.Entry(io, textvariable=self.v_inputs).grid(row=0, column=1, sticky="ew", padx=6)
@@ -1600,70 +1686,27 @@ class PitchSplitterGUI:
                        "gets its own <name>_slices folder.").grid(
             row=2, column=1, columnspan=3, sticky="w", padx=6, pady=(2, 0))
 
-        # Slicing
-        sl = ttk.LabelFrame(frm, text="Slicing", padding=8)
-        sl.grid(row=1, column=0, sticky="nsew", pady=8, padx=(0, 4))
-        ttk.Checkbutton(sl, text="Best take only (one slice per pitch)",
-                        variable=self.v_best).grid(row=0, column=0, columnspan=2, sticky="w")
-        self._spin(sl, 1, "Min duration (ms)", self.v_min_dur, 0, 5000, 10)
-        self._spin(sl, 2, "Min confidence", self.v_min_conf, 0, 1, 0.05)
-        ttk.Label(sl, text="Padding (ms)").grid(row=3, column=0, sticky="w", pady=2)
-        pad = ttk.Frame(sl)
-        pad.grid(row=3, column=1, sticky="w")
-        ttk.Label(pad, text="before").pack(side="left")
-        ttk.Spinbox(pad, from_=0, to=1000, increment=5, width=5,
-                    textvariable=self.v_pre).pack(side="left", padx=(2, 6))
-        ttk.Label(pad, text="after").pack(side="left")
-        ttk.Spinbox(pad, from_=0, to=1000, increment=5, width=5,
-                    textvariable=self.v_tail).pack(side="left", padx=2)
-        ttk.Checkbutton(sl, text="Ableton note names (C3 = MIDI 60)",
-                        variable=self.v_ableton).grid(row=4, column=0, columnspan=2,
-                                                      sticky="w", pady=(4, 0))
+        # Presets
+        presets = ttk.Frame(frm)
+        presets.grid(row=1, column=0, sticky="ew", pady=(8, 4))
+        ttk.Button(presets, text="Load preset…", command=self.load_preset).pack(side="left")
+        ttk.Button(presets, text="Save preset…", command=self.save_preset).pack(
+            side="left", padx=4)
+        ttk.Button(presets, text="Reset defaults", command=self.reset_defaults).pack(side="left")
 
-        # Processing
-        pr = ttk.LabelFrame(frm, text="Processing", padding=8)
-        pr.grid(row=1, column=1, sticky="nsew", pady=8, padx=(4, 0))
-        row = ttk.Frame(pr)
-        row.grid(row=0, column=0, sticky="w")
-        norm = ttk.Checkbutton(row, text="Normalize loudness to", variable=self.v_norm)
-        norm.pack(side="left")
-        lufs = ttk.Spinbox(row, from_=-40, to=0, increment=1, width=5, textvariable=self.v_lufs)
-        lufs.pack(side="left", padx=4)
-        ttk.Label(row, text="LUFS").pack(side="left")
-        if not self.have_ln:
-            norm.state(["disabled"])
-            lufs.state(["disabled"])
-            ttk.Label(pr, foreground="gray", text="pyloudnorm not installed").grid(
-                row=1, column=0, sticky="w", padx=20)
-        ttk.Checkbutton(pr, text="Compression (gentle)", variable=self.v_comp).grid(
-            row=2, column=0, sticky="w", pady=(4, 0))
-        pitch = ttk.Checkbutton(pr, text="Pitch correction (Rubber Band)",
-                                variable=self.v_pitch)
-        pitch.grid(row=3, column=0, sticky="w", pady=(4, 0))
-        after = ttk.Radiobutton(pr, text="After slicing (each slice)", value="after",
-                                variable=self.v_stage)
-        before = ttk.Radiobutton(pr, text="Before slicing (whole recording)",
-                                 value="before", variable=self.v_stage)
-        after.grid(row=4, column=0, sticky="w", padx=20)
-        before.grid(row=5, column=0, sticky="w", padx=20)
-        if self.pitch_missing:
-            for w in (pitch, after, before):
-                w.state(["disabled"])
-            ttk.Label(pr, foreground="gray",
-                      text=" and ".join(self.pitch_missing) + " not found").grid(
-                row=6, column=0, sticky="w", padx=20)
-
-        # Export
-        ex = ttk.LabelFrame(frm, text="Export", padding=8)
-        ex.grid(row=2, column=0, columnspan=2, sticky="ew")
-        ttk.Checkbutton(ex, text="metadata.csv", variable=self.v_csv).pack(side="left")
-        ttk.Checkbutton(ex, text="sampler_map.json", variable=self.v_map).pack(
-            side="left", padx=12)
-        ttk.Checkbutton(ex, text=".sfz instrument", variable=self.v_sfz).pack(side="left")
+        # Settings tabs
+        self.notebook = ttk.Notebook(frm)
+        self.notebook.grid(row=2, column=0, sticky="ew")
+        for title, build in (("Detection & Slicing", self._build_detection_tab),
+                             ("Processing", self._build_processing_tab),
+                             ("Export", self._build_export_tab)):
+            tab = ttk.Frame(self.notebook, padding=8)
+            self.notebook.add(tab, text=title)
+            build(tab)
 
         # Run controls
         bar = ttk.Frame(frm)
-        bar.grid(row=3, column=0, columnspan=2, sticky="ew", pady=8)
+        bar.grid(row=3, column=0, sticky="ew", pady=8)
         self.run_btn = ttk.Button(bar, text="Run", command=self.run)
         self.run_btn.pack(side="left")
         self.open_btn = ttk.Button(bar, text="Open output folder", command=self.open_output)
@@ -1672,17 +1715,275 @@ class PitchSplitterGUI:
         ttk.Label(bar, textvariable=self.v_status).pack(side="left", padx=8)
 
         # Log
-        self.log_box = scrolledtext.ScrolledText(frm, height=14, state="disabled",
+        self.log_box = scrolledtext.ScrolledText(frm, height=12, state="disabled",
                                                  wrap="word")
-        self.log_box.grid(row=4, column=0, columnspan=2, sticky="nsew")
+        self.log_box.grid(row=4, column=0, sticky="nsew")
+
+        self._fill_form(Settings())
+        for toggle in (self.v_norm, self.v_comp, self.v_pitch):
+            toggle.trace_add("write", self._sync_states)
+        self._sync_states()
 
         root.after(100, self._poll)
 
-    def _spin(self, parent, row, label, var, lo, hi, step):
+    # -- form
+    def _create_setting_vars(self):
+        """One Tk variable per setting. The dicts map Settings fields to them, so
+        filling and reading the form both cover every field."""
+        text, flag = self.tk.StringVar, self.tk.BooleanVar
+        self.v_min_dur, self.v_min_conf = text(), text()
+        self.v_min_note, self.v_max_note = text(), text()
+        self.v_max_overlap, self.v_merge_gap = text(), text()
+        self.v_pre, self.v_tail = text(), text()
+        self.v_fade_in, self.v_fade_out, self.v_fade_curve = text(), text(), text()
+        self.v_takes, self.v_rank = text(), text()
+        self.v_norm, self.v_lufs, self.v_max_gain = flag(), text(), text()
+        self.v_comp, self.v_threshold, self.v_ratio = flag(), text(), text()
+        self.v_attack, self.v_release, self.v_makeup = text(), text(), text()
+        self.v_pitch, self.v_stage = flag(), text()
+        self.v_tolerance, self.v_skip_bend = text(), text()
+        self.v_ceiling, self.v_true_peak = text(), flag()
+        self.v_ableton = flag()
+        self.v_zone, self.v_export_mode, self.v_ampeg = text(), text(), text()
+        self.v_csv, self.v_map, self.v_sfz = flag(), flag(), flag()
+
+        self.number_vars = {
+            "min_duration_s": self.v_min_dur,  # shown in ms
+            "min_confidence": self.v_min_conf,
+            "min_note": self.v_min_note,       # MIDI number or note name
+            "max_note": self.v_max_note,
+            "max_overlap": self.v_max_overlap,
+            "merge_gap_ms": self.v_merge_gap,
+            "pre_roll_ms": self.v_pre,
+            "tail_ms": self.v_tail,
+            "fade_in_ms": self.v_fade_in,
+            "fade_out_ms": self.v_fade_out,
+            "takes_per_pitch": self.v_takes,
+            "max_gain_db": self.v_max_gain,
+            "comp_threshold_db": self.v_threshold,
+            "comp_ratio": self.v_ratio,
+            "comp_attack_ms": self.v_attack,
+            "comp_release_ms": self.v_release,
+            "comp_makeup_db": self.v_makeup,
+            "pitch_tolerance_cents": self.v_tolerance,
+            "skip_bend_cents": self.v_skip_bend,
+            "peak_ceiling_db": self.v_ceiling,
+            "ampeg_release_s": self.v_ampeg,
+        }
+        # Used as-is. normalize_lufs (v_norm + v_lufs) and note_naming (v_ableton)
+        # are the two fields handled separately.
+        self.plain_vars = {
+            "fade_curve": self.v_fade_curve,
+            "rank_by": self.v_rank,
+            "compress": self.v_comp,
+            "pitch_correct": self.v_pitch,
+            "pitch_correct_stage": self.v_stage,
+            "true_peak": self.v_true_peak,
+            "zone_mode": self.v_zone,
+            "export_mode": self.v_export_mode,
+            "write_metadata": self.v_csv,
+            "write_sampler_map": self.v_map,
+            "write_sfz": self.v_sfz,
+        }
+
+    def _row(self, parent, row, label, make, hint="", column=0):
+        """Grid a label, the widget from make(parent) and a grey hint."""
         from tkinter import ttk
-        ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w", pady=2)
-        ttk.Spinbox(parent, from_=lo, to=hi, increment=step, width=8,
-                    textvariable=var).grid(row=row, column=1, sticky="w", pady=2)
+        ttk.Label(parent, text=label).grid(row=row, column=column, sticky="w", pady=2)
+        widget = make(parent)
+        widget.grid(row=row, column=column + 1, sticky="w", padx=(6, 4), pady=2)
+        ttk.Label(parent, text=hint, foreground="gray").grid(
+            row=row, column=column + 2, sticky="w", padx=(0, 16))
+        return widget
+
+    def _spin(self, parent, row, label, var, lo, hi, step, hint="", column=0):
+        from tkinter import ttk
+        return self._row(parent, row, label, lambda p: ttk.Spinbox(
+            p, from_=lo, to=hi, increment=step, width=8, textvariable=var), hint, column)
+
+    def _combo(self, parent, row, label, var, choices, hint="", column=0):
+        from tkinter import ttk
+        return self._row(parent, row, label, lambda p: ttk.Combobox(
+            p, values=choices, width=11, state="readonly", textvariable=var), hint, column)
+
+    def _build_detection_tab(self, tab):
+        from tkinter import ttk
+
+        def note_entry(var):
+            return lambda p: ttk.Entry(p, width=10, textvariable=var)
+
+        self._spin(tab, 0, "Min duration", self.v_min_dur, 0, 5000, 10, "ms")
+        self._spin(tab, 1, "Min confidence", self.v_min_conf, 0, 1, 0.05, "0–1")
+        self._row(tab, 2, "Min note", note_entry(self.v_min_note), "blank = no limit")
+        self._row(tab, 3, "Max note", note_entry(self.v_max_note), "blank = no limit")
+        self._spin(tab, 4, "Max overlap", self.v_max_overlap, 0, 1, 0.05, "0–1, blank = off")
+        self._spin(tab, 5, "Merge gap", self.v_merge_gap, 0, 5000, 5, "ms, blank = off")
+        self._spin(tab, 6, "Takes per pitch", self.v_takes, 0, 128, 1,
+                   "0 = all, 1 = best only")
+        self._spin(tab, 0, "Padding before", self.v_pre, 0, 1000, 5, "ms", column=3)
+        self._spin(tab, 1, "Padding after", self.v_tail, 0, 1000, 5, "ms", column=3)
+        self._spin(tab, 2, "Fade in", self.v_fade_in, 0, 1000, 1, "ms", column=3)
+        self._spin(tab, 3, "Fade out", self.v_fade_out, 0, 1000, 1, "ms", column=3)
+        self._combo(tab, 4, "Fade curve", self.v_fade_curve, FADE_CURVES, column=3)
+        self._combo(tab, 6, "Rank takes by", self.v_rank, RANK_METRICS, column=3)
+        ttk.Label(tab, foreground="gray",
+                  text="Notes: MIDI number or name (60, C1, F#4). Octaves follow the note "
+                       "naming on the Export tab. 2+ takes become round robins or "
+                       "velocity layers.", wraplength=660).grid(
+            row=7, column=0, columnspan=6, sticky="w", pady=(6, 0))
+
+    def _build_processing_tab(self, tab):
+        from tkinter import ttk
+        tab.columnconfigure((0, 1), weight=1, uniform="half")
+
+        # Left: loudness and peak. Right: pitch. Compression spans below.
+        norm = ttk.Frame(tab)
+        norm.grid(row=0, column=0, sticky="nw")
+        norm_check = ttk.Checkbutton(norm, text="Loudness normalization", variable=self.v_norm)
+        norm_check.grid(row=0, column=0, columnspan=3, sticky="w")
+        self.norm_widgets = [
+            self._spin(norm, 1, "Target", self.v_lufs, -40, 0, 1, "LUFS"),
+            self._spin(norm, 2, "Max gain", self.v_max_gain, 0, 60, 1, "dB, blank = no cap"),
+        ]
+        if not self.have_ln:
+            norm_check.state(["disabled"])
+            ttk.Label(norm, foreground="gray", text="pyloudnorm not installed").grid(
+                row=3, column=0, columnspan=3, sticky="w")
+        self._spin(norm, 4, "Peak ceiling", self.v_ceiling, -24, 0, 0.5, "dBFS")
+        self.true_peak_check = ttk.Checkbutton(
+            norm, text="True peak (4× oversampled)", variable=self.v_true_peak)
+        self.true_peak_check.grid(row=5, column=0, columnspan=3, sticky="w")
+        if not self.have_scipy:
+            self.true_peak_check.state(["disabled"])
+            ttk.Label(norm, foreground="gray", text="scipy not installed").grid(
+                row=6, column=0, columnspan=3, sticky="w")
+
+        pitch = ttk.Frame(tab)
+        pitch.grid(row=0, column=1, sticky="nw")
+        pitch_check = ttk.Checkbutton(pitch, text="Pitch correction (Rubber Band)",
+                                      variable=self.v_pitch)
+        pitch_check.grid(row=0, column=0, columnspan=3, sticky="w")
+        after = ttk.Radiobutton(pitch, text="After slicing (each slice)", value="after",
+                                variable=self.v_stage)
+        before = ttk.Radiobutton(pitch, text="Before slicing (whole recording)",
+                                 value="before", variable=self.v_stage)
+        after.grid(row=1, column=0, columnspan=3, sticky="w")
+        before.grid(row=2, column=0, columnspan=3, sticky="w")
+        self.pitch_widgets = [
+            after, before,
+            self._spin(pitch, 3, "Tolerance", self.v_tolerance, 0, 50, 1, "cents"),
+            self._spin(pitch, 4, "Skip bends ≥", self.v_skip_bend, 0, 1200, 10,
+                       "cents, blank = off"),
+        ]
+        if self.pitch_missing:
+            pitch_check.state(["disabled"])
+            ttk.Label(pitch, foreground="gray",
+                      text=" and ".join(self.pitch_missing) + " not found").grid(
+                row=5, column=0, columnspan=3, sticky="w")
+
+        comp = ttk.Frame(tab)
+        comp.grid(row=1, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        ttk.Checkbutton(comp, text="Compression", variable=self.v_comp).grid(
+            row=0, column=0, columnspan=3, sticky="w")
+        self.comp_widgets = [
+            self._spin(comp, 1, "Threshold", self.v_threshold, -60, 0, 1, "dB"),
+            self._spin(comp, 2, "Ratio", self.v_ratio, 1, 20, 0.5, ": 1"),
+            self._spin(comp, 1, "Attack", self.v_attack, 0, 500, 1, "ms", column=3),
+            self._spin(comp, 2, "Release", self.v_release, 0, 5000, 10, "ms", column=3),
+            self._spin(comp, 1, "Makeup", self.v_makeup, -24, 24, 0.5, "dB, blank = auto",
+                       column=6),
+        ]
+
+    def _build_export_tab(self, tab):
+        from tkinter import ttk
+        ttk.Checkbutton(tab, text="Ableton note names (MIDI 60 = C3; off = standard, "
+                                  "MIDI 60 = C4)", variable=self.v_ableton).grid(
+            row=0, column=0, columnspan=3, sticky="w", pady=(0, 4))
+        self._combo(tab, 1, "Zone mode", self.v_zone, ("spread", "root"),
+                    "spread fills the keys between roots; root maps one key each")
+        self._combo(tab, 2, "Export mode", self.v_export_mode, EXPORT_MODES,
+                    "how several takes of a pitch are played")
+        self._spin(tab, 3, "SFZ release", self.v_ampeg, 0, 10, 0.05, "seconds (ampeg_release)")
+        files = ttk.Frame(tab)
+        files.grid(row=4, column=0, columnspan=3, sticky="w", pady=(6, 0))
+        ttk.Label(files, text="Write").pack(side="left")
+        for text, var in (("metadata.csv", self.v_csv), ("sampler_map.json", self.v_map),
+                          (".sfz instrument", self.v_sfz)):
+            ttk.Checkbutton(files, text=text, variable=var).pack(side="left", padx=(12, 0))
+
+    def _sync_states(self, *_):
+        """Grey out the options of every step that is switched off."""
+        for toggle, widgets in ((self.v_norm, self.norm_widgets),
+                                (self.v_comp, self.comp_widgets),
+                                (self.v_pitch, self.pitch_widgets)):
+            for w in widgets:
+                w.state(["!disabled" if toggle.get() else "disabled"])
+
+    def _fill_form(self, settings: Settings) -> list[str]:
+        """Show `settings`, switching off steps whose tool is missing (returns the
+        warnings for those)."""
+        s = replace(settings)
+        lufs = s.normalize_lufs
+        if lufs is None:  # off: offer the default target for when it's switched on
+            lufs = NORMALIZE_LUFS if NORMALIZE_LUFS is not None else -18.0
+        warnings = drop_unavailable_steps(s)
+        for name, var in self.number_vars.items():
+            value = getattr(s, name)
+            if name == "min_duration_s":
+                # Shift the decimal point as text, so seconds -> ms -> seconds is exact.
+                var.set(f"{Decimal(repr(value)).scaleb(3).normalize():f}")
+            elif name in ("min_note", "max_note") and isinstance(value, int):
+                var.set(midi_to_note_name(value, s.note_naming))
+            elif isinstance(value, str):  # MIN_NOTE / MAX_NOTE set to a name like "C1"
+                var.set(value)
+            else:
+                var.set(format_number(value))
+        for name, var in self.plain_vars.items():
+            var.set(getattr(s, name))
+        self.v_ableton.set(s.note_naming == "ableton")
+        self.v_lufs.set(format_number(lufs))
+        self.v_norm.set(s.normalize_lufs is not None)
+        return warnings
+
+    # -- presets
+    def _error(self, message: str) -> None:
+        self.messagebox.showerror("Pitch Splitter", message, parent=self.root)
+
+    def load_preset(self):
+        path = self.filedialog.askopenfilename(
+            parent=self.root, title="Load preset", filetypes=PRESET_FILETYPES)
+        if not path:
+            return
+        try:
+            settings = settings_from_dict(json.loads(Path(path).read_text("utf-8-sig")))
+        except (ValueError, OSError) as exc:
+            self._error(f"Couldn't load {Path(path).name}: {exc}")
+            return
+        warnings = self._fill_form(settings)
+        self.log(f"Loaded preset {path}")
+        for w in warnings:
+            self.log(f"Warning: {w}")
+
+    def save_preset(self):
+        try:
+            settings = self.settings_from_form()
+        except ValueError as exc:
+            self._error(str(exc))
+            return
+        path = self.filedialog.asksaveasfilename(
+            parent=self.root, title="Save preset", defaultextension=".json",
+            filetypes=PRESET_FILETYPES)
+        if not path:
+            return
+        try:
+            Path(path).write_text(json.dumps(asdict(settings), indent=2) + "\n", "utf-8")
+        except OSError as exc:
+            self._error(f"Couldn't save {Path(path).name}: {exc}")
+            return
+        self.log(f"Saved preset {path}")
+
+    def reset_defaults(self):
+        self._fill_form(Settings())
 
     # -- dialogs
     def pick_files(self):
@@ -1726,33 +2027,60 @@ class PitchSplitterGUI:
         self.root.after(100, self._poll)
 
     # -- run
-    def settings_from_form(self) -> Settings:
-        def num(var, name, lo=None, hi=None):
+    def _read_number(self, name: str, var, naming: str):
+        """The checked value of one text field (None if blank and optional)."""
+        label, _lo, _hi, optional = NUMBER_RULES[name]
+        text = var.get().strip()
+        if not text and optional:
+            return None
+        if name in ("min_note", "max_note"):
             try:
-                value = float(var.get())
-            except ValueError:
-                raise ValueError(f"{name} must be a number") from None
-            if not math.isfinite(value):
-                raise ValueError(f"{name} must be a finite number")
-            if (lo is not None and value < lo) or (hi is not None and value > hi):
-                raise ValueError(f"{name} must be between {lo} and {hi}")
-            return value
+                return parse_note_name(text, naming)
+            except ValueError as exc:
+                raise ValueError(f"{label}: {exc}") from None
+        try:
+            value = float(text)
+        except ValueError:
+            raise ValueError(f"{label} must be a number") from None
+        value = check_setting(name, value)
+        if name == "min_duration_s":  # shown in ms; see _fill_form
+            value = float(Decimal(text).scaleb(-3))
+        return value
 
-        return Settings(
-            min_duration_s=num(self.v_min_dur, "Min duration", 0, 60000) / 1000,
-            min_confidence=num(self.v_min_conf, "Min confidence", 0, 1),
-            pre_roll_ms=num(self.v_pre, "Padding before", 0, 10000),
-            tail_ms=num(self.v_tail, "Padding after", 0, 10000),
-            takes_per_pitch=1 if self.v_best.get() else 0,
-            normalize_lufs=num(self.v_lufs, "Target LUFS", -70, 0) if self.v_norm.get() else None,
-            compress=self.v_comp.get(),
-            pitch_correct=self.v_pitch.get(),
-            pitch_correct_stage=self.v_stage.get(),
-            note_naming="ableton" if self.v_ableton.get() else "standard",
-            write_metadata=self.v_csv.get(),
-            write_sampler_map=self.v_map.get(),
-            write_sfz=self.v_sfz.get(),
-        )
+    def settings_from_form(self) -> Settings:
+        """Every setting in the form; raises ValueError naming the first bad field.
+
+        Options of a switched-off step are kept (and checked) too, so presets
+        remember them."""
+        naming = "ableton" if self.v_ableton.get() else "standard"
+        values = {name: var.get() for name, var in self.plain_vars.items()}
+        values["note_naming"] = naming
+        number_vars = dict(self.number_vars)
+        if self.v_norm.get():
+            if not self.v_lufs.get().strip():
+                raise ValueError("Target LUFS must be a number")
+            number_vars["normalize_lufs"] = self.v_lufs
+        else:
+            values["normalize_lufs"] = None
+        for name, var in number_vars.items():
+            try:
+                values[name] = self._read_number(name, var, naming)
+            except ValueError as exc:
+                step = self._switched_off_step(name)
+                if step:
+                    raise ValueError(f"{exc} (switch on {step} to edit it)") from None
+                raise
+        return settings_from_dict(values)
+
+    def _switched_off_step(self, name: str) -> str | None:
+        """The step whose toggle currently greys out this field, if any."""
+        if name == "max_gain_db" and not self.v_norm.get():
+            return "Loudness normalization"
+        if name.startswith("comp_") and not self.v_comp.get():
+            return "Compression"
+        if name in ("pitch_tolerance_cents", "skip_bend_cents") and not self.v_pitch.get():
+            return "Pitch correction"
+        return None
 
     def run(self):
         if self.running:
@@ -1763,7 +2091,7 @@ class PitchSplitterGUI:
                 raise ValueError("Choose at least one input audio file or folder.")
             settings = self.settings_from_form()
         except (ValueError, OSError) as exc:
-            self.messagebox.showerror("Pitch Splitter", str(exc), parent=self.root)
+            self._error(str(exc))
             return
         output = self.v_output.get().strip()
         self.running = True
@@ -1809,8 +2137,7 @@ class PitchSplitterGUI:
         try:
             open_folder(target)
         except Exception as exc:
-            self.messagebox.showerror("Pitch Splitter", f"Couldn't open {target}: {exc}",
-                                      parent=self.root)
+            self._error(f"Couldn't open {target}: {exc}")
 
 
 def run_gui(prefill: Path | None = None) -> int:
