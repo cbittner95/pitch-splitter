@@ -4,6 +4,7 @@ import json
 import math
 import subprocess
 import time
+from dataclasses import asdict, fields, replace
 from pathlib import Path
 
 import numpy as np
@@ -671,3 +672,167 @@ def test_gui_form_and_batch_run(tmp_path: Path, monkeypatch):
         assert "2 folder(s) written" in gui.v_status.get()
     finally:
         root.destroy()
+
+
+# Every field differs from its default, with values that %g or ms/s conversion would lose.
+CUSTOM = ps.Settings(
+    min_duration_s=0.1234567891, min_confidence=0.123456789, min_note=0, max_note=66,
+    max_overlap=0.25, merge_gap_ms=0.0, pre_roll_ms=12345.678, tail_ms=0.0,
+    fade_in_ms=1.5, fade_out_ms=33.0, fade_curve="linear", takes_per_pitch=3,
+    rank_by="isolation", normalize_lufs=-23.5, max_gain_db=None, compress=False,
+    comp_threshold_db=-20.25, comp_ratio=4.0, comp_attack_ms=3.0, comp_release_ms=250.0,
+    comp_makeup_db=-1.5, pitch_correct=False, pitch_tolerance_cents=7.0,
+    skip_bend_cents=66.7, peak_ceiling_db=-0.3, true_peak=True, zone_mode="root",
+    export_mode="velocity", ampeg_release_s=0.4, pitch_correct_stage="before",
+    note_naming="standard", write_metadata=False, write_sampler_map=False, write_sfz=False,
+)
+
+
+def test_settings_from_dict():
+    d = ps.Settings()
+    for f in fields(ps.Settings):
+        if f.name != "dry_run":
+            assert getattr(CUSTOM, f.name) != getattr(d, f.name), f.name
+    for s in (d, CUSTOM):
+        assert ps.settings_from_dict(json.loads(json.dumps(asdict(s)))) == s
+    assert ps.settings_from_dict({"nope": 1, "dry_run": True, "comp_ratio": 3}) == replace(
+        d, comp_ratio=3.0)
+    assert ps.settings_from_dict({"min_note": "C4", "note_naming": "standard"}).min_note == 60
+
+
+@pytest.mark.parametrize("data, message", [
+    ([], "JSON object"),
+    ({"compress": "false"}, "true or false"),
+    ({"comp_ratio": True}, "must be a number"),
+    ({"comp_ratio": None}, "must be a number"),
+    ({"tail_ms": float("nan")}, "finite"),
+    ({"tail_ms": 10 ** 400}, "finite"),
+    ({"takes_per_pitch": 1.5}, "whole number"),
+    ({"rank_by": "loudest"}, "one of"),
+    ({"rank_by": ["score"]}, "one of"),
+    ({"min_note": 61, "max_note": 60}, "Min note must be <= Max note"),
+])
+def test_settings_from_dict_rejects_bad_values(data, message):
+    with pytest.raises(ValueError, match=message):
+        ps.settings_from_dict(data)
+
+
+@pytest.fixture
+def make_gui(monkeypatch):
+    """Factory for a GUI with the given optional tools missing (all others found)."""
+    tk = pytest.importorskip("tkinter")
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        pytest.skip("no display")
+
+    def make(*missing):
+        monkeypatch.setattr(ps.importlib.util, "find_spec",
+                            lambda name: None if name in missing else object())
+        monkeypatch.setattr(ps.shutil, "which",
+                            lambda name: None if name in missing else f"/bin/{name}")
+        gui = ps.PitchSplitterGUI(root)
+        gui.errors = []
+        monkeypatch.setattr(gui.messagebox, "showerror",
+                            lambda _title, message, **_kw: gui.errors.append(message))
+        return gui
+
+    yield make
+    root.destroy()
+
+
+def choose(monkeypatch, gui, path: Path):
+    for name in ("askopenfilename", "asksaveasfilename"):
+        monkeypatch.setattr(gui.filedialog, name, lambda **_kw: str(path))
+
+
+@pytest.mark.parametrize("settings", [
+    ps.Settings(),
+    CUSTOM,
+    replace(CUSTOM, normalize_lufs=None, max_gain_db=12.0, compress=True, pitch_correct=True),
+    replace(ps.Settings(), min_duration_s=0.0, min_note=127, comp_makeup_db=0.0,
+            skip_bend_cents=0.0, takes_per_pitch=0),
+])
+def test_gui_preset_round_trip(make_gui, monkeypatch, tmp_path: Path, settings):
+    gui = make_gui()
+    assert gui.settings_from_form() == ps.Settings()
+    preset = tmp_path / "preset.json"
+    choose(monkeypatch, gui, preset)
+    gui._fill_form(settings)
+    assert gui.settings_from_form() == settings
+    gui.save_preset()
+    assert json.loads(preset.read_text("utf-8")) == asdict(settings)
+    gui.reset_defaults()
+    assert gui.settings_from_form() == ps.Settings()
+    gui.load_preset()
+    assert gui.settings_from_form() == settings
+    assert not gui.errors
+
+
+def test_gui_preset_with_missing_tools(make_gui, monkeypatch, tmp_path: Path):
+    gui = make_gui("rubberband", "pyloudnorm", "scipy")
+    preset = tmp_path / "preset.json"
+    preset.write_text(json.dumps({"pitch_correct": True, "normalize_lufs": -20,
+                                  "true_peak": True, "tail_ms": 9, "future": 1}))
+    choose(monkeypatch, gui, preset)
+    gui.load_preset()
+    s = gui.settings_from_form()
+    assert (s.pitch_correct, s.normalize_lufs, s.true_peak, s.tail_ms) == (False, None, False, 9)
+    assert gui.true_peak_check.instate(["disabled"])
+    assert all(w.instate(["disabled"]) for w in gui.norm_widgets + gui.pitch_widgets)
+    log = [item[1] for item in gui.queue.queue]
+    assert sum("skipped" in line for line in log) == 3
+
+    # A bad preset reports an error and leaves the form alone.
+    for text in ("{oops", "[]", '{"tail_ms": 1, "comp_ratio": 0}'):
+        preset.write_text(text)
+        gui.load_preset()
+        assert "preset.json" in gui.errors.pop()
+        assert gui.settings_from_form() == s
+
+
+def test_gui_toggles_disable_children(make_gui):
+    gui = make_gui()
+    for toggle, widgets in ((gui.v_norm, gui.norm_widgets), (gui.v_comp, gui.comp_widgets),
+                            (gui.v_pitch, gui.pitch_widgets)):
+        for on in (False, True):
+            toggle.set(on)
+            assert all(w.instate(["!disabled" if on else "disabled"]) for w in widgets)
+
+
+@pytest.mark.parametrize("var, text, message", [
+    ("v_min_dur", "-1", "Min duration must be >= 0"),
+    ("v_min_dur", "", "Min duration must be a number"),
+    ("v_min_conf", "1.1", "Min confidence must be between 0 and 1"),
+    ("v_max_overlap", "2", "Max overlap must be between 0 and 1"),
+    ("v_merge_gap", "-1", "Merge gap must be >= 0"),
+    ("v_fade_in", "inf", "Fade in must be a finite number"),
+    ("v_takes", "1.5", "Takes per pitch must be a whole number"),
+    ("v_min_note", "H2", "Min note: invalid note"),
+    ("v_min_note", "C5", "Min note must be <= Max note"),
+    ("v_lufs", "1", "Target LUFS must be <= 0"),
+    ("v_lufs", "", "Target LUFS must be a number"),
+    ("v_max_gain", "-1", "Max gain must be >= 0"),
+    ("v_ratio", "0.5", "Compressor ratio must be >= 1"),
+    ("v_makeup", "x", "Compressor makeup gain must be a number"),
+    ("v_skip_bend", "-1", "Skip bends must be >= 0"),
+    ("v_ceiling", "0.1", "Peak ceiling must be <= 0"),
+    ("v_ampeg", "-1", "Release time must be >= 0"),
+])
+def test_gui_validation(make_gui, tmp_path: Path, var, text, message):
+    gui = make_gui()
+    sf.write(str(tmp_path / "in.wav"), sine(261.63), 44100)
+    gui.v_inputs.set(str(tmp_path))
+    gui.v_max_note.set("C4")
+    getattr(gui, var).set(text)
+    gui.run()
+    assert not gui.running
+    assert len(gui.errors) == 1 and gui.errors[0].startswith(message)
+
+
+def test_gui_error_in_switched_off_step_names_the_step(make_gui):
+    gui = make_gui()
+    gui.v_ratio.set("0")
+    gui.v_comp.set(False)
+    with pytest.raises(ValueError, match="switch on Compression"):
+        gui.settings_from_form()
