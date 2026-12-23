@@ -11,23 +11,25 @@ writes `metadata.csv`, an SFZ instrument and a JSON sampler map.
 
 ```bash
 # Python 3.10 or 3.11
-pip install basic-pitch soundfile "numpy<2" "setuptools<81" pyloudnorm
+pip install basic-pitch soundfile librosa "numpy<2" "setuptools<81" pyloudnorm
+# Or install this repo in editable mode (also adds the `pitch-splitter` CLI):
+pip install -e ".[dev]"
 ```
 
 `numpy<2` and `setuptools<81` keep basic-pitch's TensorFlow 2.14 and its
 `resampy` dependency working. `pyloudnorm` is used for loudness
-normalization.
+normalization, and `librosa` is used for pitch-correction detuning analysis.
 
 Optional system tools:
 
 | Tool | Needed for | macOS | Debian/Ubuntu |
 | --- | --- | --- | --- |
 | ffmpeg | M4A/AAC, Opus, WMA, video files, and anything else soundfile can't read | `brew install ffmpeg` | `sudo apt install ffmpeg` |
-| Rubber Band CLI | `--pitch-correct` | `brew install rubberband` | `sudo apt install rubberband-cli` |
+| Rubber Band CLI | `--pitch-correct` (alongside `librosa`) | `brew install rubberband` | `sudo apt install rubberband-cli` |
 | tkinter | dialog mode only | included with python.org Python | `sudo apt install python3-tk` |
 
-If pyloudnorm or Rubber Band is missing, the default normalization or pitch
-correction is skipped with a warning and the rest of the run goes ahead.
+If `pyloudnorm`, `librosa`, or Rubber Band is missing, the default normalization
+or pitch correction is skipped with a warning and the rest of the run goes ahead.
 Asking for that step with a flag (`--normalize-lufs`, `--pitch-correct`)
 exits with an error instead.
 
@@ -82,6 +84,7 @@ ceiling → fades.
 | --- | --- | --- |
 | `--raw` | off | Keep every take and skip normalization, compression and pitch correction: the original unprocessed output. Flags given alongside it still apply (e.g. `--raw --compress`). |
 | `--normalize-lufs LUFS` | -18 | Normalize each slice to this integrated loudness. Slices shorter than 400 ms are measured with a shortened gating block. |
+| `--max-gain-db DB` | 24 | Cap positive normalization boost so very quiet bleed doesn't amplify noise |
 | `--no-normalize` | | Skip loudness normalization |
 | `--compress` / `--no-compress` | on | Compress each slice (peak detector, channels linked) |
 | `--comp-threshold-db` | -12 | Threshold |
@@ -106,12 +109,14 @@ make the reading less precise.
 | `--zone-mode` | `spread` | `spread`: zones fill the keys between root notes and reach 12 semitones beyond the lowest and highest. `root`: each zone is only its root key. |
 | `--json` | off | Print one JSON object to stdout (progress goes to stderr) |
 
-The JSON has `output_dir`, `decoder`, `metadata_csv`, `sfz`, `sampler_map`,
-`notes_detected`, `notes_passed_filters`, `notes_kept`, `settings`,
-`warnings` (steps skipped for a missing tool) and a `slices` list. On failure it is `{"error": "..."}`.
+The JSON has `version`, `schema_version`, `output_dir`, `decoder`, `metadata_csv`,
+`sfz`, `sampler_map`, `notes_detected`, `notes_passed_filters`, `notes_kept`,
+`settings`, `warnings` (skipped steps, ignored flags, or empty-result notices)
+and a `slices` list. On failure (including exit code 2 argument/tool errors)
+it is `{"error": "..."}`.
 
 Exit codes: `0` success, `1` processing error, `2` bad arguments, a missing
-tool for a requested feature, or dialog mode with no display/tkinter.
+tool for a requested feature, or dialog mode with no display/tkinter, `130` interrupted.
 
 ## Output
 
