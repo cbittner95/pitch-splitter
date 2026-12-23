@@ -59,21 +59,27 @@ python pitch_splitter.py song.wav -o ./out --json > result.json
 | `-o`, `--output-dir` | current directory | Parent folder for the new slices folder (created if missing) |
 | `--min-duration` | 0.15 | Drop notes shorter than this many seconds |
 | `--min-confidence` | 0.3 | Drop notes below this amplitude/confidence (0–1) |
+| `--min-note` / `--max-note` | none | Drop notes outside this MIDI number or note name (e.g. `C1`, `96`) |
+| `--max-overlap` | none | Drop notes overlapped by other detected notes more than this fraction (0–1) |
+| `--merge-gap-ms` | none | Merge overlapping or closely spaced detections of the same pitch (ms) |
 | `--pre-roll-ms` | 5 | Padding before each note onset |
 | `--tail-ms` | 5 | Padding after each note end |
-| `--fade-ms` | 5 | Fade-in/out length to prevent clicks (applied last) |
+| `--fade-in-ms` | 2 (5 with `--raw`) | Fade-in length to prevent clicks while preserving transients |
+| `--fade-out-ms` | 10 (5 with `--raw`) | Fade-out length to smooth note endings |
+| `--fade-ms` | | Set both fade-in and fade-out to the same length |
+| `--fade-curve` | `cosine` (`linear` with `--raw`) | `cosine` or `linear` fade shape |
 
 ### Take selection (per pitch, before any processing)
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `--takes-per-pitch N` | 1 (0 with `--raw`) | Keep only the N best takes of each pitch; 0 keeps all. Extra kept takes become round robins. |
-| `--rank-by` | `score` | `score`, `rms`, `peak`, `confidence` or `duration` |
+| `--takes-per-pitch N` | 1 (0 with `--raw`) | Keep only the N best takes of each pitch; 0 keeps all. Extra kept takes become round robins or velocity layers. |
+| `--rank-by` | `score` | `score`, `isolation`, `rms`, `peak`, `confidence` or `duration` |
 
 Every take is ranked within its pitch even when all are kept (`take_rank` in
-the metadata). `score` is a weighted mix of confidence (0.4), RMS (0.3),
-duration (0.2) and peak (0.1), each divided by the best value among takes of
-the same pitch. The weights are `SCORE_WEIGHTS` at the top of the script.
+the metadata). `score` is a weighted mix of confidence (0.30), isolation
+`1 - overlap_ratio` (0.30), RMS (0.20), duration (0.15, capped at 4 s) and peak
+(0.05). The weights are `SCORE_WEIGHTS` at the top of the script.
 
 ### Processing (on by default, conservative settings)
 
@@ -82,7 +88,7 @@ ceiling → fades.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `--raw` | off | Keep every take and skip normalization, compression and pitch correction: the original unprocessed output. Flags given alongside it still apply (e.g. `--raw --compress`). |
+| `--raw` | off | Keep every take, use 5 ms linear fades, and skip normalization, compression and pitch correction: the original unprocessed output. Flags given alongside it still apply (e.g. `--raw --compress`). |
 | `--normalize-lufs LUFS` | -18 | Normalize each slice to this integrated loudness. Slices shorter than 400 ms are measured with a shortened gating block. |
 | `--max-gain-db DB` | 24 | Cap positive normalization boost so very quiet bleed doesn't amplify noise |
 | `--no-normalize` | | Skip loudness normalization |
@@ -94,26 +100,31 @@ ceiling → fades.
 | `--comp-makeup-db` | auto | Gain after compression. Auto restores each slice's loudness from before compression, so a normalization target still holds. |
 | `--pitch-correct` / `--no-pitch-correct` | on | Snap each slice to the nearest semitone with Rubber Band, preserving formants |
 | `--pitch-tolerance-cents` | 5 | Leave slices this close to the semitone untouched |
+| `--skip-bend-cents` | off | Skip pitch correction when basic-pitch's pitch-bend range reaches this many cents (1/3-semitone bin resolution) |
 | `--peak-ceiling-db` | -1 | When any processing is on, lower slices whose peak exceeds this |
+| `--true-peak` | off | Use 4×-oversampled inter-sample peak measurement for `--peak-ceiling-db` (needs `scipy`) |
 
-Pitch correction measures each slice's detuning with librosa's pYIN, using
-only readings within ±50 cents of the detected note, then shifts by the
-opposite amount. Slices with no stable reading are left unchanged (empty
-`pitch_offset_cents`). Because slices come from a mix, overlapping notes can
-make the reading less precise.
+Pitch correction measures each slice's detuning with librosa's pYIN (trimming
+brief attack/release edges when possible), using only readings within ±50 cents
+of the detected note, then shifts by the opposite amount. Slices with no stable
+reading are left unchanged (empty `pitch_offset_cents`). Because slices come
+from a mix, overlapping notes can make the reading less precise.
 
 ### Sampler export and JSON output
 
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `--zone-mode` | `spread` | `spread`: zones fill the keys between root notes and reach 12 semitones beyond the lowest and highest. `root`: each zone is only its root key. |
+| `--export-mode` | `round-robin` | `round-robin`: multiple takes cycle (`seq_length`/`seq_position`). `velocity`: map takes softest-to-loudest across `lovel`/`hivel`. |
+| `--ampeg-release` | 0.05 | SFZ global `ampeg_release` time in seconds |
+| `--dry-run` | off | Detect, filter and rank notes without processing or writing any files |
 | `--json` | off | Print one JSON object to stdout (progress goes to stderr) |
 
-The JSON has `version`, `schema_version`, `output_dir`, `decoder`, `metadata_csv`,
-`sfz`, `sampler_map`, `notes_detected`, `notes_passed_filters`, `notes_kept`,
-`settings`, `warnings` (skipped steps, ignored flags, or empty-result notices)
-and a `slices` list. On failure (including exit code 2 argument/tool errors)
-it is `{"error": "..."}`.
+The JSON has `version`, `schema_version`, `dry_run`, `output_dir`, `decoder`,
+`metadata_csv`, `sfz`, `sampler_map`, `notes_detected`, `notes_passed_filters`,
+`notes_kept`, `settings`, `warnings` (skipped steps, ignored flags, or
+empty-result notices) and a `slices` list. On failure (including exit code 2
+argument/tool errors) it is `{"error": "..."}`.
 
 Exit codes: `0` success, `1` processing error, `2` bad arguments, a missing
 tool for a requested feature, or dialog mode with no display/tkinter, `130` interrupted.
@@ -127,16 +138,17 @@ is overwritten) containing:
   channel count, sorted by pitch, then time.
 - **`metadata.csv`**: the original seven columns (`filename`, `midi_note`,
   `note_name`, `start_time_s`, `end_time_s`, `duration_s`, `confidence`)
-  followed by `take_rank`, `takes_at_pitch`, `score`, `rms_db`, `peak_db`
-  and, when that processing step ran, `lufs_before`, `gain_db`,
-  `comp_max_gr_db`, `comp_makeup_db`, `pitch_offset_cents`,
-  `pitch_shift_cents` and `peak_limit_db`.
+  followed by `take_rank`, `takes_at_pitch`, `score`, `rms_db`, `peak_db`,
+  the processing columns (`lufs_before`, `gain_db`, `comp_max_gr_db`,
+  `comp_makeup_db`, `pitch_offset_cents`, `pitch_shift_cents`, `peak_limit_db`,
+  `lufs_after`), plus `overlap_ratio` and `bend_range_cents`.
 - **`<input_stem>.sfz`**: one `<group>` per root note with `lokey`/`hikey`/
   `pitch_keycenter`. Several takes of a note become round robins
-  (`seq_length`/`seq_position`, best take first). Opens in SFZ players and
-  samplers that import SFZ.
-- **`sampler_map.json`**: the same zones and round-robin groups as plain
-  JSON, for other samplers or scripts.
+  (`seq_length`/`seq_position`, best take first) or velocity layers
+  (`lovel`/`hivel`, softest to loudest, with `--export-mode velocity`). Opens in
+  SFZ players and samplers that import SFZ.
+- **`sampler_map.json`**: the same zones and round-robin or velocity-layer
+  groups as plain JSON, for other samplers or scripts.
 
 With `--raw`, the WAVs are identical to the script's original output.
 

@@ -281,8 +281,8 @@ def test_settings_from_args_validation_and_warnings(tmp_path: Path):
     assert settings.takes_per_pitch == 0
     assert any("--max-gain-db ignored" in w for w in warnings)
     assert any("compressor options ignored" in w for w in warnings)
-    assert any("--pitch-tolerance-cents ignored" in w for w in warnings)
-    assert any("--peak-ceiling-db ignored" in w for w in warnings)
+    assert any("pitch-correction options ignored" in w for w in warnings)
+    assert any("peak-ceiling options ignored" in w for w in warnings)
 
 
 def test_end_to_end_process_with_mocked_detection(tmp_path: Path, monkeypatch):
@@ -344,3 +344,201 @@ def test_run_cli_keyboard_interrupt_json(tmp_path: Path, monkeypatch, capsys):
     assert code == 130
     payload = json.loads(capsys.readouterr().out)
     assert payload["error"] == "Interrupted"
+
+
+def test_parse_note_name():
+    assert ps.parse_note_name("60") == 60
+    assert ps.parse_note_name("C3") == 60
+    assert ps.parse_note_name("c#3") == 61
+    assert ps.parse_note_name("Db3") == 61
+    assert ps.parse_note_name("Bb4") == 82
+    assert ps.parse_note_name("C-2") == 0
+    assert ps.parse_note_name("G8") == 127
+    for bad in ("H3", "128", "-1", "C9", "nope"):
+        with pytest.raises(ValueError):
+            ps.parse_note_name(bad)
+
+
+def test_apply_fades_separate_in_out_and_cosine():
+    audio = np.ones((100, 1), dtype=np.float32)
+    faded = ps.apply_fades(audio, fade_in_len=10, fade_out_len=20, curve="cosine")
+    assert faded[0, 0] == 0.0
+    assert faded[-1, 0] == 0.0
+    assert np.all(faded[10:80] == 1.0)
+    # Cosine midpoint should be close to 0.5 and strictly smoother than linear at edges
+    assert math.isclose(float(faded[1, 0]), 0.5 * (1 - math.cos(math.pi * (1 / 9))), rel_tol=1e-5)
+    assert float(faded[1, 0]) < 1 / 9
+
+
+def test_compute_overlap_ratios_uses_union_of_others():
+    events = [
+        (0.0, 1.0, 60, 0.9, None),
+        (0.2, 0.7, 64, 0.8, None),
+        (0.4, 0.8, 67, 0.8, None),  # overlaps 0.2..0.7 -> union is 0.2..0.8 (0.6 s)
+        (2.0, 2.5, 62, 0.9, None),  # completely isolated
+    ]
+    ratios = ps.compute_overlap_ratios(events)
+    assert math.isclose(ratios[0], 0.6, abs_tol=1e-6)
+    assert math.isclose(ratios[1], 1.0, abs_tol=1e-6)
+    assert math.isclose(ratios[2], 1.0, abs_tol=1e-6)
+    assert ratios[3] == 0.0
+
+
+def test_merge_close_same_pitch():
+    events = [
+        (0.0, 0.3, 60, 0.7, 33.3),
+        (0.32, 0.6, 60, 0.9, 66.7),  # gap = 20 ms
+        (0.1, 0.5, 64, 0.8, None),   # different pitch
+        (0.9, 1.2, 60, 0.6, None),   # gap = 300 ms
+    ]
+    merged = ps.merge_close_same_pitch(events, merge_gap_ms=30.0)
+    assert len(merged) == 3
+    c3_first = [e for e in merged if e[2] == 60][0]
+    assert math.isclose(c3_first[0], 0.0)
+    assert math.isclose(c3_first[1], 0.6)
+    assert math.isclose(c3_first[3], 0.9)
+    assert math.isclose(c3_first[4], 66.7)
+
+
+def test_bend_range_cents_of():
+    assert ps.bend_range_cents_of(None) is None
+    assert ps.bend_range_cents_of([]) is None
+    assert math.isclose(ps.bend_range_cents_of([-1, 0, 2]), 100.0, abs_tol=1e-6)
+
+
+def test_rank_and_select_prefers_isolated_take():
+    clean = make_take(60, 0, sine(261.63, amp=0.5), confidence=0.8)
+    clean.overlap_ratio = 0.0
+    buried = make_take(60, 20000, sine(261.63, amp=0.55), confidence=0.85)
+    buried.overlap_ratio = 0.9
+
+    kept = ps.rank_and_select([buried, clean], "score", 1)
+    assert kept[0] is clean
+    kept_iso = ps.rank_and_select([buried, clean], "isolation", 1)
+    assert kept_iso[0] is clean
+    assert math.isclose(kept_iso[0].score, 1.0)
+
+
+def test_pitch_correct_skips_wide_bend(monkeypatch):
+    def should_not_run(*_args, **_kwargs):
+        raise AssertionError("estimate_offset_cents should be skipped for bent note")
+
+    monkeypatch.setattr(ps, "estimate_offset_cents", should_not_run)
+    audio = sine(440.0)
+    info: dict = {}
+    s = ps.Settings(pitch_correct=True, skip_bend_cents=60.0)
+    out = ps.pitch_correct(audio, 44100, 69, s, info, bend_range_cents=66.7)
+    assert np.array_equal(out, audio)
+    assert info["pitch_offset_cents"] is None
+    assert info["pitch_shift_cents"] == 0.0
+
+
+def test_true_peak_and_lufs_after_reported():
+    sr = 44100
+    # Construct a near-Nyquist signal whose inter-sample peak exceeds sample peak
+    t = np.arange(sr // 2) / sr
+    wave = (0.9 * np.sin(2 * np.pi * (sr * 0.25) * t + np.pi / 4)).astype(np.float32)
+    audio = np.repeat(wave[:, np.newaxis], 2, axis=1)
+    assert ps.true_peak_of(audio) >= ps.peak_of(audio)
+
+    take = make_take(69, 0, sine(440.0, sr=sr, duration_s=0.5, amp=0.8))
+    s = ps.Settings(
+        normalize_lufs=-18.0, compress=True, pitch_correct=False,
+        peak_ceiling_db=-3.0, true_peak=True,
+    )
+    out = ps.process_take(take, sr, s)
+    assert out.dtype == np.float32
+    assert math.isfinite(take.processing["lufs_after"])
+
+
+def test_velocity_layer_export_and_ampeg_release(tmp_path: Path):
+    sr = 44100
+    soft = make_take(60, 0, sine(261.63, amp=0.2), confidence=0.9)
+    soft.take_rank = 1
+    soft.filename = "060_C3_001.wav"
+    mid = make_take(60, 22050, sine(261.63, amp=0.5), confidence=0.8)
+    mid.take_rank = 2
+    mid.filename = "060_C3_002.wav"
+    loud = make_take(60, 44100, sine(261.63, amp=0.9), confidence=0.7)
+    loud.take_rank = 3
+    loud.filename = "060_C3_003.wav"
+
+    sfz_path, map_path = ps.write_sampler_files(
+        tmp_path, "vel", [loud, soft, mid], sr, "root", "vel.wav",
+        export_mode="velocity", ampeg_release_s=0.25,
+    )
+    sfz = sfz_path.read_text(encoding="utf-8")
+    assert "ampeg_release=0.25" in sfz
+    assert "seq_length=" not in sfz
+    assert "sample=060_C3_001.wav lovel=1 hivel=42" in sfz
+    assert "sample=060_C3_002.wav lovel=43 hivel=84" in sfz
+    assert "sample=060_C3_003.wav lovel=85 hivel=127" in sfz
+
+    data = json.loads(map_path.read_text(encoding="utf-8"))
+    assert data["export_mode"] == "velocity"
+    assert data["ampeg_release_s"] == 0.25
+    assert data["zones"][0]["velocity_layer_count"] == 3
+
+
+def test_dry_run_and_note_overlap_filters(tmp_path: Path, monkeypatch):
+    sr = 44100
+    wav_path = tmp_path / "poly.wav"
+    sf.write(str(wav_path), sine(261.63, sr=sr, duration_s=1.0, amp=0.5), sr)
+
+    monkeypatch.setattr(
+        ps, "detect_notes",
+        lambda _p: [
+            (0.0, 0.4, 48, 0.9, []),       # C2 - below min_note C3
+            (0.0, 0.4, 60, 0.9, [-1, 1]),  # C3 - overlaps C2 -> 1.0
+            (0.5, 0.9, 64, 0.9, [0, 0]),   # E3 - isolated -> 0.0
+        ],
+    )
+    out_parent = tmp_path / "out"
+    s = ps.Settings(
+        min_note=60, max_note=72, max_overlap=0.5, dry_run=True,
+        normalize_lufs=-18.0, pitch_correct=True,
+    )
+    summary = ps.process(wav_path, out_parent, s)
+    assert summary["dry_run"] is True
+    assert summary["output_dir"] is None
+    assert not out_parent.exists()
+    assert summary["notes_kept"] == 1
+    assert summary["slices"][0]["midi_note"] == 64
+    assert summary["slices"][0]["overlap_ratio"] == 0.0
+
+
+def test_settings_from_args_priority_2_flags(tmp_path: Path):
+    dummy = tmp_path / "a.wav"
+    dummy.write_bytes(b"")
+
+    parser = ps.build_parser()
+    args = parser.parse_args([
+        str(dummy), "--min-note", "C2", "--max-note", "C5",
+        "--max-overlap", "0.4", "--merge-gap-ms", "25",
+        "--fade-in-ms", "1.5", "--fade-out-ms", "12", "--fade-curve", "linear",
+        "--export-mode", "velocity", "--ampeg-release", "0.2", "--dry-run",
+    ])
+    s, _warnings = ps.settings_from_args(args, parser)
+    assert s.min_note == 48
+    assert s.max_note == 84
+    assert s.max_overlap == 0.4
+    assert s.merge_gap_ms == 25.0
+    assert s.fade_in_ms == 1.5
+    assert s.fade_out_ms == 12.0
+    assert s.fade_curve == "linear"
+    assert s.export_mode == "velocity"
+    assert s.ampeg_release_s == 0.2
+    assert s.dry_run is True
+
+    # --raw keeps original 5 ms linear fades
+    raw_args = parser.parse_args([str(dummy), "--raw"])
+    raw_s, _ = ps.settings_from_args(raw_args, parser)
+    assert raw_s.fade_in_ms == ps.FADE_MS
+    assert raw_s.fade_out_ms == ps.FADE_MS
+    assert raw_s.fade_curve == "linear"
+
+    # --min-note > --max-note rejected
+    bad_args = parser.parse_args([str(dummy), "--min-note", "C5", "--max-note", "C2"])
+    with pytest.raises(SystemExit) as exc:
+        ps.settings_from_args(bad_args, parser)
+    assert exc.value.code == 2

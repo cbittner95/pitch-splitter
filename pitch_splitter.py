@@ -47,15 +47,30 @@ MIN_NOTE_DURATION_S = 0.15  # drop notes shorter than this (seconds)
 MIN_CONFIDENCE = 0.3        # drop notes whose basic-pitch amplitude is below this (0-1)
 PRE_ROLL_MS = 5.0           # padding kept before each detected onset (ms)
 TAIL_MS = 5.0               # padding kept after each detected offset (ms)
-FADE_MS = 5.0               # linear fade-in / fade-out length (ms) to prevent clicks
+FADE_MS = 5.0               # legacy symmetric fade length used by --raw / --fade-ms (ms)
+FADE_IN_MS = 2.0            # short fade-in to preserve transients (ms)
+FADE_OUT_MS = 10.0          # gentle fade-out to avoid abrupt cutoffs (ms)
+FADE_CURVE = "cosine"       # cosine | linear
 OUTPUT_SUBTYPE = "PCM_24"   # uncompressed 24-bit PCM WAV
+
+# Filtering and deduplication
+MIN_NOTE = None             # optional minimum MIDI pitch (0-127 or name like C1)
+MAX_NOTE = None             # optional maximum MIDI pitch (0-127 or name like C6)
+MAX_OVERLAP = None          # drop notes overlapping other notes more than this (0-1)
+MERGE_GAP_MS = None         # merge same-pitch detections separated by <= this gap (ms)
 
 # Take selection (per MIDI pitch)
 TAKES_PER_PITCH = 1         # keep the N best takes of each pitch; 0 = keep all
-RANK_BY = "score"           # score | rms | peak | confidence | duration
-# Weights of the composite "score". Each metric is first divided by the best
-# value among takes of the same pitch, so it lies in 0-1.
-SCORE_WEIGHTS = {"confidence": 0.4, "rms": 0.3, "duration": 0.2, "peak": 0.1}
+RANK_BY = "score"           # score | isolation | rms | peak | confidence | duration
+# Weights of the composite "score". Each metric is scaled to 0-1 within the pitch.
+SCORE_WEIGHTS = {
+    "confidence": 0.30,
+    "isolation": 0.30,
+    "rms": 0.20,
+    "duration": 0.15,
+    "peak": 0.05,
+}
+MAX_SCORE_DURATION_S = 4.0  # cap duration contribution so merged pads don't dominate
 
 # Processing: on by default with conservative settings (--raw turns it all off)
 NORMALIZE_LUFS = -18.0      # loudness target for each slice; None = off
@@ -68,12 +83,16 @@ COMP_RELEASE_MS = 100.0
 COMP_MAKEUP_DB = None       # dB after compression; None = auto (restore pre-comp loudness)
 PITCH_CORRECT = True        # snap slices to the nearest semitone (formant-preserving)
 PITCH_TOLERANCE_CENTS = 5.0 # leave slices this close to the semitone untouched
+SKIP_BEND_CENTS = None      # skip pitch correction if basic-pitch bend range >= this (cents)
 MAX_PITCH_ANALYSIS_S = 3.0  # cap audio window sent to pYIN so long pads stay fast
-PEAK_CEILING_DB = -1.0      # sample-peak limit applied after any processing (dBFS)
+PEAK_CEILING_DB = -1.0      # peak limit applied after any processing (dBFS)
+TRUE_PEAK = False           # measure 4x-oversampled inter-sample peak for ceiling (needs scipy)
 
 # Sampler mapping
 ZONE_MODE = "spread"        # spread: fill key gaps between roots; root: one key per root
 ZONE_EDGE_SEMITONES = 12    # in spread mode, how far the lowest/highest zones extend
+EXPORT_MODE = "round-robin" # round-robin | velocity
+AMPEG_RELEASE_S = 0.05      # SFZ <global> ampeg_release (seconds)
 # ---------------------------------------------------------------------------
 
 import argparse
@@ -108,7 +127,14 @@ AUDIO_FILETYPES = [
     ("M4A / AAC / MP4", "*.m4a *.aac *.mp4 *.M4A *.AAC *.MP4"),
     ("All files", "*.*"),
 ]
-RANK_METRICS = ("score", "rms", "peak", "confidence", "duration")
+RANK_METRICS = ("score", "isolation", "rms", "peak", "confidence", "duration")
+FADE_CURVES = ("cosine", "linear")
+EXPORT_MODES = ("round-robin", "velocity")
+_NOTE_OFFSETS = {
+    "C": 0, "C#": 1, "DB": 1, "D": 2, "D#": 3, "EB": 3, "E": 4, "FB": 4,
+    "E#": 5, "F": 5, "F#": 6, "GB": 6, "G": 7, "G#": 8, "AB": 8, "A": 9,
+    "A#": 10, "BB": 10, "B": 11, "CB": 11, "B#": 0,
+}
 
 
 @dataclass
@@ -116,9 +142,15 @@ class Settings:
     """All tunable options for one run (defaults come from the constants above)."""
     min_duration_s: float = MIN_NOTE_DURATION_S
     min_confidence: float = MIN_CONFIDENCE
+    min_note: int | None = MIN_NOTE
+    max_note: int | None = MAX_NOTE
+    max_overlap: float | None = MAX_OVERLAP
+    merge_gap_ms: float | None = MERGE_GAP_MS
     pre_roll_ms: float = PRE_ROLL_MS
     tail_ms: float = TAIL_MS
-    fade_ms: float = FADE_MS
+    fade_in_ms: float = FADE_IN_MS
+    fade_out_ms: float = FADE_OUT_MS
+    fade_curve: str = FADE_CURVE
     takes_per_pitch: int = TAKES_PER_PITCH
     rank_by: str = RANK_BY
     normalize_lufs: float | None = NORMALIZE_LUFS
@@ -131,8 +163,13 @@ class Settings:
     comp_makeup_db: float | None = COMP_MAKEUP_DB
     pitch_correct: bool = PITCH_CORRECT
     pitch_tolerance_cents: float = PITCH_TOLERANCE_CENTS
+    skip_bend_cents: float | None = SKIP_BEND_CENTS
     peak_ceiling_db: float = PEAK_CEILING_DB
+    true_peak: bool = TRUE_PEAK
     zone_mode: str = ZONE_MODE
+    export_mode: str = EXPORT_MODE
+    ampeg_release_s: float = AMPEG_RELEASE_S
+    dry_run: bool = False
 
     @property
     def any_processing(self) -> bool:
@@ -150,6 +187,8 @@ class Take:
     audio: np.ndarray = field(repr=False)  # (frames, channels) float32
     rms_db: float = 0.0
     peak_db: float = 0.0
+    overlap_ratio: float = 0.0
+    bend_range_cents: float | None = None
     score: float = 0.0
     take_rank: int = 0        # 1 = best take of this pitch
     takes_at_pitch: int = 0   # candidates of this pitch before selection
@@ -164,6 +203,25 @@ def midi_to_ableton_name(midi: int) -> str:
     """MIDI note number -> Ableton-style name, where MIDI 60 = C3 (sharps only)."""
     octave = midi // 12 - 2
     return f"{NOTE_NAMES[midi % 12]}{octave}"
+
+
+def parse_note_name(value: str) -> int:
+    """Parse a MIDI note number ('60') or Ableton note name ('C3', 'F#2', 'Bb4')."""
+    text = value.strip()
+    if re.fullmatch(r"-?\d+", text):
+        midi = int(text)
+    else:
+        match = re.fullmatch(r"([A-Ga-g][#bB]?)(-?\d+)", text)
+        if not match:
+            raise ValueError(f"invalid note {value!r} (use MIDI 0-127 or e.g. C3, F#2, Bb4)")
+        name = match.group(1).upper()
+        if name not in _NOTE_OFFSETS:
+            raise ValueError(f"invalid note name {value!r}")
+        octave = int(match.group(2))
+        midi = (octave + 2) * 12 + _NOTE_OFFSETS[name]
+    if not 0 <= midi <= 127:
+        raise ValueError(f"note {value!r} (MIDI {midi}) is outside 0-127")
+    return midi
 
 
 def unique_output_dir(parent: Path, stem: str) -> Path:
@@ -184,22 +242,55 @@ def peak_of(x: np.ndarray) -> float:
     return float(np.max(np.abs(x))) if x.size else 0.0
 
 
+def true_peak_of(x: np.ndarray, oversample: int = 4) -> float:
+    """Approximate inter-sample peak via polyphase oversampling (falls back if empty)."""
+    if not x.size:
+        return 0.0
+    from scipy.signal import resample_poly
+
+    sample_peak = peak_of(x)
+    if x.shape[0] < 2:
+        return sample_peak
+    upsampled = resample_poly(x, oversample, 1, axis=0)
+    return max(sample_peak, float(np.max(np.abs(upsampled))))
+
+
 def rms_of(x: np.ndarray) -> float:
     return float(np.sqrt(np.mean(np.square(x, dtype=np.float64)))) if x.size else 0.0
 
 
-def apply_fades(segment: np.ndarray, fade_len: int) -> np.ndarray:
-    """Apply a linear fade-in and fade-out of fade_len samples (in place on a copy)."""
+def _fade_ramp(length: int, curve: str, dtype) -> np.ndarray:
+    lin = np.linspace(0.0, 1.0, length, dtype=np.float64)
+    if curve == "cosine":
+        ramp = 0.5 * (1.0 - np.cos(np.pi * lin))
+    else:
+        ramp = lin
+    return ramp.astype(dtype)
+
+
+def apply_fades(
+    segment: np.ndarray,
+    fade_in_len: int,
+    fade_out_len: int | None = None,
+    curve: str = "linear",
+) -> np.ndarray:
+    """Apply fade-in and fade-out ramps on a copy of segment."""
+    if fade_out_len is None:
+        fade_out_len = fade_in_len
     segment = segment.copy()
     n = segment.shape[0]
-    fade_len = min(fade_len, n // 2)
-    if fade_len <= 0:
-        return segment
-    ramp = np.linspace(0.0, 1.0, fade_len, dtype=segment.dtype)
-    if segment.ndim == 2:
-        ramp = ramp[:, np.newaxis]  # broadcast across channels
-    segment[:fade_len] *= ramp
-    segment[n - fade_len:] *= ramp[::-1]
+    fade_in_len = min(max(0, fade_in_len), n // 2)
+    fade_out_len = min(max(0, fade_out_len), n - fade_in_len)
+    if fade_in_len > 0:
+        ramp_in = _fade_ramp(fade_in_len, curve, segment.dtype)
+        if segment.ndim == 2:
+            ramp_in = ramp_in[:, np.newaxis]
+        segment[:fade_in_len] *= ramp_in
+    if fade_out_len > 0:
+        ramp_out = _fade_ramp(fade_out_len, curve, segment.dtype)[::-1]
+        if segment.ndim == 2:
+            ramp_out = ramp_out[:, np.newaxis]
+        segment[n - fade_out_len:] *= ramp_out
     return segment
 
 
@@ -225,6 +316,8 @@ def drop_unavailable_steps(s: Settings, explicit: set[str] = frozenset()) -> lis
             )
         if pitch_missing:
             missing["pitch_correct"] = ("Pitch correction", "; ".join(pitch_missing))
+    if s.true_peak and importlib.util.find_spec("scipy") is None:
+        missing["true_peak"] = ("True-peak ceiling", "scipy is not installed (pip install scipy)")
     for step, (label, reason) in missing.items():
         if step in explicit:
             raise ToolMissing(f"{label} needs a missing tool: {reason}")
@@ -232,6 +325,8 @@ def drop_unavailable_steps(s: Settings, explicit: set[str] = frozenset()) -> lis
         s.normalize_lufs = None
     if "pitch_correct" in missing:
         s.pitch_correct = False
+    if "true_peak" in missing:
+        s.true_peak = False
     return [f"{label} skipped: {reason}" for label, reason in missing.values()]
 
 
@@ -290,23 +385,107 @@ def detect_notes(audio_path: Path):
 # ---------------------------------------------------------------------------
 # 3. Selection and ranking (runs on raw slices, before any processing)
 # ---------------------------------------------------------------------------
-def rank_and_select(takes: list[Take], rank_by: str, takes_per_pitch: int) -> list[Take]:
+def bend_range_cents_of(pitch_bends) -> float | None:
+    """Return pitch-bend range in cents from basic-pitch pitch_bends, if present.
+
+    basic-pitch reports bends in units of 1/3 semitone (~33.3 cents per bin).
+    """
+    if pitch_bends is None:
+        return None
+    arr = np.asarray(pitch_bends, dtype=np.float64)
+    if arr.size == 0 or not np.any(np.isfinite(arr)):
+        return None
+    finite = arr[np.isfinite(arr)]
+    return float((finite.max() - finite.min()) * (100.0 / 3.0))
+
+
+def compute_overlap_ratios(
+    events: list[tuple[float, float, int, float, float | None]],
+) -> list[float]:
+    """For each event (start, end, pitch, conf, bend), return fraction of its duration
+    overlapped by the union of all other events."""
+    ratios = []
+    for i, (s1, e1, *_rest) in enumerate(events):
+        dur = e1 - s1
+        if dur <= 0:
+            ratios.append(0.0)
+            continue
+        spans = []
+        for j, (s2, e2, *_other) in enumerate(events):
+            if i == j:
+                continue
+            lo, hi = max(s1, s2), min(e1, e2)
+            if hi > lo:
+                spans.append((lo, hi))
+        if not spans:
+            ratios.append(0.0)
+            continue
+        spans.sort()
+        covered = 0.0
+        cur_lo, cur_hi = spans[0]
+        for lo, hi in spans[1:]:
+            if lo <= cur_hi:
+                cur_hi = max(cur_hi, hi)
+            else:
+                covered += cur_hi - cur_lo
+                cur_lo, cur_hi = lo, hi
+        covered += cur_hi - cur_lo
+        ratios.append(min(1.0, covered / dur))
+    return ratios
+
+
+def merge_close_same_pitch(
+    events: list[tuple[float, float, int, float, float | None]],
+    merge_gap_ms: float,
+) -> list[tuple[float, float, int, float, float | None]]:
+    """Merge overlapping or closely spaced detections of the same MIDI pitch."""
+    gap_s = merge_gap_ms / 1000.0
+    by_pitch: dict[int, list[tuple[float, float, int, float, float | None]]] = {}
+    for ev in events:
+        by_pitch.setdefault(ev[2], []).append(ev)
+
+    merged: list[tuple[float, float, int, float, float | None]] = []
+    for group in by_pitch.values():
+        group.sort(key=lambda e: (e[0], e[1]))
+        cur_s, cur_e, pitch, cur_c, cur_b = group[0]
+        for s, e, _p, c, b in group[1:]:
+            if s <= cur_e + gap_s:
+                cur_e = max(cur_e, e)
+                cur_c = max(cur_c, c)
+                if b is not None:
+                    cur_b = b if cur_b is None else max(cur_b, b)
+            else:
+                merged.append((cur_s, cur_e, pitch, cur_c, cur_b))
+                cur_s, cur_e, cur_c, cur_b = s, e, c, b
+        merged.append((cur_s, cur_e, pitch, cur_c, cur_b))
+    merged.sort(key=lambda e: (e[0], e[2]))
+    return merged
+
+
+def rank_and_select(
+    takes: list[Take], rank_by: str, takes_per_pitch: int, sr: int = 44100,
+) -> list[Take]:
     """Score takes within each pitch, set take_rank, and keep the best N per pitch."""
     groups: dict[int, list[Take]] = {}
     for t in takes:
         groups.setdefault(t.pitch, []).append(t)
 
+    max_dur_frames = MAX_SCORE_DURATION_S * sr
     kept = []
     for group in groups.values():
         metrics = {
             "confidence": [t.confidence for t in group],
+            "isolation": [max(0.0, min(1.0, 1.0 - t.overlap_ratio)) for t in group],
             "rms": [10 ** (t.rms_db / 20) if t.rms_db > -math.inf else 0.0 for t in group],
             "peak": [10 ** (t.peak_db / 20) if t.peak_db > -math.inf else 0.0 for t in group],
-            "duration": [float(t.end_frame - t.start_frame) for t in group],
+            "duration": [min(float(t.end_frame - t.start_frame), max_dur_frames) for t in group],
         }
-        # Divide by the best value in the group so every metric lies in 0-1.
-        rel = {k: [v / max(vals) if max(vals) > 0 else 0.0 for v in vals]
-               for k, vals in metrics.items()}
+        # isolation is already an absolute 0-1 score; others normalize to best in group.
+        rel = {
+            k: vals if k == "isolation"
+            else [v / max(vals) if max(vals) > 0 else 0.0 for v in vals]
+            for k, vals in metrics.items()
+        }
         for i, t in enumerate(group):
             if rank_by == "score":
                 t.score = sum(w * rel[k][i] for k, w in SCORE_WEIGHTS.items())
@@ -425,6 +604,10 @@ def estimate_offset_cents(x: np.ndarray, sr: int, midi: int) -> float | None:
     # About four periods of the lowest searched pitch per analysis frame.
     frame_length = max(2048, 1 << math.ceil(math.log2(4 * sr / fmin)))
     mono = x.mean(axis=1)
+    # Trim brief attack/release edges so sharp transients or noisy tails don't skew the median.
+    trim = min(int(round(0.030 * sr)), mono.shape[0] // 10)
+    if trim > 0 and mono.shape[0] - 2 * trim >= frame_length // 2:
+        mono = mono[trim:mono.shape[0] - trim]
     max_samples = int(round(MAX_PITCH_ANALYSIS_S * sr))
     if mono.shape[0] > max_samples:
         offset = (mono.shape[0] - max_samples) // 2
@@ -482,7 +665,18 @@ def rubberband_shift(x: np.ndarray, sr: int, semitones: float) -> np.ndarray:
     return np.pad(y, ((0, n - y.shape[0]), (0, 0)))
 
 
-def pitch_correct(x: np.ndarray, sr: int, midi: int, s: Settings, info: dict) -> np.ndarray:
+def pitch_correct(
+    x: np.ndarray, sr: int, midi: int, s: Settings, info: dict,
+    bend_range_cents: float | None = None,
+) -> np.ndarray:
+    if (
+        s.skip_bend_cents is not None
+        and bend_range_cents is not None
+        and bend_range_cents >= s.skip_bend_cents
+    ):
+        info["pitch_offset_cents"] = None
+        info["pitch_shift_cents"] = 0.0
+        return x
     offset = estimate_offset_cents(x, sr, midi)
     info["pitch_offset_cents"] = round(offset, 1) if offset is not None else None
     if offset is None or abs(offset) < s.pitch_tolerance_cents:
@@ -500,15 +694,21 @@ def process_take(take: Take, sr: int, s: Settings) -> np.ndarray:
     if s.compress:
         x = compress(x, sr, s, info)
     if s.pitch_correct:
-        x = pitch_correct(x, sr, take.pitch, s, info)
+        x = pitch_correct(x, sr, take.pitch, s, info, bend_range_cents=take.bend_range_cents)
     if s.any_processing:
         ceiling = 10 ** (s.peak_ceiling_db / 20)
-        peak = peak_of(x)
+        peak = true_peak_of(x) if s.true_peak else peak_of(x)
         info["peak_limit_db"] = 0.0
         if peak > ceiling:
             info["peak_limit_db"] = round(to_db(ceiling / peak), 2)
             x = (x * (ceiling / peak)).astype(np.float32)
-    return apply_fades(x, int(round(s.fade_ms / 1000.0 * sr)))
+    fade_in = int(round(s.fade_in_ms / 1000.0 * sr))
+    fade_out = int(round(s.fade_out_ms / 1000.0 * sr))
+    out = apply_fades(x, fade_in, fade_out, curve=s.fade_curve)
+    if (s.normalize_lufs is not None or s.compress) and importlib.util.find_spec("pyloudnorm"):
+        lufs_after = measure_lufs(out, sr)
+        info["lufs_after"] = round(lufs_after, 2) if math.isfinite(lufs_after) else None
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -527,43 +727,100 @@ def key_zones(roots: list[int], mode: str) -> dict[int, tuple[int, int]]:
     return zones
 
 
-def write_sampler_files(out_dir: Path, stem: str, takes: list[Take], sr: int,
-                        mode: str, source: str) -> tuple[Path, Path]:
-    """Write <stem>.sfz and sampler_map.json. Takes of one pitch form a
-    round-robin group, ordered best take first."""
+def velocity_ranges(count: int) -> list[tuple[int, int]]:
+    """Split MIDI velocity 1..127 into `count` contiguous, non-overlapping ranges."""
+    if count <= 1:
+        return [(1, 127)]
+    ranges = []
+    for i in range(count):
+        lo = 1 + (i * 127) // count
+        hi = ((i + 1) * 127) // count if i < count - 1 else 127
+        ranges.append((lo, max(lo, hi)))
+    return ranges
+
+
+def write_sampler_files(
+    out_dir: Path,
+    stem: str,
+    takes: list[Take],
+    sr: int,
+    mode: str,
+    source: str,
+    export_mode: str = EXPORT_MODE,
+    ampeg_release_s: float = AMPEG_RELEASE_S,
+) -> tuple[Path, Path]:
+    """Write <stem>.sfz and sampler_map.json. Multiple takes of a pitch become
+    round robins (best take first) or velocity layers (softest to loudest)."""
     by_pitch: dict[int, list[Take]] = {}
     for t in sorted(takes, key=lambda t: (t.pitch, t.take_rank)):
         by_pitch.setdefault(t.pitch, []).append(t)
     zones = key_zones(list(by_pitch), mode)
 
+    if export_mode == "velocity":
+        detail_comment = "// Multiple takes of a note are velocity layers (softest to loudest)."
+    else:
+        detail_comment = (
+            "// Multiple takes of a note are round robins (seq_length / seq_position), "
+            "best take first."
+        )
     lines = [
         f"// Generated by pitch_splitter.py from {source}",
-        "// One <group> per root note; multiple takes of a note are round robins",
-        "// (seq_length / seq_position), best take first.",
+        "// One <group> per root note.",
+        detail_comment,
         "<control>",
         "default_path=./",
         "<global>",
-        "ampeg_release=0.05",
+        f"ampeg_release={ampeg_release_s:g}",
     ]
     zone_list = []
     for pitch, group in by_pitch.items():
         lo, hi = zones[pitch]
         header = f"<group> lokey={lo} hikey={hi} pitch_keycenter={pitch}"
-        if len(group) > 1:
+        if export_mode == "round-robin" and len(group) > 1:
             header += f" seq_length={len(group)}"
         lines += ["", f"// {midi_to_ableton_name(pitch)}", header]
+
+        ordered = (
+            sorted(group, key=lambda t: (t.rms_db, t.start_frame))
+            if export_mode == "velocity"
+            else group
+        )
+        vel_bounds = velocity_ranges(len(ordered))
         rr = []
-        for pos, t in enumerate(group, start=1):
+        for pos, (t, (lovel, hivel)) in enumerate(zip(ordered, vel_bounds), start=1):
             region = f"<region> sample={t.filename}"
-            if len(group) > 1:
-                region += f" seq_position={pos}"
+            entry = {
+                "sample": t.filename,
+                "take_rank": t.take_rank,
+                "score": round(t.score, 4),
+                "confidence": round(t.confidence, 4),
+                "overlap_ratio": round(t.overlap_ratio, 4),
+            }
+            if export_mode == "velocity":
+                region += f" lovel={lovel} hivel={hivel}"
+                entry["lovel"] = lovel
+                entry["hivel"] = hivel
+            else:
+                entry["seq_position"] = pos
+                if len(ordered) > 1:
+                    region += f" seq_position={pos}"
             lines.append(region)
-            rr.append({"sample": t.filename, "seq_position": pos,
-                       "take_rank": t.take_rank, "score": round(t.score, 4),
-                       "confidence": round(t.confidence, 4)})
-        zone_list.append({"root_note": pitch, "root_name": midi_to_ableton_name(pitch),
-                          "lokey": lo, "hikey": hi, "round_robin_count": len(group),
-                          "round_robin": rr})
+            rr.append(entry)
+
+        zone_entry = {
+            "root_note": pitch,
+            "root_name": midi_to_ableton_name(pitch),
+            "lokey": lo,
+            "hikey": hi,
+            "export_mode": export_mode,
+        }
+        if export_mode == "velocity":
+            zone_entry["velocity_layer_count"] = len(ordered)
+            zone_entry["velocity_layers"] = rr
+        else:
+            zone_entry["round_robin_count"] = len(ordered)
+            zone_entry["round_robin"] = rr
+        zone_list.append(zone_entry)
 
     sfz_path = out_dir / f"{stem}.sfz"
     sfz_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -571,6 +828,7 @@ def write_sampler_files(out_dir: Path, stem: str, takes: list[Take], sr: int,
     map_path.write_text(json.dumps({
         "version": __version__, "schema_version": SCHEMA_VERSION,
         "source": source, "sample_rate": sr, "zone_mode": mode,
+        "export_mode": export_mode, "ampeg_release_s": ampeg_release_s,
         "note_naming": "Ableton (MIDI 60 = C3)", "zones": zone_list,
     }, indent=2) + "\n", encoding="utf-8")
     return sfz_path, map_path
@@ -579,6 +837,29 @@ def write_sampler_files(out_dir: Path, stem: str, takes: list[Take], sr: int,
 # ---------------------------------------------------------------------------
 # Pipeline
 # ---------------------------------------------------------------------------
+def _slice_entry(t: Take, sr: int) -> dict:
+    slice_start, slice_end = t.start_frame / sr, t.end_frame / sr
+    return {
+        "filename": t.filename,
+        "midi_note": t.pitch,
+        "note_name": t.note_name,
+        "start_time_s": round(slice_start, 4),
+        "end_time_s": round(slice_end, 4),
+        "duration_s": round(slice_end - slice_start, 4),
+        "confidence": round(t.confidence, 4),
+        "take_rank": t.take_rank,
+        "takes_at_pitch": t.takes_at_pitch,
+        "score": round(t.score, 4),
+        "rms_db": round(t.rms_db, 2) if math.isfinite(t.rms_db) else None,
+        "peak_db": round(t.peak_db, 2) if math.isfinite(t.peak_db) else None,
+        **t.processing,
+        "overlap_ratio": round(t.overlap_ratio, 4),
+        "bend_range_cents": (
+            round(t.bend_range_cents, 1) if t.bend_range_cents is not None else None
+        ),
+    }
+
+
 def process(input_path: Path, parent_dir: Path, settings: Settings | None = None) -> dict:
     """Detect notes in input_path and write slices to a new folder in parent_dir.
 
@@ -598,26 +879,48 @@ def process(input_path: Path, parent_dir: Path, settings: Settings | None = None
         note_events = detect_notes(analysis_path)
     print(f"Notes detected: {len(note_events)}")
 
-    candidates = []
+    valid_events: list[tuple[float, float, int, float, float | None]] = []
     out_of_range = 0
-    for start, end, pitch, amp, *_ in note_events:
+    for start, end, pitch, amp, *extra in note_events:
         pitch_int = int(pitch)
         if not 0 <= pitch_int <= 127:
             out_of_range += 1
             continue
-        if (end - start) >= s.min_duration_s and amp >= s.min_confidence:
-            candidates.append((float(start), float(end), pitch_int, float(amp)))
+        bends = extra[0] if extra else None
+        valid_events.append((
+            float(start), float(end), pitch_int, float(amp), bend_range_cents_of(bends),
+        ))
     if out_of_range:
         msg = f"Skipped {out_of_range} detected note(s) outside MIDI range 0-127."
         warnings.append(msg)
         print(f"Warning: {msg}", file=sys.stderr)
+
+    if s.merge_gap_ms is not None:
+        before_merge = len(valid_events)
+        valid_events = merge_close_same_pitch(valid_events, s.merge_gap_ms)
+        if len(valid_events) < before_merge:
+            print(f"Merged notes:  {before_merge - len(valid_events)} same-pitch duplicate(s) "
+                  f"(gap <= {s.merge_gap_ms} ms)")
+
+    overlaps = compute_overlap_ratios(valid_events)
+    candidates = []
+    for (start, end, pitch_int, amp, bend_cents), overlap in zip(valid_events, overlaps):
+        if (end - start) < s.min_duration_s or amp < s.min_confidence:
+            continue
+        if s.min_note is not None and pitch_int < s.min_note:
+            continue
+        if s.max_note is not None and pitch_int > s.max_note:
+            continue
+        if s.max_overlap is not None and overlap > s.max_overlap:
+            continue
+        candidates.append((start, end, pitch_int, amp, overlap, bend_cents))
     print(f"Notes kept:    {len(candidates)} "
           f"(min duration {s.min_duration_s}s, min confidence {s.min_confidence})")
 
     pre = int(round(s.pre_roll_ms / 1000.0 * sr))
     tail = int(round(s.tail_ms / 1000.0 * sr))
     takes = []
-    for start_s, end_s, pitch, conf in candidates:
+    for start_s, end_s, pitch, conf, overlap, bend_cents in candidates:
         # NOTE: this slices the ORIGINAL mixed waveform. basic-pitch tells us
         # *when* each note sounds, but it does not separate sources, so any
         # other notes overlapping this time window (chords, bass, drums, reverb
@@ -627,19 +930,52 @@ def process(input_path: Path, parent_dir: Path, settings: Settings | None = None
         if end_frame <= start_frame:
             continue
         seg = audio[start_frame:end_frame]
-        takes.append(Take(pitch, midi_to_ableton_name(pitch), conf, start_frame,
-                          end_frame, seg, rms_db=to_db(rms_of(seg)), peak_db=to_db(peak_of(seg))))
+        takes.append(Take(
+            pitch, midi_to_ableton_name(pitch), conf, start_frame, end_frame, seg,
+            rms_db=to_db(rms_of(seg)), peak_db=to_db(peak_of(seg)),
+            overlap_ratio=overlap, bend_range_cents=bend_cents,
+        ))
 
-    takes = rank_and_select(takes, s.rank_by, s.takes_per_pitch)
+    takes = rank_and_select(takes, s.rank_by, s.takes_per_pitch, sr=sr)
     if s.takes_per_pitch > 0:
         print(f"Takes kept:    {len(takes)} (best {s.takes_per_pitch} per pitch, "
               f"ranked by {s.rank_by})")
     if not takes:
-        msg = "No notes passed the filters; wrote empty metadata and sampler files."
+        msg = (
+            "No notes passed the filters."
+            if s.dry_run
+            else "No notes passed the filters; wrote empty metadata and sampler files."
+        )
         warnings.append(msg)
         print(f"Warning: {msg}", file=sys.stderr)
     # Sort by pitch, then by time, so slice indices follow the browser order.
     takes.sort(key=lambda t: (t.pitch, t.start_frame))
+
+    if s.dry_run:
+        slices = []
+        for idx, t in enumerate(takes, start=1):
+            t.filename = f"{t.pitch:03d}_{t.note_name}_{idx:03d}.wav"
+            slices.append(_slice_entry(t, sr))
+        print(f"Dry run:       would write {len(slices)} slice(s) (no files created)")
+        return {
+            "version": __version__,
+            "schema_version": SCHEMA_VERSION,
+            "dry_run": True,
+            "input_file": str(input_path),
+            "decoder": decoder,
+            "output_dir": None,
+            "metadata_csv": None,
+            "sfz": None,
+            "sampler_map": None,
+            "sample_rate": sr,
+            "channels": channels,
+            "notes_detected": len(note_events),
+            "notes_passed_filters": len(candidates),
+            "notes_kept": len(slices),
+            "settings": asdict(s),
+            "warnings": warnings,
+            "slices": slices,
+        }
 
     parent_dir.mkdir(parents=True, exist_ok=True)
     out_dir = unique_output_dir(parent_dir, input_path.stem)
@@ -652,33 +988,20 @@ def process(input_path: Path, parent_dir: Path, settings: Settings | None = None
         if channels == 1:
             segment = segment[:, 0]  # write mono files as mono
         sf.write(str(out_dir / t.filename), segment, sr, subtype=OUTPUT_SUBTYPE)
-
-        slice_start, slice_end = t.start_frame / sr, t.end_frame / sr
-        slices.append({
-            "filename": t.filename,
-            "midi_note": t.pitch,
-            "note_name": t.note_name,
-            "start_time_s": round(slice_start, 4),
-            "end_time_s": round(slice_end, 4),
-            "duration_s": round(slice_end - slice_start, 4),
-            "confidence": round(t.confidence, 4),
-            "take_rank": t.take_rank,
-            "takes_at_pitch": t.takes_at_pitch,
-            "score": round(t.score, 4),
-            "rms_db": round(t.rms_db, 2) if math.isfinite(t.rms_db) else None,
-            "peak_db": round(t.peak_db, 2) if math.isfinite(t.peak_db) else None,
-            **t.processing,
-        })
+        slices.append(_slice_entry(t, sr))
         print(f"  [{idx:3d}/{len(takes)}] {t.filename}")
 
     write_metadata_csv(out_dir / "metadata.csv", slices)
-    sfz_path, map_path = write_sampler_files(out_dir, input_path.stem, takes, sr,
-                                             s.zone_mode, input_path.name)
+    sfz_path, map_path = write_sampler_files(
+        out_dir, input_path.stem, takes, sr, s.zone_mode, input_path.name,
+        export_mode=s.export_mode, ampeg_release_s=s.ampeg_release_s,
+    )
 
     print(f"Output folder: {out_dir}")
     return {
         "version": __version__,
         "schema_version": SCHEMA_VERSION,
+        "dry_run": False,
         "input_file": str(input_path),
         "decoder": decoder,
         "output_dir": str(out_dir),
@@ -700,20 +1023,21 @@ CSV_COLUMNS = [
     "filename", "midi_note", "note_name", "start_time_s", "end_time_s", "duration_s",
     "confidence", "take_rank", "takes_at_pitch", "score", "rms_db", "peak_db",
     "lufs_before", "gain_db", "comp_max_gr_db", "comp_makeup_db", "pitch_offset_cents",
-    "pitch_shift_cents", "peak_limit_db",
+    "pitch_shift_cents", "peak_limit_db", "lufs_after", "overlap_ratio", "bend_range_cents",
 ]
 
 
 def write_metadata_csv(path: Path, slices: list[dict]) -> None:
     """The first seven columns are the original ones; processing columns are
     left empty when that step was off."""
-    fixed4 = {"start_time_s", "end_time_s", "duration_s", "confidence", "score"}
+    fixed4 = {"start_time_s", "end_time_s", "duration_s", "confidence", "score", "overlap_ratio"}
     with open(path, "w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
         writer.writerow(CSV_COLUMNS)
         for row in slices:
             writer.writerow([
-                f"{row[c]:.4f}" if c in fixed4 else ("" if row.get(c) is None else row[c])
+                f"{row[c]:.4f}" if c in fixed4 and row.get(c) is not None
+                else ("" if row.get(c) is None else row[c])
                 for c in CSV_COLUMNS
             ])
 
@@ -778,21 +1102,37 @@ def build_parser(json_mode: bool = False) -> argparse.ArgumentParser:
                    help=f"drop notes shorter than this (default: {MIN_NOTE_DURATION_S})")
     g.add_argument("--min-confidence", type=float, default=MIN_CONFIDENCE, metavar="0-1",
                    help=f"drop notes below this amplitude/confidence (default: {MIN_CONFIDENCE})")
+    g.add_argument("--min-note", type=str, default=None, metavar="NOTE",
+                   help="drop notes below this MIDI number or note name (e.g. 36 or C1)")
+    g.add_argument("--max-note", type=str, default=None, metavar="NOTE",
+                   help="drop notes above this MIDI number or note name (e.g. 96 or C6)")
+    g.add_argument("--max-overlap", type=float, default=None, metavar="0-1",
+                   help="drop notes overlapped by other notes more than this fraction (0-1)")
+    g.add_argument("--merge-gap-ms", type=float, default=None, metavar="MS",
+                   help="merge overlapping or close same-pitch detections within this gap (ms)")
     g.add_argument("--pre-roll-ms", type=float, default=PRE_ROLL_MS, metavar="MS",
                    help=f"padding before each onset (default: {PRE_ROLL_MS})")
     g.add_argument("--tail-ms", type=float, default=TAIL_MS, metavar="MS",
                    help=f"padding after each note end (default: {TAIL_MS})")
-    g.add_argument("--fade-ms", type=float, default=FADE_MS, metavar="MS",
-                   help=f"fade-in/out length to prevent clicks (default: {FADE_MS})")
+    g.add_argument("--fade-ms", type=float, default=None, metavar="MS",
+                   help=f"set both fade-in and fade-out length (default with --raw: {FADE_MS})")
+    g.add_argument("--fade-in-ms", type=float, default=None, metavar="MS",
+                   help=f"fade-in length to prevent clicks (default: {FADE_IN_MS}, "
+                        f"or {FADE_MS} with --raw)")
+    g.add_argument("--fade-out-ms", type=float, default=None, metavar="MS",
+                   help=f"fade-out length to prevent clicks (default: {FADE_OUT_MS}, "
+                        f"or {FADE_MS} with --raw)")
+    g.add_argument("--fade-curve", choices=FADE_CURVES, default=None,
+                   help=f"fade curve shape (default: {FADE_CURVE}, or linear with --raw)")
 
     g = parser.add_argument_group("take selection (per pitch, before processing)")
     g.add_argument("--takes-per-pitch", type=int, default=None, metavar="N",
                    help="keep only the N best takes of each pitch; extra kept takes "
-                        f"become round robins; 0 = keep all (default: {TAKES_PER_PITCH}, "
-                        "or 0 with --raw)")
+                        f"become round robins or velocity layers; 0 = keep all "
+                        f"(default: {TAKES_PER_PITCH}, or 0 with --raw)")
     g.add_argument("--rank-by", choices=RANK_METRICS, default=RANK_BY,
-                   help="how takes are ranked; 'score' combines confidence, RMS, "
-                        f"duration and peak (default: {RANK_BY})")
+                   help="how takes are ranked; 'score' combines confidence, isolation, "
+                        f"RMS, duration and peak (default: {RANK_BY})")
 
     g = parser.add_argument_group(
         "processing (on by default with conservative settings)")
@@ -830,15 +1170,28 @@ def build_parser(json_mode: bool = False) -> argparse.ArgumentParser:
                    metavar="CENTS",
                    help=("skip correction when within this many cents "
                          f"(default: {PITCH_TOLERANCE_CENTS})"))
+    g.add_argument("--skip-bend-cents", type=float, default=None, metavar="CENTS",
+                   help="skip pitch correction when basic-pitch bend range >= this "
+                        "(1/3-semitone resolution; default: off)")
     g.add_argument("--peak-ceiling-db", type=float, default=None, metavar="DB",
                    help="lower processed slices whose peak exceeds this dBFS "
                         f"(default: {PEAK_CEILING_DB}; only when processing is on)")
+    g.add_argument("--true-peak", action="store_true",
+                   help="use 4x-oversampled inter-sample peak for --peak-ceiling-db "
+                        "(needs scipy)")
 
     g = parser.add_argument_group("sampler export")
     g.add_argument("--zone-mode", choices=("spread", "root"), default=ZONE_MODE,
                    help="spread: zones fill the keys between root notes; root: each "
                         f"zone is only its root key (default: {ZONE_MODE})")
+    g.add_argument("--export-mode", choices=EXPORT_MODES, default=EXPORT_MODE,
+                   help="round-robin: multiple takes cycle; velocity: map takes "
+                        f"softest-to-loudest across lovel/hivel (default: {EXPORT_MODE})")
+    g.add_argument("--ampeg-release", type=float, default=AMPEG_RELEASE_S, metavar="SECONDS",
+                   help=f"SFZ global ampeg_release time (default: {AMPEG_RELEASE_S})")
 
+    parser.add_argument("--dry-run", action="store_true",
+                        help="detect, filter, and rank notes without writing files or processing")
     parser.add_argument("--json", action="store_true",
                         help="print a JSON summary to stdout; progress goes to stderr")
     return parser
@@ -848,10 +1201,12 @@ def settings_from_args(args: argparse.Namespace,
                        parser: argparse.ArgumentParser) -> tuple[Settings, list[str]]:
     """Build Settings from the flags; returns (settings, warnings)."""
     float_names = (
-        "min_duration", "min_confidence", "pre_roll_ms", "tail_ms", "fade_ms",
+        "min_duration", "min_confidence", "max_overlap", "merge_gap_ms",
+        "pre_roll_ms", "tail_ms", "fade_ms", "fade_in_ms", "fade_out_ms",
         "normalize_lufs", "max_gain_db", "comp_threshold_db", "comp_ratio",
         "comp_attack_ms", "comp_release_ms", "comp_makeup_db",
-        "pitch_tolerance_cents", "peak_ceiling_db",
+        "pitch_tolerance_cents", "skip_bend_cents", "peak_ceiling_db",
+        "ampeg_release",
     )
     for name in float_names:
         val = getattr(args, name)
@@ -860,6 +1215,23 @@ def settings_from_args(args: argparse.Namespace,
 
     def pick(value, default):  # a flag given on the command line wins over --raw
         return value if value is not None else default
+
+    min_note = max_note = None
+    try:
+        if args.min_note is not None:
+            min_note = parse_note_name(args.min_note)
+        if args.max_note is not None:
+            max_note = parse_note_name(args.max_note)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if min_note is not None and max_note is not None and min_note > max_note:
+        parser.error("--min-note must be <= --max-note")
+
+    fade_base_in = pick(args.fade_ms, FADE_MS if args.raw else FADE_IN_MS)
+    fade_base_out = pick(args.fade_ms, FADE_MS if args.raw else FADE_OUT_MS)
+    fade_in_ms = pick(args.fade_in_ms, fade_base_in)
+    fade_out_ms = pick(args.fade_out_ms, fade_base_out)
+    fade_curve = pick(args.fade_curve, "linear" if args.raw else FADE_CURVE)
 
     max_gain_db = pick(args.max_gain_db, MAX_GAIN_DB)
     comp_threshold_db = pick(args.comp_threshold_db, COMP_THRESHOLD_DB)
@@ -872,15 +1244,22 @@ def settings_from_args(args: argparse.Namespace,
 
     if not 0.0 <= args.min_confidence <= 1.0:
         parser.error("--min-confidence must be between 0 and 1")
+    if args.max_overlap is not None and not 0.0 <= args.max_overlap <= 1.0:
+        parser.error("--max-overlap must be between 0 and 1")
     for name, val in (
         ("min-duration", args.min_duration),
+        ("merge-gap-ms", args.merge_gap_ms),
         ("pre-roll-ms", args.pre_roll_ms),
         ("tail-ms", args.tail_ms),
         ("fade-ms", args.fade_ms),
+        ("fade-in-ms", fade_in_ms),
+        ("fade-out-ms", fade_out_ms),
         ("max-gain-db", max_gain_db),
         ("comp-attack-ms", comp_attack_ms),
         ("comp-release-ms", comp_release_ms),
         ("pitch-tolerance-cents", pitch_tolerance_cents),
+        ("skip-bend-cents", args.skip_bend_cents),
+        ("ampeg-release", args.ampeg_release),
         ("takes-per-pitch", args.takes_per_pitch),
     ):
         if val is not None and val < 0:
@@ -900,7 +1279,10 @@ def settings_from_args(args: argparse.Namespace,
         normalize = pick(args.normalize_lufs, None if args.raw else NORMALIZE_LUFS)
     settings = Settings(
         min_duration_s=args.min_duration, min_confidence=args.min_confidence,
-        pre_roll_ms=args.pre_roll_ms, tail_ms=args.tail_ms, fade_ms=args.fade_ms,
+        min_note=min_note, max_note=max_note, max_overlap=args.max_overlap,
+        merge_gap_ms=args.merge_gap_ms,
+        pre_roll_ms=args.pre_roll_ms, tail_ms=args.tail_ms,
+        fade_in_ms=fade_in_ms, fade_out_ms=fade_out_ms, fade_curve=fade_curve,
         takes_per_pitch=pick(args.takes_per_pitch, 0 if args.raw else TAKES_PER_PITCH),
         rank_by=args.rank_by, normalize_lufs=normalize, max_gain_db=max_gain_db,
         compress=pick(args.compress, False if args.raw else COMPRESS),
@@ -909,7 +1291,10 @@ def settings_from_args(args: argparse.Namespace,
         comp_makeup_db=comp_makeup_db,
         pitch_correct=pick(args.pitch_correct, False if args.raw else PITCH_CORRECT),
         pitch_tolerance_cents=pitch_tolerance_cents,
-        peak_ceiling_db=peak_ceiling_db, zone_mode=args.zone_mode,
+        skip_bend_cents=args.skip_bend_cents,
+        peak_ceiling_db=peak_ceiling_db, true_peak=args.true_peak,
+        zone_mode=args.zone_mode, export_mode=args.export_mode,
+        ampeg_release_s=args.ampeg_release, dry_run=args.dry_run,
     )
 
     warnings: list[str] = []
@@ -921,20 +1306,25 @@ def settings_from_args(args: argparse.Namespace,
                   "comp_release_ms", "comp_makeup_db")
     ):
         warnings.append("compressor options ignored because compression is disabled")
-    if not settings.pitch_correct and args.pitch_tolerance_cents is not None:
-        warnings.append("--pitch-tolerance-cents ignored because pitch correction is disabled")
-    if not settings.any_processing and args.peak_ceiling_db is not None:
-        warnings.append("--peak-ceiling-db ignored because all processing is disabled")
+    if not settings.pitch_correct and (
+        args.pitch_tolerance_cents is not None or args.skip_bend_cents is not None
+    ):
+        warnings.append("pitch-correction options ignored because pitch correction is disabled")
+    if not settings.any_processing and (args.peak_ceiling_db is not None or args.true_peak):
+        warnings.append("peak-ceiling options ignored because all processing is disabled")
 
-    explicit = set()
-    if args.normalize_lufs is not None:
-        explicit.add("normalize")
-    if args.pitch_correct:
-        explicit.add("pitch_correct")
-    try:
-        warnings.extend(drop_unavailable_steps(settings, explicit))
-    except ToolMissing as exc:
-        parser.error(str(exc))
+    if not settings.dry_run:
+        explicit = set()
+        if args.normalize_lufs is not None:
+            explicit.add("normalize")
+        if args.pitch_correct:
+            explicit.add("pitch_correct")
+        if args.true_peak:
+            explicit.add("true_peak")
+        try:
+            warnings.extend(drop_unavailable_steps(settings, explicit))
+        except ToolMissing as exc:
+            parser.error(str(exc))
     return settings, warnings
 
 
