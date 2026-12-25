@@ -2,7 +2,9 @@ import csv
 import importlib.util
 import json
 import math
+import re
 import subprocess
+import sys
 import time
 from dataclasses import asdict, fields, replace
 from pathlib import Path
@@ -910,3 +912,164 @@ def test_gui_opens_output_without_a_common_folder(make_gui, monkeypatch):
         gui.outputs = outputs
         gui.open_output()
     assert opened == ["/a/x", "relative/one"]
+
+
+def cli_settings(*argv, module=ps):
+    parser = module.build_parser()
+    return module.settings_from_args(parser.parse_args(["x.wav", *map(str, argv)]), parser)
+
+
+def test_preset_flag_order_and_warnings(tmp_path: Path, capsys):
+    preset = tmp_path / "preset.json"
+    # A dry run skips the checks for installed tools, so nothing is switched off.
+    assert cli_settings("--dry-run") == (ps.Settings(dry_run=True), [])
+    preset.write_text(json.dumps(asdict(CUSTOM)))
+    assert cli_settings("--dry-run", "--preset", preset) == (replace(CUSTOM, dry_run=True), [])
+
+    # defaults < preset < --raw < flags
+    s, _ = cli_settings("--dry-run", "--preset", preset, "--raw", "--tail-ms", "7",
+                        "--compress", "--no-true-peak", "--sfz", "--max-note", "C4")
+    assert s == replace(CUSTOM, dry_run=True, **{
+        **ps.RAW_SETTINGS, "tail_ms": 7.0, "compress": True, "true_peak": False,
+        "write_sfz": True, "max_note": 60})  # C4 in the preset's standard naming
+
+    # A saved --json result works too; settings it doesn't know are reported.
+    preset.write_text(json.dumps({"version": "9", "settings": {"tail_ms": 3, "tail_sm": 4}}))
+    s, warnings = cli_settings("--dry-run", "--preset", preset)
+    assert s == ps.Settings(tail_ms=3.0, dry_run=True)
+    assert warnings == ["unknown setting(s) in preset.json ignored: tail_sm"]
+
+    for text, message in (("{oops", "couldn't load preset"), ('{"comp_ratio": 0}', ">= 1")):
+        preset.write_text(text)
+        with pytest.raises(SystemExit) as exc:
+            cli_settings("--preset", preset)
+        assert exc.value.code == 2
+        assert message in capsys.readouterr().err
+
+
+def test_constants_at_the_top_reach_the_command_line(tmp_path: Path, monkeypatch):
+    """The CLI used to ignore MIN_NOTE, MAX_OVERLAP, TRUE_PEAK, WRITE_SFZ and others."""
+    source = Path(ps.__file__).read_text("utf-8")
+    constants = dict(re.findall(r"^    (\w+): .* = ([A-Z_]+)$", source, flags=re.M))
+    assert set(constants) == {f.name for f in fields(ps.Settings)} - {"dry_run"}
+    values = {**asdict(CUSTOM), "min_note": "C-1", "max_note": "F#4"}  # CUSTOM's, as names
+    for name, constant in constants.items():
+        source, count = re.subn(rf"^{constant} = (\"[^\"]*\"|\S+)",
+                                f"{constant} = {values[name]!r}", source, flags=re.M)
+        assert count == 1, constant
+    path = tmp_path / "edited_splitter.py"
+    path.write_text(source, "utf-8")
+    spec = importlib.util.spec_from_file_location("edited_splitter", path)
+    edited = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, edited)
+    spec.loader.exec_module(edited)
+
+    expected = asdict(CUSTOM)
+    assert asdict(edited.Settings()) == expected
+    s, warnings = cli_settings("--dry-run", module=edited)
+    assert asdict(s) == {**expected, "dry_run": True} and warnings == []
+
+
+@pytest.fixture
+def two_clips(tmp_path: Path, monkeypatch):
+    """A folder with a good clip, a file that isn't audio, and another good clip."""
+    folder = tmp_path / "in"
+    folder.mkdir()
+    for name in ("a.wav", "c.wav"):
+        sf.write(str(folder / name), sine(261.63), 44100)
+    (folder / "b.wav").write_text("not audio")
+    (folder / "readme.txt").write_text("ignored")
+    monkeypatch.setattr(ps, "detect_notes", lambda _p: [(0.0, 0.4, 60, 0.9, [])])
+    monkeypatch.setattr(ps.shutil, "which", lambda _name: None)  # no ffmpeg to try b.wav with
+    return folder
+
+
+def test_cli_batch(two_clips: Path, tmp_path: Path, capsys):
+    out = tmp_path / "out"
+    assert ps.main([str(two_clips), "-o", str(out), "--raw", "--json"]) == 1
+    captured = capsys.readouterr()
+    result = json.loads(captured.out)
+    assert "[3/3] c.wav" in captured.err and "2 of 3 file(s) processed, 1 failed" in captured.err
+    assert (result["succeeded"], result["failed"], result["warnings"]) == (2, 1, [])
+    assert result["schema_version"] == ps.SCHEMA_VERSION
+    good, bad, last = result["results"]
+    assert bad == {"input_file": str(two_clips / "b.wav"), "error": bad["error"]}
+    for summary, stem in ((good, "a"), (last, "c")):
+        assert summary["output_dir"] == str(out / f"{stem}_slices")
+        assert (out / f"{stem}_slices" / "060_C3_001.wav").is_file()
+        assert summary["settings"] == result["settings"]
+
+    # Files may come before and after options. Without --json, progress is on stdout.
+    a, c = str(two_clips / "a.wav"), str(two_clips / "c.wav")
+    assert ps.main([a, "-o", str(out), "--raw", c]) == 0
+    captured = capsys.readouterr()
+    assert "Done: 2 of 2 file(s) processed\n" in captured.out and captured.err == ""
+    assert (out / "a_slices_2").is_dir() and (out / "c_slices_2").is_dir()
+
+    # The batch result doubles as a preset.
+    saved = tmp_path / "result.json"
+    saved.write_text(json.dumps(result))
+    assert cli_settings("--preset", saved, "--dry-run")[0] == replace(
+        ps.Settings(**result["settings"]), dry_run=True)
+
+
+def test_cli_json_shape_depends_on_the_arguments(two_clips: Path, tmp_path: Path, capsys):
+    (two_clips / "b.wav").unlink()
+    (two_clips / "c.wav").unlink()
+    common = ["-o", str(tmp_path / "out"), "--raw", "--dry-run", "--json"]
+    assert ps.main([str(two_clips / "a.wav"), *common]) == 0
+    single = json.loads(capsys.readouterr().out)
+    assert "results" not in single and single["notes_kept"] == 1
+    assert ps.main([str(two_clips), *common]) == 0  # a folder that happens to hold one file
+    batch = json.loads(capsys.readouterr().out)
+    assert batch["results"] == [single]
+
+
+def test_cli_batch_interrupted(two_clips: Path, tmp_path: Path, monkeypatch, capsys):
+    process = ps.process
+
+    def interrupt_on_c(path, *args, **kwargs):
+        if path.name == "c.wav":
+            raise KeyboardInterrupt
+        return process(path, *args, **kwargs)
+
+    monkeypatch.setattr(ps, "process", interrupt_on_c)
+    assert ps.main([str(two_clips), "-o", str(tmp_path / "out"), "--raw", "--json"]) == 130
+    result = json.loads(capsys.readouterr().out)
+    assert result["error"] == "Interrupted"
+    assert (result["succeeded"], result["failed"], len(result["results"])) == (1, 1, 2)
+
+
+def test_cli_input_errors_come_before_any_work(two_clips: Path, tmp_path: Path, monkeypatch,
+                                               capsys):
+    monkeypatch.setattr(ps, "process", lambda *_a, **_k: pytest.fail("must not run"))
+    (tmp_path / "empty").mkdir()
+    for path, message in ((tmp_path / "missing.wav", "input file not found"),
+                          (tmp_path / "empty", "no audio files in")):
+        with pytest.raises(SystemExit) as exc:
+            ps.main([str(two_clips / "a.wav"), str(path), "--json"])
+        assert exc.value.code == 2
+        assert message in json.loads(capsys.readouterr().out)["error"]
+
+
+def test_cli_accepts_names_starting_with_a_dash(two_clips: Path, tmp_path: Path, monkeypatch,
+                                                capsys):
+    (two_clips / "a.wav").rename(two_clips / "-a.wav")
+    monkeypatch.chdir(two_clips)
+    assert ps.main(["-o", str(tmp_path / "out"), "--raw", "--json", "--", "-a.wav"]) == 0
+    assert json.loads(capsys.readouterr().out)["input_file"] == "-a.wav"
+
+
+def test_main_opens_the_gui_with_inputs_and_preset(make_gui, monkeypatch, tmp_path: Path):
+    opened = []
+    monkeypatch.setattr(ps, "run_gui", lambda *args: opened.append(args) or 0)
+    preset = tmp_path / "p.json"
+    assert ps.main(["--preset", str(preset)]) == 0
+    assert ps.main(["a.wav", "b.wav", "--gui"]) == 0
+    assert opened == [([], preset), ([Path("a.wav"), Path("b.wav")], None)]
+
+    gui = make_gui()
+    preset.write_text(json.dumps({"tail_ms": 9, "tail_sm": 1}))
+    gui.load_preset(preset)
+    assert gui.settings_from_form() == ps.Settings(tail_ms=9.0) and not gui.errors
+    assert any("tail_sm" in item[1] for item in gui.queue.queue)

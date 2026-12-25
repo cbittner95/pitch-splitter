@@ -30,7 +30,7 @@ Usage:
     Choose input files or a folder, set options, press Run.
 
     Command-line mode (no dialogs, no display, no tkinter needed):
-        python pitch_splitter.py INPUT [-o OUTPUT_PARENT_DIR] [options]
+        python pitch_splitter.py INPUT... [-o OUTPUT_PARENT_DIR] [options]
         python pitch_splitter.py INPUT -o out --json   # machine-readable summary
     See `python pitch_splitter.py --help` for every option.
 
@@ -195,6 +195,11 @@ class Settings:
     write_sampler_map: bool = WRITE_SAMPLER_MAP
     write_sfz: bool = WRITE_SFZ
     dry_run: bool = False
+
+    def __post_init__(self):
+        for name in ("min_note", "max_note"):  # MIN_NOTE / MAX_NOTE may be names like "C1"
+            if isinstance(getattr(self, name), str):
+                setattr(self, name, parse_note_name(getattr(self, name), self.note_naming))
 
     @property
     def any_processing(self) -> bool:
@@ -1189,6 +1194,129 @@ def write_metadata_csv(path: Path, slices: list[dict]) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Checking settings, and presets
+# ---------------------------------------------------------------------------
+# Numeric settings: field -> (label in the GUI, min, max, None allowed).
+NUMBER_RULES: dict[str, tuple[str, float | None, float | None, bool]] = {
+    "min_duration_s": ("Min duration", 0, None, False),
+    "min_confidence": ("Min confidence", 0, 1, False),
+    "min_note": ("Min note", 0, 127, True),
+    "max_note": ("Max note", 0, 127, True),
+    "max_overlap": ("Max overlap", 0, 1, True),
+    "merge_gap_ms": ("Merge gap", 0, None, True),
+    "pre_roll_ms": ("Padding before", 0, None, False),
+    "tail_ms": ("Padding after", 0, None, False),
+    "fade_in_ms": ("Fade in", 0, None, False),
+    "fade_out_ms": ("Fade out", 0, None, False),
+    "takes_per_pitch": ("Takes per pitch", 0, None, False),
+    "normalize_lufs": ("Target LUFS", None, 0, True),
+    "max_gain_db": ("Max gain", 0, None, True),
+    "comp_threshold_db": ("Compressor threshold", None, None, False),
+    "comp_ratio": ("Compressor ratio", 1, None, False),
+    "comp_attack_ms": ("Compressor attack", 0, None, False),
+    "comp_release_ms": ("Compressor release", 0, None, False),
+    "comp_makeup_db": ("Compressor makeup gain", None, None, True),
+    "pitch_tolerance_cents": ("Pitch tolerance", 0, None, False),
+    "skip_bend_cents": ("Skip bends", 0, None, True),
+    "peak_ceiling_db": ("Peak ceiling", None, 0, False),
+    "ampeg_release_s": ("Release time", 0, None, False),
+}
+INTEGER_FIELDS = {"min_note", "max_note", "takes_per_pitch"}
+CHOICE_RULES = {
+    "fade_curve": ("Fade curve", FADE_CURVES),
+    "rank_by": ("Rank by", RANK_METRICS),
+    "pitch_correct_stage": ("Pitch correction stage", ("after", "before")),
+    "note_naming": ("Note naming", ("ableton", "standard")),
+    "zone_mode": ("Zone mode", ("spread", "root")),
+    "export_mode": ("Export mode", EXPORT_MODES),
+}
+
+
+def setting_label(name: str) -> str:
+    """What the GUI calls the Settings field `name`."""
+    rule = NUMBER_RULES.get(name) or CHOICE_RULES.get(name)
+    return rule[0] if rule else name
+
+
+def flag_label(name: str) -> str:
+    """The command-line flag that sets the Settings field `name`."""
+    return "--" + name.removeprefix("write_").removesuffix("_s").replace("_", "-")
+
+
+def check_setting(name: str, value, label=setting_label):
+    """Return `value` as the type Settings.<name> expects, or raise a ValueError
+    that calls the setting label(name)."""
+    if name in CHOICE_RULES:
+        _label, choices = CHOICE_RULES[name]
+        if value not in choices:
+            raise ValueError(f"{label(name)} must be one of: {', '.join(choices)}")
+        return value
+    if name not in NUMBER_RULES:
+        if not isinstance(value, bool):
+            raise ValueError(f"{label(name)} must be true or false")
+        return value
+
+    _label, lo, hi, optional = NUMBER_RULES[name]
+    if value is None and optional:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{label(name)} must be a number")
+    try:
+        number = float(value)
+    except OverflowError:  # an integer too large for a float
+        number = math.inf
+    if not math.isfinite(number):
+        raise ValueError(f"{label(name)} must be a finite number")
+    if (lo is not None and number < lo) or (hi is not None and number > hi):
+        limits = (f"between {lo} and {hi}" if lo is not None and hi is not None
+                  else f">= {lo}" if lo is not None else f"<= {hi}")
+        raise ValueError(f"{label(name)} must be {limits}")
+    if name in INTEGER_FIELDS:
+        if not number.is_integer():
+            raise ValueError(f"{label(name)} must be a whole number")
+        return int(value)
+    return number
+
+
+def check_settings(values: dict, label=setting_label) -> Settings:
+    """Settings from a {field: value} mapping with every field in it. Raises a
+    ValueError that names (with `label`) the first bad one."""
+    s = Settings(**{name: check_setting(name, value, label) for name, value in values.items()})
+    if s.min_note is not None and s.max_note is not None and s.min_note > s.max_note:
+        raise ValueError(f"{label('min_note')} must be <= {label('max_note')}")
+    return s
+
+
+def settings_from_dict(data: dict) -> Settings:
+    """Validated Settings from a preset's {field: value} mapping.
+
+    Missing fields take their defaults and unknown keys are ignored. Notes may be
+    MIDI numbers or names. dry_run is always False: presets don't hold it."""
+    if not isinstance(data, dict):
+        raise ValueError("a preset must be a JSON object of settings")
+    values = asdict(Settings())
+    values.update((k, v) for k, v in data.items() if k in values)
+    values["dry_run"] = False
+    naming = check_setting("note_naming", values["note_naming"])
+    for name in ("min_note", "max_note"):
+        if isinstance(values[name], str):
+            values[name] = parse_note_name(values[name], naming)
+    return check_settings(values)
+
+
+def read_preset(path: Path) -> tuple[Settings, list[str]]:
+    """Settings from a preset file, or from a saved --json result (which holds
+    them under "settings"). Returns (settings, warnings)."""
+    data = json.loads(path.read_text("utf-8-sig"))
+    if isinstance(data, dict) and isinstance(data.get("settings"), dict):
+        data = data["settings"]
+    settings = settings_from_dict(data)
+    unknown = sorted(set(data) - set(asdict(settings)))
+    return settings, ([f"unknown setting(s) in {path.name} ignored: {', '.join(unknown)}"]
+                      if unknown else [])
+
+
+# ---------------------------------------------------------------------------
 # Command-line mode
 # ---------------------------------------------------------------------------
 class JsonAwareArgumentParser(argparse.ArgumentParser):
@@ -1210,7 +1338,7 @@ def build_parser(json_mode: bool = False) -> argparse.ArgumentParser:
     parser = JsonAwareArgumentParser(
         json_mode=json_mode,
         description=(
-            "Detect notes with basic-pitch and slice an audio file into one "
+            "Detect notes with basic-pitch and slice audio files into one "
             "24-bit WAV per note, named for Ableton (060_C3_001.wav), plus "
             "metadata.csv, an SFZ instrument and sampler_map.json. "
             "With no INPUT, opens the GUI instead."
@@ -1223,37 +1351,47 @@ def build_parser(json_mode: bool = False) -> argparse.ArgumentParser:
             "  python pitch_splitter.py song.wav -o ./out --raw   # every take, no processing\n"
             "  python pitch_splitter.py song.wav -o ./out --raw --best-only --pitch-correct \\\n"
             "      --pitch-correct-stage before\n"
+            "  python pitch_splitter.py ./recordings -o ./out --preset my-preset.json\n"
             "  python pitch_splitter.py song.wav -o ./out --json > result.json\n"
             "\n"
             "exit codes: 0 success, 1 processing error, 2 bad arguments or missing tool, "
             "130 interrupted.\n"
             "With --json, progress goes to stderr and stdout holds only one JSON\n"
             "object: output_dir, sfz, sampler_map, notes_detected, notes_kept,\n"
-            "settings, warnings, slices[]. On failure it is {\"error\": \"...\"}."
+            "settings, warnings, slices[]. On failure it is {\"error\": \"...\"}.\n"
+            "For a folder or several files it is succeeded, failed, settings, warnings\n"
+            "and results[], with one such object per file."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
-        "input", nargs="?", type=Path,
-        help="audio file to split (WAV, AIFF, FLAC; MP3, OGG, M4A and more via "
-             "ffmpeg). Omit to open the GUI.",
+        "input", nargs="*", type=Path,
+        help="audio file(s) to split (WAV, AIFF, FLAC; MP3, OGG, M4A and more via "
+             "ffmpeg), or folders of them. Omit to open the GUI.",
     )
     parser.add_argument(
         "--gui", action="store_true",
-        help="open the GUI (an INPUT given here is pre-filled; set other options "
-             "in the window)",
+        help="open the GUI (an INPUT or --preset given here is pre-filled; set other "
+             "options in the window)",
     )
     parser.add_argument(
         "-o", "--output-dir", type=Path, default=None,
         help="parent folder for the new <input_stem>_slices folder "
              "(created if missing; default: current directory)",
     )
+    parser.add_argument(
+        "--preset", type=Path, default=None, metavar="FILE",
+        help="start from the settings in a preset saved by the GUI, or in a saved --json "
+             "result; other flags override it",
+    )
 
+    # Each flag below is stored under the name of the Settings field it sets (except
+    # --fade-ms, --best-only, --raw and --no-normalize) and is None unless given.
     g = parser.add_argument_group("detection and slicing")
-    g.add_argument("--min-duration", type=float, default=MIN_NOTE_DURATION_S,
+    g.add_argument("--min-duration", dest="min_duration_s", type=float, default=None,
                    metavar="SECONDS",
                    help=f"drop notes shorter than this (default: {MIN_NOTE_DURATION_S})")
-    g.add_argument("--min-confidence", type=float, default=MIN_CONFIDENCE, metavar="0-1",
+    g.add_argument("--min-confidence", type=float, default=None, metavar="0-1",
                    help=f"drop notes below this amplitude/confidence (default: {MIN_CONFIDENCE})")
     g.add_argument("--min-note", type=str, default=None, metavar="NOTE",
                    help="drop notes below this MIDI number or note name (e.g. 36 or C1; "
@@ -1264,9 +1402,9 @@ def build_parser(json_mode: bool = False) -> argparse.ArgumentParser:
                    help="drop notes overlapped by other notes more than this fraction (0-1)")
     g.add_argument("--merge-gap-ms", type=float, default=None, metavar="MS",
                    help="merge overlapping or close same-pitch detections within this gap (ms)")
-    g.add_argument("--pre-roll-ms", type=float, default=PRE_ROLL_MS, metavar="MS",
+    g.add_argument("--pre-roll-ms", type=float, default=None, metavar="MS",
                    help=f"padding before each onset (default: {PRE_ROLL_MS})")
-    g.add_argument("--tail-ms", type=float, default=TAIL_MS, metavar="MS",
+    g.add_argument("--tail-ms", type=float, default=None, metavar="MS",
                    help=f"padding after each note end (default: {TAIL_MS})")
     g.add_argument("--fade-ms", type=float, default=None, metavar="MS",
                    help=f"set both fade-in and fade-out length (default with --raw: {FADE_MS})")
@@ -1287,7 +1425,7 @@ def build_parser(json_mode: bool = False) -> argparse.ArgumentParser:
     g.add_argument("--best-only", action="store_true",
                    help="export only the single best take of each pitch (no round robins "
                         "or layers); same as --takes-per-pitch 1, and also applies with --raw")
-    g.add_argument("--rank-by", choices=RANK_METRICS, default=RANK_BY,
+    g.add_argument("--rank-by", choices=RANK_METRICS, default=None,
                    help="how takes are ranked; 'score' combines confidence, isolation, "
                         f"RMS, duration and peak (default: {RANK_BY})")
 
@@ -1337,25 +1475,28 @@ def build_parser(json_mode: bool = False) -> argparse.ArgumentParser:
     g.add_argument("--peak-ceiling-db", type=float, default=None, metavar="DB",
                    help="lower processed slices whose peak exceeds this dBFS "
                         f"(default: {PEAK_CEILING_DB}; only when processing is on)")
-    g.add_argument("--true-peak", action="store_true",
+    g.add_argument("--true-peak", action=argparse.BooleanOptionalAction, default=None,
                    help="use 4x-oversampled inter-sample peak for --peak-ceiling-db "
-                        "(needs scipy)")
+                        f"(needs scipy; default: {'on' if TRUE_PEAK else 'off'})")
 
     g = parser.add_argument_group("naming and export")
-    g.add_argument("--note-naming", choices=("ableton", "standard"), default=NOTE_NAMING,
+    g.add_argument("--note-naming", choices=("ableton", "standard"), default=None,
                    help="ableton: MIDI 60 = C3; standard: MIDI 60 = C4 "
                         f"(default: {NOTE_NAMING})")
-    g.add_argument("--zone-mode", choices=("spread", "root"), default=ZONE_MODE,
+    g.add_argument("--zone-mode", choices=("spread", "root"), default=None,
                    help="spread: zones fill the keys between root notes; root: each "
                         f"zone is only its root key (default: {ZONE_MODE})")
-    g.add_argument("--no-metadata", action="store_true", help="don't write metadata.csv")
-    g.add_argument("--no-sampler-map", action="store_true",
-                   help="don't write sampler_map.json")
-    g.add_argument("--no-sfz", action="store_true", help="don't write the .sfz instrument")
-    g.add_argument("--export-mode", choices=EXPORT_MODES, default=EXPORT_MODE,
+    for flag, what, default in (("metadata", "metadata.csv", WRITE_METADATA),
+                                ("sampler-map", "sampler_map.json", WRITE_SAMPLER_MAP),
+                                ("sfz", "the .sfz instrument", WRITE_SFZ)):
+        g.add_argument(f"--{flag}", dest=f"write_{flag.replace('-', '_')}", default=None,
+                       action=argparse.BooleanOptionalAction,
+                       help=f"write {what} (default: {'on' if default else 'off'})")
+    g.add_argument("--export-mode", choices=EXPORT_MODES, default=None,
                    help="round-robin: multiple takes cycle; velocity: map takes "
                         f"softest-to-loudest across lovel/hivel (default: {EXPORT_MODE})")
-    g.add_argument("--ampeg-release", type=float, default=AMPEG_RELEASE_S, metavar="SECONDS",
+    g.add_argument("--ampeg-release", dest="ampeg_release_s", type=float, default=None,
+                   metavar="SECONDS",
                    help=f"SFZ ampeg_release time (default: {AMPEG_RELEASE_S})")
 
     parser.add_argument("--dry-run", action="store_true",
@@ -1365,114 +1506,50 @@ def build_parser(json_mode: bool = False) -> argparse.ArgumentParser:
     return parser
 
 
+# What --raw changes: every take, the original fades, and no processing.
+RAW_SETTINGS = {
+    "fade_in_ms": FADE_MS, "fade_out_ms": FADE_MS, "fade_curve": "linear",
+    "takes_per_pitch": 0, "normalize_lufs": None, "compress": False, "pitch_correct": False,
+}
+
+
 def settings_from_args(args: argparse.Namespace,
                        parser: argparse.ArgumentParser) -> tuple[Settings, list[str]]:
-    """Build Settings from the flags; returns (settings, warnings)."""
-    float_names = (
-        "min_duration", "min_confidence", "max_overlap", "merge_gap_ms",
-        "pre_roll_ms", "tail_ms", "fade_ms", "fade_in_ms", "fade_out_ms",
-        "normalize_lufs", "max_gain_db", "comp_threshold_db", "comp_ratio",
-        "comp_attack_ms", "comp_release_ms", "comp_makeup_db",
-        "pitch_tolerance_cents", "skip_bend_cents", "peak_ceiling_db",
-        "ampeg_release",
-    )
-    for name in float_names:
-        val = getattr(args, name)
-        if val is not None and not math.isfinite(val):
-            parser.error(f"--{name.replace('_', '-')} must be a finite number")
+    """Build Settings from the flags; returns (settings, warnings).
 
-    def pick(value, default):  # a flag given on the command line wins over --raw
-        return value if value is not None else default
-
-    min_note = max_note = None
-    try:
-        if args.min_note is not None:
-            min_note = parse_note_name(args.min_note, args.note_naming)
-        if args.max_note is not None:
-            max_note = parse_note_name(args.max_note, args.note_naming)
-    except ValueError as exc:
-        parser.error(str(exc))
-    if min_note is not None and max_note is not None and min_note > max_note:
-        parser.error("--min-note must be <= --max-note")
-
-    fade_base_in = pick(args.fade_ms, FADE_MS if args.raw else FADE_IN_MS)
-    fade_base_out = pick(args.fade_ms, FADE_MS if args.raw else FADE_OUT_MS)
-    fade_in_ms = pick(args.fade_in_ms, fade_base_in)
-    fade_out_ms = pick(args.fade_out_ms, fade_base_out)
-    fade_curve = pick(args.fade_curve, "linear" if args.raw else FADE_CURVE)
-
-    max_gain_db = pick(args.max_gain_db, MAX_GAIN_DB)
-    comp_threshold_db = pick(args.comp_threshold_db, COMP_THRESHOLD_DB)
-    comp_ratio = pick(args.comp_ratio, COMP_RATIO)
-    comp_attack_ms = pick(args.comp_attack_ms, COMP_ATTACK_MS)
-    comp_release_ms = pick(args.comp_release_ms, COMP_RELEASE_MS)
-    comp_makeup_db = pick(args.comp_makeup_db, COMP_MAKEUP_DB)
-    pitch_tolerance_cents = pick(args.pitch_tolerance_cents, PITCH_TOLERANCE_CENTS)
-    peak_ceiling_db = pick(args.peak_ceiling_db, PEAK_CEILING_DB)
-
-    if not 0.0 <= args.min_confidence <= 1.0:
-        parser.error("--min-confidence must be between 0 and 1")
-    if args.max_overlap is not None and not 0.0 <= args.max_overlap <= 1.0:
-        parser.error("--max-overlap must be between 0 and 1")
-    for name, val in (
-        ("min-duration", args.min_duration),
-        ("merge-gap-ms", args.merge_gap_ms),
-        ("pre-roll-ms", args.pre_roll_ms),
-        ("tail-ms", args.tail_ms),
-        ("fade-ms", args.fade_ms),
-        ("fade-in-ms", fade_in_ms),
-        ("fade-out-ms", fade_out_ms),
-        ("max-gain-db", max_gain_db),
-        ("comp-attack-ms", comp_attack_ms),
-        ("comp-release-ms", comp_release_ms),
-        ("pitch-tolerance-cents", pitch_tolerance_cents),
-        ("skip-bend-cents", args.skip_bend_cents),
-        ("ampeg-release", args.ampeg_release),
-        ("takes-per-pitch", args.takes_per_pitch),
-    ):
-        if val is not None and val < 0:
-            parser.error(f"--{name} must be >= 0")
-    if comp_ratio < 1:
-        parser.error("--comp-ratio must be >= 1")
-    if args.normalize_lufs is not None and args.normalize_lufs > 0:
-        parser.error("--normalize-lufs must be <= 0")
-    if peak_ceiling_db > 0:
-        parser.error("--peak-ceiling-db must be <= 0")
+    The defaults are overridden by --preset, then --raw, then every other flag."""
     if args.no_normalize and args.normalize_lufs is not None:
         parser.error("--no-normalize and --normalize-lufs can't be used together")
     if args.best_only and args.takes_per_pitch not in (None, 1):
         parser.error("--best-only can't be combined with --takes-per-pitch other than 1")
 
-    if args.no_normalize:
-        normalize = None
-    else:
-        normalize = pick(args.normalize_lufs, None if args.raw else NORMALIZE_LUFS)
-    settings = Settings(
-        min_duration_s=args.min_duration, min_confidence=args.min_confidence,
-        min_note=min_note, max_note=max_note, max_overlap=args.max_overlap,
-        merge_gap_ms=args.merge_gap_ms,
-        pre_roll_ms=args.pre_roll_ms, tail_ms=args.tail_ms,
-        fade_in_ms=fade_in_ms, fade_out_ms=fade_out_ms, fade_curve=fade_curve,
-        takes_per_pitch=1 if args.best_only else pick(
-            args.takes_per_pitch, 0 if args.raw else TAKES_PER_PITCH),
-        rank_by=args.rank_by, normalize_lufs=normalize, max_gain_db=max_gain_db,
-        compress=pick(args.compress, False if args.raw else COMPRESS),
-        comp_threshold_db=comp_threshold_db, comp_ratio=comp_ratio,
-        comp_attack_ms=comp_attack_ms, comp_release_ms=comp_release_ms,
-        comp_makeup_db=comp_makeup_db,
-        pitch_correct=pick(args.pitch_correct, False if args.raw else PITCH_CORRECT),
-        pitch_tolerance_cents=pitch_tolerance_cents,
-        skip_bend_cents=args.skip_bend_cents,
-        peak_ceiling_db=peak_ceiling_db, true_peak=args.true_peak,
-        zone_mode=args.zone_mode, export_mode=args.export_mode,
-        ampeg_release_s=args.ampeg_release,
-        pitch_correct_stage=pick(args.pitch_correct_stage, PITCH_CORRECT_STAGE),
-        note_naming=args.note_naming,
-        write_metadata=not args.no_metadata, write_sampler_map=not args.no_sampler_map,
-        write_sfz=not args.no_sfz, dry_run=args.dry_run,
-    )
-
     warnings: list[str] = []
+    try:
+        values = asdict(Settings())
+        if args.preset is not None:
+            try:
+                preset, warnings = read_preset(args.preset)
+            except (OSError, ValueError) as exc:
+                raise ValueError(f"couldn't load preset {args.preset}: {exc}") from None
+            values = asdict(preset)
+        if args.raw:
+            values.update(RAW_SETTINGS)
+        if args.fade_ms is not None:
+            values["fade_in_ms"] = values["fade_out_ms"] = check_setting(
+                "fade_in_ms", args.fade_ms, lambda _name: "--fade-ms")
+        if args.no_normalize:
+            values["normalize_lufs"] = None
+        if args.best_only:
+            values["takes_per_pitch"] = 1
+        values.update({name: value for name, value in vars(args).items()
+                       if name in values and value is not None})
+        for name in ("min_note", "max_note"):
+            if isinstance(values[name], str):
+                values[name] = parse_note_name(values[name], values["note_naming"])
+        settings = check_settings(values, flag_label)
+    except ValueError as exc:
+        parser.error(str(exc))
+
     if settings.normalize_lufs is None and args.max_gain_db is not None:
         warnings.append("--max-gain-db ignored because normalization is disabled")
     if not settings.compress and any(
@@ -1505,25 +1582,51 @@ def settings_from_args(args: argparse.Namespace,
     return settings, warnings
 
 
+def expand_input(path: Path) -> list[Path]:
+    """The file itself, or a folder's audio files (not subfolders or hidden files,
+    such as the "._song.wav" ones macOS writes to external drives)."""
+    if path.is_dir():
+        return sorted(f for f in path.iterdir()
+                      if f.is_file() and f.suffix.lower() in AUDIO_EXTENSIONS
+                      and not f.name.startswith("."))
+    if path.is_file():
+        return [path]
+    raise FileNotFoundError(f"Not found: {path}")
+
+
 def run_cli(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     if isinstance(parser, JsonAwareArgumentParser):
         parser.json_mode = args.json
-    if not args.input.is_file():
-        parser.error(f"input file not found: {args.input}")
+    files = []
+    for path in args.input:
+        try:
+            found = expand_input(path)
+        except FileNotFoundError:
+            parser.error(f"input file not found: {path}")
+        except OSError as exc:
+            parser.error(f"can't read {path}: {exc}")
+        if not found:
+            parser.error(f"no audio files in {path}")
+        files += found
     settings, warnings = settings_from_args(args, parser)
     output_parent = args.output_dir if args.output_dir is not None else Path.cwd()
     for w in warnings:
         print(f"Warning: {w}", file=sys.stderr)
 
+    # The arguments decide, not how many files a folder holds, so that scripts
+    # know which JSON to expect.
+    if len(args.input) > 1 or args.input[0].is_dir():
+        return run_batch(files, output_parent, settings, warnings, args.json)
+    input_path = files[0]
     try:
         if args.json:
             # Keep stdout clean for the JSON (basic-pitch prints to stdout too).
             with contextlib.redirect_stdout(sys.stderr):
-                summary = process(args.input, output_parent, settings)
+                summary = process(input_path, output_parent, settings)
             summary["warnings"] = warnings + summary.get("warnings", [])
             print(json.dumps(summary, indent=2))
         else:
-            process(args.input, output_parent, settings)
+            process(input_path, output_parent, settings)
     except KeyboardInterrupt:
         print("Interrupted.", file=sys.stderr)
         if args.json:
@@ -1540,27 +1643,53 @@ def run_cli(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     return 0
 
 
+def run_batch(files: list[Path], output_parent: Path, settings: Settings,
+              warnings: list[str], as_json: bool) -> int:
+    """Process several files with the same settings. One that fails doesn't stop
+    the others. Returns the exit code."""
+    results: list[dict] = []
+    interrupted = False
+    # Keep stdout clean for the JSON, as in run_cli().
+    with contextlib.redirect_stdout(sys.stderr) if as_json else contextlib.nullcontext():
+        for n, path in enumerate(files, start=1):
+            print(f"\n=== [{n}/{len(files)}] {path.name} ===")
+            try:
+                results.append(process(path, output_parent, settings))
+            except KeyboardInterrupt:
+                print("Interrupted.", file=sys.stderr)
+                interrupted = True
+                break
+            except Exception as exc:
+                error = f"{type(exc).__name__}: {exc}"
+                print(f"ERROR processing {path.name}: {error}", file=sys.stderr)
+                results.append({"input_file": str(path), "error": error})
+        failed = sum("error" in r for r in results)
+        print(f"\nDone: {len(results) - failed} of {len(files)} file(s) processed"
+              + (f", {failed} failed" if failed else ""))
+    if as_json:
+        print(json.dumps({
+            "version": __version__,
+            "schema_version": SCHEMA_VERSION,
+            **({"error": "Interrupted"} if interrupted else {}),
+            "succeeded": len(results) - failed,
+            "failed": failed,
+            "settings": asdict(settings),
+            "warnings": warnings,
+            "results": results,
+        }, indent=2))
+    return 130 if interrupted else 1 if failed else 0
+
+
 # ---------------------------------------------------------------------------
 # GUI
 # ---------------------------------------------------------------------------
 def collect_inputs(text: str) -> list[Path]:
-    """Expand the GUI's input field ("; "-separated files and/or folders) into
-    audio files. Folders contribute their audio files (not subfolders or hidden
-    files, such as the "._song.wav" ones macOS writes to external drives)."""
+    """Expand the GUI's input field ("; "-separated files and/or folders)."""
     files = []
     for part in text.split(";"):
         part = part.strip().strip('"')
-        if not part:
-            continue
-        p = Path(part).expanduser()
-        if p.is_dir():
-            files += sorted(f for f in p.iterdir()
-                            if f.is_file() and f.suffix.lower() in AUDIO_EXTENSIONS
-                            and not f.name.startswith("."))
-        elif p.is_file():
-            files.append(p)
-        else:
-            raise FileNotFoundError(f"Not found: {p}")
+        if part:
+            files += expand_input(Path(part).expanduser())
     return files
 
 
@@ -1571,97 +1700,6 @@ def open_folder(path: str) -> None:
         os.startfile(path)  # type: ignore[attr-defined]
     else:
         subprocess.Popen(["xdg-open", path])
-
-
-# Settings the GUI edits as text: field -> (label, min, max, blank allowed).
-# The limits match the command-line checks in settings_from_args().
-NUMBER_RULES: dict[str, tuple[str, float | None, float | None, bool]] = {
-    "min_duration_s": ("Min duration", 0, None, False),
-    "min_confidence": ("Min confidence", 0, 1, False),
-    "min_note": ("Min note", 0, 127, True),
-    "max_note": ("Max note", 0, 127, True),
-    "max_overlap": ("Max overlap", 0, 1, True),
-    "merge_gap_ms": ("Merge gap", 0, None, True),
-    "pre_roll_ms": ("Padding before", 0, None, False),
-    "tail_ms": ("Padding after", 0, None, False),
-    "fade_in_ms": ("Fade in", 0, None, False),
-    "fade_out_ms": ("Fade out", 0, None, False),
-    "takes_per_pitch": ("Takes per pitch", 0, None, False),
-    "normalize_lufs": ("Target LUFS", None, 0, True),
-    "max_gain_db": ("Max gain", 0, None, True),
-    "comp_threshold_db": ("Compressor threshold", None, None, False),
-    "comp_ratio": ("Compressor ratio", 1, None, False),
-    "comp_attack_ms": ("Compressor attack", 0, None, False),
-    "comp_release_ms": ("Compressor release", 0, None, False),
-    "comp_makeup_db": ("Compressor makeup gain", None, None, True),
-    "pitch_tolerance_cents": ("Pitch tolerance", 0, None, False),
-    "skip_bend_cents": ("Skip bends", 0, None, True),
-    "peak_ceiling_db": ("Peak ceiling", None, 0, False),
-    "ampeg_release_s": ("Release time", 0, None, False),
-}
-INTEGER_FIELDS = {"min_note", "max_note", "takes_per_pitch"}
-CHOICE_RULES = {
-    "fade_curve": ("Fade curve", FADE_CURVES),
-    "rank_by": ("Rank by", RANK_METRICS),
-    "pitch_correct_stage": ("Pitch correction stage", ("after", "before")),
-    "note_naming": ("Note naming", ("ableton", "standard")),
-    "zone_mode": ("Zone mode", ("spread", "root")),
-    "export_mode": ("Export mode", EXPORT_MODES),
-}
-
-
-def check_setting(name: str, value):
-    """Return `value` as the type Settings.<name> expects, or raise ValueError."""
-    if name in CHOICE_RULES:
-        label, choices = CHOICE_RULES[name]
-        if value not in choices:
-            raise ValueError(f"{label} must be one of: {', '.join(choices)}")
-        return value
-    if name not in NUMBER_RULES:
-        if not isinstance(value, bool):
-            raise ValueError(f"{name} must be true or false")
-        return value
-
-    label, lo, hi, optional = NUMBER_RULES[name]
-    if value is None and optional:
-        return None
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{label} must be a number")
-    try:
-        number = float(value)
-    except OverflowError:  # an integer too large for a float
-        number = math.inf
-    if not math.isfinite(number):
-        raise ValueError(f"{label} must be a finite number")
-    if (lo is not None and number < lo) or (hi is not None and number > hi):
-        limits = (f"between {lo} and {hi}" if lo is not None and hi is not None
-                  else f">= {lo}" if lo is not None else f"<= {hi}")
-        raise ValueError(f"{label} must be {limits}")
-    if name in INTEGER_FIELDS:
-        if not number.is_integer():
-            raise ValueError(f"{label} must be a whole number")
-        return int(value)
-    return number
-
-
-def settings_from_dict(data: dict) -> Settings:
-    """Validated Settings from a preset's {field: value} mapping.
-
-    Missing fields take their defaults and unknown keys are ignored. Notes may be
-    MIDI numbers or names. dry_run is always False: it isn't a GUI option."""
-    if not isinstance(data, dict):
-        raise ValueError("a preset must be a JSON object of settings")
-    values = asdict(Settings())
-    values.update((k, v) for k, v in data.items() if k in values)
-    values["dry_run"] = False
-    naming = check_setting("note_naming", values["note_naming"])
-    for name in ("min_note", "max_note"):
-        if isinstance(values[name], str):
-            values[name] = parse_note_name(values[name], naming)
-    s = Settings(**{name: check_setting(name, value) for name, value in values.items()})
-    if s.min_note is not None and s.max_note is not None and s.min_note > s.max_note:
-        raise ValueError("Min note must be <= Max note")
-    return s
 
 
 def format_number(value: float | None) -> str:
@@ -1676,7 +1714,7 @@ class PitchSplitterGUI:
     """Tkinter front end. Processing runs on a worker thread; it talks to the
     window only through a queue that the Tk main loop polls."""
 
-    def __init__(self, root, prefill: Path | None = None):
+    def __init__(self, root, prefill: Path | str | None = None):
         import tkinter as tk
         from tkinter import filedialog, messagebox, scrolledtext, ttk
         self.tk, self.filedialog, self.messagebox = tk, filedialog, messagebox
@@ -1970,10 +2008,8 @@ class PitchSplitterGUI:
             if name == "min_duration_s":
                 # Shift the decimal point as text, so seconds -> ms -> seconds is exact.
                 var.set(f"{Decimal(repr(value)).scaleb(3).normalize():f}")
-            elif name in ("min_note", "max_note") and isinstance(value, int):
+            elif name in ("min_note", "max_note") and value is not None:
                 var.set(midi_to_note_name(value, s.note_naming))
-            elif isinstance(value, str):  # MIN_NOTE / MAX_NOTE set to a name like "C1"
-                var.set(value)
             else:
                 var.set(format_number(value))
         for name, var in self.plain_vars.items():
@@ -1987,17 +2023,17 @@ class PitchSplitterGUI:
     def _error(self, message: str) -> None:
         self.messagebox.showerror("Pitch Splitter", message, parent=self.root)
 
-    def load_preset(self):
-        path = self.filedialog.askopenfilename(
+    def load_preset(self, path: Path | None = None):
+        path = path or self.filedialog.askopenfilename(
             parent=self.root, title="Load preset", filetypes=PRESET_FILETYPES)
         if not path:
             return
         try:
-            settings = settings_from_dict(json.loads(Path(path).read_text("utf-8-sig")))
+            settings, warnings = read_preset(Path(path))
         except (ValueError, OSError) as exc:
             self._error(f"Couldn't load {Path(path).name}: {exc}")
             return
-        warnings = self._fill_form(settings)
+        warnings += self._fill_form(settings)
         self.log(f"Loaded preset {path}")
         for w in warnings:
             self.log(f"Warning: {w}")
@@ -2180,7 +2216,7 @@ class PitchSplitterGUI:
             self._error(f"Couldn't open {target}: {exc}")
 
 
-def run_gui(prefill: Path | None = None) -> int:
+def run_gui(inputs: list[Path] = (), preset: Path | None = None) -> int:
     try:
         import tkinter as tk
         root = tk.Tk()
@@ -2194,7 +2230,9 @@ def run_gui(prefill: Path | None = None) -> int:
         )
         return 2
 
-    PitchSplitterGUI(root, prefill)
+    gui = PitchSplitterGUI(root, "; ".join(map(str, inputs)))
+    if preset is not None:
+        root.after_idle(gui.load_preset, preset)
     root.mainloop()
     return 0
 
@@ -2202,9 +2240,12 @@ def run_gui(prefill: Path | None = None) -> int:
 def main(argv=None) -> int:
     raw_argv = list(argv) if argv is not None else sys.argv[1:]
     parser = build_parser(json_mode="--json" in raw_argv)
-    args = parser.parse_args(raw_argv)
-    if args.gui or args.input is None:
-        return run_gui(args.input)
+    # Intermixed parsing also accepts files after an option (a.wav -o out b.wav),
+    # but it mishandles "--" before Python 3.12.
+    parse = parser.parse_args if "--" in raw_argv else parser.parse_intermixed_args
+    args = parse(raw_argv)
+    if args.gui or not args.input:
+        return run_gui(args.input, args.preset)
     return run_cli(args, parser)
 
 

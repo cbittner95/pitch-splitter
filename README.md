@@ -77,7 +77,8 @@ Opens a window (needs a display and tkinter):
 - **Load preset… / Save preset… / Reset defaults:** presets are JSON files
   holding every setting (not the input and output paths). When one is loaded,
   unknown keys are ignored, missing ones use the defaults, and steps whose tool
-  isn't installed are switched off with a warning in the log.
+  isn't installed are switched off with a warning in the log. The command line
+  reads the same files with `--preset`.
 - **Run** processes in the background, so the window stays responsive. The log
   shows progress, detected pitches and any ffmpeg or Rubber Band warnings.
   **Open output folder** opens the result when it's done.
@@ -88,18 +89,29 @@ The GUI starts from the defaults at the top of the script. Fields marked
 ## Command-line mode (no display needed; for scripts and AI agents)
 
 ```bash
-python pitch_splitter.py INPUT -o OUTPUT_PARENT_DIR [options]
+python pitch_splitter.py INPUT... -o OUTPUT_PARENT_DIR [options]
 python pitch_splitter.py song.mp3 -o ./out --min-confidence 0.2 --tail-ms 30
 python pitch_splitter.py keys.m4a -o ./out --takes-per-pitch 3 --no-pitch-correct
 python pitch_splitter.py song.wav -o ./out --raw   # every take, no processing
+python pitch_splitter.py ./recordings -o ./out --preset my-preset.json
 python pitch_splitter.py song.wav -o ./out --json > result.json
 ```
+
+`INPUT` can be several files and folders (a folder's audio files are processed,
+not its subfolders). They all use the same options, and one that fails doesn't
+stop the others.
+
+`--preset FILE` starts from the settings in a preset saved by the GUI, or in a
+saved `--json` result. The defaults (the constants at the top of the script) are
+overridden by the preset, then by `--raw`, then by any other flag. With `--gui`,
+or without an `INPUT`, the preset is loaded into the window instead.
 
 ### Detection and slicing
 
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `-o`, `--output-dir` | current directory | Parent folder for the new slices folder (created if missing) |
+| `--preset` | none | Preset or saved `--json` result to take the settings from |
 | `--min-duration` | 0.15 | Drop notes shorter than this many seconds |
 | `--min-confidence` | 0.3 | Drop notes below this amplitude/confidence (0–1) |
 | `--min-note` / `--max-note` | none | Drop notes outside this MIDI number or note name (e.g. `C1`, `96`). Octaves follow `--note-naming`. |
@@ -147,7 +159,7 @@ ceiling → fades.
 | `--pitch-tolerance-cents` | 5 | Leave slices (or, with `before`, the recording) this close to the semitone untouched |
 | `--skip-bend-cents` | off | Skip pitch correction when basic-pitch's pitch-bend range reaches this many cents (1/3-semitone bin resolution) |
 | `--peak-ceiling-db` | -1 | When any processing is on, lower slices whose peak exceeds this |
-| `--true-peak` | off | Use 4×-oversampled inter-sample peak measurement for `--peak-ceiling-db` (needs `scipy`) |
+| `--true-peak` / `--no-true-peak` | off | Use 4×-oversampled inter-sample peak measurement for `--peak-ceiling-db` (needs `scipy`) |
 
 Pitch correction measures each slice's detuning with librosa's pYIN (trimming
 brief attack/release edges when possible), using only readings within ±50 cents
@@ -160,9 +172,9 @@ from a mix, overlapping notes can make the reading less precise.
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `--note-naming` | `ableton` | `ableton`: MIDI 60 = C3. `standard`: MIDI 60 = C4. Affects file names and metadata. |
-| `--no-metadata` | | Don't write `metadata.csv` |
-| `--no-sampler-map` | | Don't write `sampler_map.json` |
-| `--no-sfz` | | Don't write the `.sfz` instrument |
+| `--metadata` / `--no-metadata` | on | Write `metadata.csv` |
+| `--sampler-map` / `--no-sampler-map` | on | Write `sampler_map.json` |
+| `--sfz` / `--no-sfz` | on | Write the `.sfz` instrument |
 | `--zone-mode` | `spread` | `spread`: zones fill the keys between root notes and reach 12 semitones beyond the lowest and highest. `root`: each zone is only its root key. |
 | `--export-mode` | `round-robin` | `round-robin`: multiple takes cycle (`seq_length`/`seq_position`). `velocity`: map takes softest-to-loudest across `lovel`/`hivel`. |
 | `--ampeg-release` | 0.05 | SFZ `ampeg_release` time in seconds |
@@ -176,8 +188,14 @@ The JSON has `version`, `schema_version`, `dry_run`, `output_dir`, `decoder`,
 empty-result notices) and a `slices` list. On failure (including exit code 2
 argument/tool errors) it is `{"error": "..."}`.
 
-Exit codes: `0` success, `1` processing error, `2` bad arguments, a missing
-tool for a requested feature, or the GUI with no display/tkinter, `130` interrupted.
+For a folder or several inputs, the JSON has `version`, `schema_version`,
+`succeeded`, `failed`, `settings`, `warnings` and `results`: a list with the object
+described above for each file, or `{"input_file": "...", "error": "..."}` for one
+that failed. If the run was interrupted, it also has an `error`.
+
+Exit codes: `0` success, `1` processing error (with several inputs: at least one
+failed), `2` bad arguments, a missing tool for a requested feature, or the GUI with
+no display/tkinter, `130` interrupted.
 
 ## Output
 
@@ -217,5 +235,4 @@ are read directly. Anything else is decoded once by ffmpeg to a temporary
 Slices come from the original mixed waveform, so notes that overlap a slice's
 time window (other chord tones, etc.) remain audible in it.
 
-Not implemented yet: batch processing of multiple files from the command line
-(the GUI can), a noise gate, and key/scale detection.
+Not implemented yet: a noise gate, and key/scale detection.
