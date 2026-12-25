@@ -49,7 +49,7 @@ SCHEMA_VERSION = 1
 # ---------------------------------------------------------------------------
 MIN_NOTE_DURATION_S = 0.15  # drop notes shorter than this (seconds)
 MIN_CONFIDENCE = 0.3        # drop notes whose basic-pitch amplitude is below this (0-1)
-SNAP_EDGES = False          # start slices at the audible attack; end them before the next one
+SNAP_EDGES = False          # start slices at the audible attack, end them before the next one
 PRE_ROLL_MS = 5.0           # padding kept before each detected onset (ms)
 TAIL_MS = 5.0               # padding kept after each detected offset (ms)
 FADE_MS = 5.0               # legacy symmetric fade length used by --raw / --fade-ms (ms)
@@ -559,8 +559,10 @@ def compute_overlap_ratios(
 def merge_close_same_pitch(
     events: list[tuple[float, float, int, float, float | None]],
     merge_gap_ms: float,
+    belongs=lambda _pitch, _start: True,
 ) -> list[tuple[float, float, int, float, float | None]]:
-    """Merge overlapping or closely spaced detections of the same MIDI pitch."""
+    """Merge overlapping or closely spaced detections of the same MIDI pitch, if
+    belongs(pitch, start) says the later one is part of the same note."""
     gap_s = merge_gap_ms / 1000.0
     by_pitch: dict[int, list[tuple[float, float, int, float, float | None]]] = {}
     for ev in events:
@@ -571,7 +573,7 @@ def merge_close_same_pitch(
         group.sort(key=lambda e: (e[0], e[1]))
         cur_s, cur_e, pitch, cur_c, cur_b = group[0]
         for s, e, _p, c, b in group[1:]:
-            if s <= cur_e + gap_s:
+            if s <= cur_e + gap_s and belongs(pitch, s):
                 cur_e = max(cur_e, e)
                 cur_c = max(cur_c, c)
                 if b is not None:
@@ -614,6 +616,27 @@ def estimate_key(
 
 SNAP_BEFORE_MS, SNAP_AFTER_MS = 60, 35  # where to look for the attack around a detected start
 SNAP_TRIM_S = 0.25                      # how much of a slice's end may go to avoid the next attack
+SPLIT_GAP_MS = 25                       # detections of one pitch this close may be one split note
+
+
+def is_played_again(audio: np.ndarray, sr: int, pitch: int, start: float) -> bool:
+    """Whether a note that already sounds is struck again near `start` (seconds).
+
+    basic-pitch often splits a held note, mostly when another note joins in. If it's
+    really played again, its fundamental gets at least 6 dB louder within 60 ms."""
+    hz = 440 * 2 ** ((pitch - 69) / 12)
+    win = max(8, round(sr * max(0.04, 5 / hz)))
+    centers = int(round(start * sr)) + np.round(np.arange(-90, 91, 5) / 1000 * sr).astype(int)
+    begin = int(centers[0]) - win // 2
+    nearby = np.zeros(int(centers[-1] - centers[0]) + win)  # silent beyond the recording's ends
+    part = audio[max(0, begin):max(0, begin + nearby.size)].mean(axis=1)
+    nearby[max(0, -begin):][:part.size] = part
+    frames = np.lib.stride_tricks.sliding_window_view(nearby, win)[centers - centers[0]]
+    # Look a quarter tone up and down too, as the note may be out of tune.
+    probes = hz * 2 ** (np.arange(-50, 51, 25) / 1200)
+    waves = np.exp(-2j * np.pi * np.outer(np.arange(win), probes) / sr)
+    level = np.abs((frames * np.hanning(win)) @ waves).max(axis=1) / win + 1e-7
+    return bool((level[12:] / level[:-12]).max() >= 2)
 
 
 def find_attacks(audio: np.ndarray, sr: int, starts: list[float]) -> list[float]:
@@ -1202,6 +1225,13 @@ def process(input_path: Path, parent_dir: Path, settings: Settings | None = None
         if len(valid_events) < before_merge:
             log(f"Merged notes:  {before_merge - len(valid_events)} same-pitch duplicate(s) "
                 f"(gap <= {s.merge_gap_ms} ms)")
+    if s.snap_edges:
+        before_merge = len(valid_events)
+        valid_events = merge_close_same_pitch(
+            valid_events, SPLIT_GAP_MS,
+            lambda pitch, start: not is_played_again(audio, sr, pitch, start))
+        if len(valid_events) < before_merge:
+            log(f"Joined notes:  {before_merge - len(valid_events)} continued without a new attack")
 
     overlaps = compute_overlap_ratios(valid_events)
     candidates = []
@@ -1621,8 +1651,9 @@ def build_parser(json_mode: bool = False) -> argparse.ArgumentParser:
                    help="merge overlapping or close same-pitch detections within this gap (ms)")
     g.add_argument("--snap-edges", action=argparse.BooleanOptionalAction, default=None,
                    help="start each slice where its attack becomes audible, instead of where "
-                        "the detector puts it (often 10-30 ms late), and end it before the "
-                        f"next note's attack (default: {'on' if SNAP_EDGES else 'off'})")
+                        "the detector puts it (often 10-30 ms late), end it before the next "
+                        "note's attack, and rejoin notes that the detector split (default: "
+                        f"{'on' if SNAP_EDGES else 'off'})")
     g.add_argument("--pre-roll-ms", type=float, default=None, metavar="MS",
                    help=f"padding before each onset (default: {PRE_ROLL_MS})")
     g.add_argument("--tail-ms", type=float, default=None, metavar="MS",

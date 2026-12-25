@@ -125,7 +125,7 @@ or without an `INPUT`, the preset is loaded into the window instead.
 | `--min-note` / `--max-note` | none | Drop notes outside this MIDI number or note name (e.g. `C1`, `96`). Octaves follow `--note-naming`. |
 | `--max-overlap` | none | Drop notes overlapped by other detected notes more than this fraction (0–1) |
 | `--merge-gap-ms` | none | Merge overlapping or closely spaced detections of the same pitch (ms) |
-| `--snap-edges` / `--no-snap-edges` | off | Start each slice where its attack becomes audible, and end it before the next note's attack (see below) |
+| `--snap-edges` / `--no-snap-edges` | off | Start each slice where its attack becomes audible, end it before the next note's attack, and rejoin split notes (see below) |
 | `--pre-roll-ms` | 5 | Padding before each note onset |
 | `--tail-ms` | 5 | Padding after each note end |
 | `--fade-in-ms` | 2 (5 with `--raw`) | Fade-in length to prevent clicks while preserving transients |
@@ -133,14 +133,21 @@ or without an `INPUT`, the preset is loaded into the window instead.
 | `--fade-ms` | | Set both fade-in and fade-out to the same length |
 | `--fade-curve` | `cosine` (`linear` with `--raw`) | `cosine` or `linear` fade shape |
 
-basic-pitch often places a note's start 10–30 ms late and its end after the next
-note has begun, so slices can miss their attack or end with a click of the next
-note. `--snap-edges` looks for the attack in the audio itself, from 60 ms before to
-35 ms after the detected start. If none stands out, as in slow swells, the start
-moves 15 ms earlier. A slice's end only moves when another note starts in its last
-0.25 s (and second half), so some notes end a little sooner. In fast strums, the
-strings are too close together to tell apart, so slices often start at the strum's
-first string.
+basic-pitch's note times are rough: a start is often 10–30 ms late, an end can come
+after the next note has begun, and a held note is sometimes split in two. Slices
+then miss their attack, end with a click of the next note, or start in the middle
+of a note. `--snap-edges` corrects the times from the audio itself:
+
+- A slice starts where its attack begins, which is searched for from 60 ms before to
+  35 ms after the detected start. If nothing stands out, as in slow swells, the start
+  moves 15 ms earlier.
+- A slice ends before the attack of a note that starts in its last 0.25 s (and in
+  its second half).
+- Detections of the same pitch that follow on from each other become one slice,
+  unless the note gets at least 6 dB louder where they meet: then it was played again.
+
+In fast strums, the strings are too close together to tell apart, so slices often
+start at the strum's first string.
 
 ### Take selection (per pitch, before any processing)
 

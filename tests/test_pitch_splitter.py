@@ -1285,6 +1285,22 @@ def test_snap_edges(tmp_path: Path, monkeypatch):
     assert edges(snap_edges=True, min_duration_s=0.51)[0] == pytest.approx(
         (0.495, 1.045), abs=0.001)
 
+    # The same pitch twice, 30 cents sharp, each time reported in two parts: the first is
+    # one held note, the second is played again halfway.
+    hz = 440 * 2 ** ((60 - 69 + 0.30) / 12)
+    sf.write(str(clip), plucks([(0.5, hz), (1.5, hz), (1.9, hz), (0.9, 392)]), 44100)
+    monkeypatch.setattr(ps, "detect_notes", lambda *_: [
+        (0.51, 0.91, 60, 0.6, []), (0.91, 1.4, 60, 0.9, []),
+        (1.51, 1.91, 60, 0.9, []), (1.91, 2.4, 60, 0.9, [])])
+    assert len(edges()) == 4
+    assert edges(snap_edges=True) == pytest.approx(np.array(
+        [(0.495, 1.405), (1.495, 1.896), (1.895, 2.405)]), abs=0.001)
+    assert len(edges(snap_edges=True, merge_gap_ms=0)) == 2  # merges them regardless
+    for sr in (8000, 44100):  # near the ends, and pitches the sample rate can't hold
+        for start in (0.0, 2.99, 3.0, 4.0):
+            for pitch in (0, 60, 127):
+                assert ps.is_played_again(plucks([], sr), sr, pitch, start) in (True, False)
+
     assert cli_settings("--dry-run", "--snap-edges")[0].snap_edges is True
     assert cli_settings("--dry-run", "--raw")[0].snap_edges is False
     assert cli_settings("--dry-run", "--raw", "--snap-edges")[0].snap_edges is True
