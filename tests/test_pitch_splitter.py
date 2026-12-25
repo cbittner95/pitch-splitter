@@ -721,9 +721,9 @@ CUSTOM = ps.Settings(
     min_confidence=0.123456789, min_note=0, max_note=66, max_overlap=0.25,
     merge_gap_ms=0.0, snap_edges=True, pre_roll_ms=12345.678, tail_ms=0.0,
     fade_in_ms=1.5, fade_out_ms=33.0, fade_curve="linear", takes_per_pitch=3,
-    rank_by="isolation", normalize_lufs=-23.5, max_gain_db=None, compress=False,
-    comp_threshold_db=-20.25, comp_ratio=4.0, comp_attack_ms=3.0, comp_release_ms=250.0,
-    comp_makeup_db=-1.5, pitch_correct=False, pitch_tolerance_cents=7.0,
+    rank_by="isolation", gate_threshold_db=-55.5, normalize_lufs=-23.5, max_gain_db=None,
+    compress=False, comp_threshold_db=-20.25, comp_ratio=4.0, comp_attack_ms=3.0,
+    comp_release_ms=250.0, comp_makeup_db=-1.5, pitch_correct=False, pitch_tolerance_cents=7.0,
     skip_bend_cents=66.7, peak_ceiling_db=-0.3, true_peak=True, zone_mode="root",
     export_mode="velocity", ampeg_release_s=0.4, pitch_correct_stage="before",
     note_naming="standard", write_metadata=False, write_sampler_map=False, write_sfz=False,
@@ -852,6 +852,7 @@ def test_gui_toggles_disable_children(make_gui):
     ("v_takes", "1.5", "Takes per pitch must be a whole number"),
     ("v_min_note", "H2", "Min note: invalid note"),
     ("v_min_note", "C5", "Min note must be <= Max note"),
+    ("v_gate", "3", "Noise gate must be <= 0"),
     ("v_lufs", "1", "Target LUFS must be <= 0"),
     ("v_lufs", "", "Target LUFS must be a number"),
     ("v_max_gain", "-1", "Max gain must be >= 0"),
@@ -1287,6 +1288,95 @@ def test_snap_edges(tmp_path: Path, monkeypatch):
     assert cli_settings("--dry-run", "--snap-edges")[0].snap_edges is True
     assert cli_settings("--dry-run", "--raw")[0].snap_edges is False
     assert cli_settings("--dry-run", "--raw", "--snap-edges")[0].snap_edges is True
+
+
+def notes_of(*pitches):
+    return [(i * 0.5, i * 0.5 + 0.5, pitch, 0.8, None) for i, pitch in enumerate(pitches)]
+
+
+def test_estimate_key():
+    major_scale = [0, 2, 4, 5, 7, 9, 11, 12]
+    for tonic, name in ((60, "C major"), (66, "F# major"), (58, "Bb major")):
+        keys, clear = ps.estimate_key(notes_of(*(tonic + step for step in major_scale)))
+        assert keys[0] == name and clear
+    # i iv V i in F# minor, with the raised seventh
+    chords = (54, 57, 61), (59, 62, 66), (61, 65, 68), (54, 57, 61, 66)
+    keys, clear = ps.estimate_key(notes_of(*(p for chord in chords for p in chord)))
+    assert keys[0] == "F# minor" and clear
+
+    keys, clear = ps.estimate_key(notes_of(60, 64, 67))  # one chord isn't a key
+    assert keys[0] == "C major" and not clear
+    assert not ps.estimate_key(notes_of(60, 61, 62, 63, 66, 67, 68, 69))[1]
+    for nothing_to_go_on in ([], notes_of(*range(60, 72)), [(1.0, 1.0, 60, 0.9, None)] * 9):
+        assert ps.estimate_key(nothing_to_go_on) == ([], False)
+
+
+@pytest.mark.parametrize("sr", [8000, 44100])
+def test_apply_gate(sr):
+    """A low note that decays into noise, after 0.2 s of noise alone."""
+    t = np.arange(int(1.5 * sr)) / sr
+    since = np.maximum(t - 0.2, 0)
+    note = 0.5 * np.exp(-7 * since) * np.sin(2 * np.pi * 30 * since)
+    x = np.stack([note, note / 2], axis=1)
+    x = (x + 2e-4 * np.random.default_rng(0).standard_normal(x.shape)).astype(np.float32)
+    loud = np.flatnonzero(np.abs(x).max(axis=1) >= 10 ** (-50 / 20))
+    first, last = loud[0], loud[-1]
+
+    info: dict = {}
+    out = ps.apply_gate(x, sr, -50.0, info)
+    assert out.shape == x.shape and out.dtype == np.float32
+    # Untouched from the first loud moment to the last, however low the note
+    assert np.array_equal(out[first:last + 1], x[first:last + 1])
+    assert not out[:first - int(0.025 * sr)].any() and not out[last + int(0.075 * sr):].any()
+    assert info["gated_ms"] == pytest.approx(1500 - (last - first) / sr * 1000 - 72, abs=5)
+    # No clicks: opening or closing takes about 20 ms.
+    audible = np.abs(x[:, 0]) > 1e-5
+    gain = out[audible, 0] / x[audible, 0]
+    assert np.abs(np.diff(gain)).max() < 0.25 / (0.001 * sr)
+
+    assert ps.apply_gate(x[first:last], sr, -50.0, info) is not None and info["gated_ms"] == 0
+    assert not ps.apply_gate(x, sr, 0.0, info).any()
+
+
+def test_gate_and_key_in_a_run(tmp_path: Path, monkeypatch):
+    sr = 44100
+    clip = tmp_path / "clip.wav"
+    scale = [60, 62, 64, 65, 67, 69, 71, 72]
+    audio = np.concatenate([np.concatenate([
+        sine(440 * 2 ** ((pitch - 69) / 12), duration_s=0.3, amp=0.002 if pitch == 65 else 0.3),
+        sine(1000, duration_s=0.2, amp=0.001)]) for pitch in scale])
+    sf.write(str(clip), audio, sr, subtype="PCM_24")
+    monkeypatch.setattr(ps, "detect_notes", lambda *_: notes_of(*scale))
+
+    def run(**settings):
+        log: list[str] = []
+        s = ps.Settings(compress=False, pitch_correct=False, normalize_lufs=None,
+                        pre_roll_ms=0, tail_ms=0, fade_in_ms=0, fade_out_ms=0, **settings)
+        return ps.process(clip, tmp_path / "out", s, log=log.append), "\n".join(log)
+
+    summary, log = run()
+    assert "Key:           C major (estimate)" in log and "Noise gate" not in log
+    assert summary["estimated_key"] == "C major" and summary["notes_kept"] == 8
+    assert "gated_ms" not in summary["slices"][0]
+    # Notes outside the range still count towards the key.
+    assert run(max_note=64)[0]["estimated_key"] == "C major"
+    summary, log = run(min_confidence=0.9)
+    assert summary["estimated_key"] is None and "Key:" not in log
+
+    summary, log = run(gate_threshold_db=-40.0)
+    assert ("Noise gate:    -40 dBFS (the recording's quietest parts reach about -60); "
+            "1 note(s) dropped as too quiet") in log
+    assert (summary["notes_passed_filters"], summary["notes_kept"]) == (7, 7)
+    assert 65 not in [entry["midi_note"] for entry in summary["slices"]]
+    first = summary["slices"][0]
+    assert first["gated_ms"] == pytest.approx(200 - 61, abs=3)
+    written, _sr = sf.read(str(Path(summary["output_dir"]) / first["filename"]), always_2d=True)
+    assert np.allclose(written[:int(0.29 * sr)], audio[:int(0.29 * sr)], atol=1e-6)
+    assert not written[int(0.38 * sr):].any()
+
+    preview, _log = run(gate_threshold_db=-40.0, dry_run=True)
+    assert preview["notes_kept"] == 7
+    assert cli_settings("--dry-run", "--gate-threshold-db", "-48")[0].gate_threshold_db == -48
 
 
 @pytest.fixture

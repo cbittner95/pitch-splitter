@@ -66,7 +66,7 @@ Opens a window (needs a display and tkinter):
   overlap filter and merge gap, padding, fades and fade curve, snapping slice
   edges to note attacks, takes per pitch (0 = all, 1 = best only, 2+ = round
   robins/layers) and the ranking metric.
-- **Processing** tab: loudness normalization (LUFS target, maximum gain),
+- **Processing** tab: noise gate, loudness normalization (LUFS target, maximum gain),
   compression (threshold, ratio, attack, release, makeup gain), Rubber Band
   pitch correction after slicing (each slice) or before slicing (whole
   recording) with its tolerance and bend limit, peak ceiling and true peak.
@@ -157,12 +157,13 @@ the metadata). `score` is a weighted mix of confidence (0.30), isolation
 
 ### Processing (on by default, conservative settings)
 
-Order: loudness normalization → compression → pitch correction → peak
-ceiling → fades.
+Order: noise gate → loudness normalization → compression → pitch correction →
+peak ceiling → fades.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `--raw` | off | Keep every take, use 5 ms linear fades, and skip normalization, compression and pitch correction: the original unprocessed output. Flags given alongside it still apply (e.g. `--raw --compress`). |
+| `--gate-threshold-db DB` | off | Noise gate: silence whatever stays below this level (dBFS), and drop notes that never reach it. |
 | `--normalize-lufs LUFS` | -18 | Normalize each slice to this integrated loudness. Slices shorter than 400 ms are measured with a shortened gating block. |
 | `--max-gain-db DB` | 24 | Cap positive normalization boost so very quiet bleed doesn't amplify noise |
 | `--no-normalize` | | Skip loudness normalization |
@@ -178,6 +179,11 @@ ceiling → fades.
 | `--skip-bend-cents` | off | Skip pitch correction when basic-pitch's pitch-bend range reaches this many cents (1/3-semitone bin resolution) |
 | `--peak-ceiling-db` | -1 | When any processing is on, lower slices whose peak exceeds this |
 | `--true-peak` / `--no-true-peak` | off | Use 4×-oversampled inter-sample peak measurement for `--peak-ceiling-db` (needs `scipy`) |
+
+The noise gate cleans up the noise before a note and after it has died away, not
+the noise under it. It should sit between the noise and the quietest notes: with a
+gate on, the log says how loud the recording's quietest parts are, and about 10 dB
+above that is a good start. Try it with `--dry-run` or the GUI's Preview.
 
 Pitch correction measures each slice's detuning with librosa's pYIN (trimming
 brief attack/release edges when possible), using only readings within ±50 cents
@@ -201,10 +207,12 @@ from a mix, overlapping notes can make the reading less precise.
 
 The JSON has `version`, `schema_version`, `dry_run`, `output_dir`, `decoder`,
 `metadata_csv`, `sfz`, `sampler_map`, `notes_detected`, `notes_passed_filters`,
-`notes_kept`, `global_pitch_offset_cents`/`global_pitch_shift_cents` (set with
+`notes_kept`, `estimated_key` (such as `"F# minor"`, or null when it isn't clear),
+`global_pitch_offset_cents`/`global_pitch_shift_cents` (set with
 `--pitch-correct-stage before`), `settings`, `warnings` (skipped steps, ignored flags, or
-empty-result notices) and a `slices` list. On failure (including exit code 2
-argument/tool errors) it is `{"error": "..."}`.
+empty-result notices) and a `slices` list. Its entries have the columns of
+`metadata.csv`, plus `gated_ms` (how much the noise gate silenced) when that's on.
+On failure (including exit code 2 argument/tool errors) it is `{"error": "..."}`.
 
 For a folder or several inputs, the JSON has `version`, `schema_version`,
 `succeeded`, `failed`, `settings`, `warnings` and `results`: a list with the object
@@ -253,4 +261,6 @@ are read directly. Anything else is decoded once by ffmpeg to a temporary
 Slices come from the original mixed waveform, so notes that overlap a slice's
 time window (other chord tones, etc.) remain audible in it.
 
-Not implemented yet: a noise gate, and key/scale detection.
+The key in the log is an estimate from the pitches found and how long they sound.
+When two keys fit about equally well, the log names both. It assumes music in one
+major or minor key.

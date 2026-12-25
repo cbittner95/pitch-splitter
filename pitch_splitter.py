@@ -34,10 +34,11 @@ Usage:
         python pitch_splitter.py INPUT -o out --json   # machine-readable summary
     See `python pitch_splitter.py --help` for every option.
 
-Pipeline: decode -> detect notes -> filter -> [pitch-correct whole recording,
-if stage=before] -> slice -> rank/select takes per pitch -> normalize ->
-compress -> [pitch-correct each slice, if stage=after] -> peak ceiling ->
-fades -> write WAVs, metadata.csv, <stem>.sfz and sampler_map.json.
+Pipeline: decode -> detect notes -> filter -> estimate the key ->
+[pitch-correct whole recording, if stage=before] -> slice -> rank/select takes
+per pitch -> [noise gate] -> normalize -> compress -> [pitch-correct each slice,
+if stage=after] -> peak ceiling -> fades -> write WAVs, metadata.csv,
+<stem>.sfz and sampler_map.json.
 """
 
 __version__ = "0.1.0"
@@ -81,6 +82,7 @@ SCORE_WEIGHTS = {
 MAX_SCORE_DURATION_S = 4.0  # cap duration contribution so merged pads don't dominate
 
 # Processing: on by default with conservative settings (--raw turns it all off)
+GATE_THRESHOLD_DB = None    # noise gate: silence what stays below this level (dBFS); None = off
 NORMALIZE_LUFS = -18.0      # loudness target for each slice; None = off
 MAX_GAIN_DB = 24.0          # cap positive normalization boost to avoid raising noise floor
 COMPRESS = True
@@ -185,6 +187,7 @@ class Settings:
     fade_curve: str = FADE_CURVE
     takes_per_pitch: int = TAKES_PER_PITCH
     rank_by: str = RANK_BY
+    gate_threshold_db: float | None = GATE_THRESHOLD_DB
     normalize_lufs: float | None = NORMALIZE_LUFS
     max_gain_db: float | None = MAX_GAIN_DB
     compress: bool = COMPRESS
@@ -303,6 +306,14 @@ def true_peak_of(x: np.ndarray, oversample: int = 4) -> float:
         return sample_peak
     upsampled = resample_poly(x, oversample, 1, axis=0)
     return max(sample_peak, float(np.max(np.abs(upsampled))))
+
+
+def quietest_level(audio: np.ndarray, sr: int) -> float:
+    """Peak level (dBFS) that the quietest twentieth of a recording stays below, in
+    0.1 s blocks and leaving out digital silence. With pauses in it, that's its noise."""
+    block = max(1, sr // 10)
+    peaks = [peak_of(audio[i:i + block]) for i in range(0, audio.shape[0], block)]
+    return to_db(float(np.percentile([p for p in peaks if p > 0] or [0.0], 5)))
 
 
 def rms_of(x: np.ndarray) -> float:
@@ -573,6 +584,34 @@ def merge_close_same_pitch(
     return merged
 
 
+# Roughly how much of a piece in C major or C minor sounds on each pitch class, C to B
+KEY_PROFILES = {
+    "major": (.238, .006, .111, .006, .137, .094, .016, .214, .009, .080, .008, .081),
+    "minor": (.220, .006, .104, .123, .019, .103, .012, .214, .062, .022, .061, .052),
+}
+KEY_TONICS = {
+    "major": ("C", "Db", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"),
+    "minor": ("C", "C#", "D", "Eb", "E", "F", "F#", "G", "G#", "A", "Bb", "B"),
+}
+
+
+def estimate_key(
+    events: list[tuple[float, float, int, float, float | None]],
+) -> tuple[list[str], bool]:
+    """The two keys that fit the notes best (such as ["G minor", "Bb major"]) and
+    whether the first is a clear winner. No keys if the notes favor none."""
+    sounding = np.zeros(12)  # per pitch class: seconds, weighted by confidence
+    for start, end, pitch, conf, *_rest in events:
+        sounding[pitch % 12] += (end - start) * conf
+    if np.ptp(sounding) == 0:
+        return [], False
+    fits = sorted(((float(np.corrcoef(np.roll(profile, tonic), sounding)[0, 1]),
+                    f"{KEY_TONICS[mode][tonic]} {mode}")
+                   for mode, profile in KEY_PROFILES.items() for tonic in range(12)), reverse=True)
+    (best, key), (second, runner_up) = fits[:2]
+    return [key, runner_up], len(events) >= 8 and best >= 0.7 and best - second >= 0.1
+
+
 SNAP_BEFORE_MS, SNAP_AFTER_MS = 60, 35  # where to look for the attack around a detected start
 SNAP_TRIM_S = 0.25                      # how much of a slice's end may go to avoid the next attack
 
@@ -658,6 +697,28 @@ def rank_and_select(
 # ---------------------------------------------------------------------------
 # 4. Per-slice processing
 # ---------------------------------------------------------------------------
+def apply_gate(x: np.ndarray, sr: int, threshold_db: float, info: dict) -> np.ndarray:
+    """Fade to silence wherever the level stays below threshold_db.
+
+    The gate is open from just before a louder moment until 50 ms after it (so it
+    doesn't flutter between the cycles of a low note), and opens and closes over
+    20 ms."""
+    hop = max(1, round(sr / 1000))  # work in steps of 1 ms
+    level = np.maximum.reduceat(np.abs(x).max(axis=1), np.arange(0, x.shape[0], hop))
+    loud = level >= 10 ** (threshold_db / 20)
+    half = 10                       # half the 20 ms, which the smoothing below needs
+    before, after = half + 1, half + 50
+    is_open = np.convolve(loud, np.ones(before + 1 + after))[before:before + loud.size] > 0.5
+    ramp = np.hanning(2 * half + 3)[1:-1]
+    gain = np.convolve(np.pad(is_open.astype(float), half, mode="edge"), ramp / ramp.sum(), "valid")
+    gain = np.round(gain, 6)        # exactly 1 where it's open
+    info["gated_ms"] = round(np.count_nonzero(gain < 0.5) * hop / sr * 1000)
+    if gain.min() == 1:
+        return x
+    gain = np.interp(np.arange(x.shape[0]), (np.arange(gain.size) + 0.5) * hop, gain)
+    return x * gain[:, np.newaxis].astype(np.float32)
+
+
 @functools.lru_cache(maxsize=64)
 def _lufs_meter(sr: int, block: float):
     import pyloudnorm
@@ -907,8 +968,10 @@ def correct_whole_recording(
 
 
 def process_take(take: Take, sr: int, s: Settings, log=print) -> np.ndarray:
-    """Normalize -> compress -> pitch-correct (stage=after) -> peak ceiling -> fades."""
+    """Gate -> normalize -> compress -> pitch-correct (stage=after) -> peak ceiling -> fades."""
     x, info = take.audio, take.processing
+    if s.gate_threshold_db is not None:
+        x = apply_gate(x, sr, s.gate_threshold_db, info)
     if s.normalize_lufs is not None:
         x = normalize_loudness(x, sr, s.normalize_lufs, info, max_gain_db=s.max_gain_db)
     if s.compress:
@@ -1161,9 +1224,15 @@ def process(input_path: Path, parent_dir: Path, settings: Settings | None = None
             midi_to_note_name(p, s.note_naming) + (f" x{n}" if n > 1 else "")
             for p, n in sorted(counts.items())))
 
+    confident = [event for event in valid_events if event[3] >= s.min_confidence]
+    keys, key_is_clear = estimate_key(confident)
+    if keys:
+        log("Key:           " + (f"{keys[0]} (estimate)" if key_is_clear
+                                 else f"unclear, perhaps {keys[0]} or {keys[1]}"))
+
     snapped: dict[float, float] = {}  # detected start -> attack
     if s.snap_edges:
-        starts = sorted({start for start, _, _, amp, _ in valid_events if amp >= s.min_confidence})
+        starts = sorted({event[0] for event in confident})
         snapped = dict(zip(starts, find_attacks(audio, sr, starts)))
     attacks = sorted(snapped.values())
 
@@ -1176,7 +1245,7 @@ def process(input_path: Path, parent_dir: Path, settings: Settings | None = None
 
     pre = int(round(s.pre_roll_ms / 1000.0 * sr))
     tail = int(round(s.tail_ms / 1000.0 * sr))
-    takes = []
+    takes, too_quiet = [], 0
     for start_s, end_s, pitch, conf, overlap, bend_cents in candidates:
         # NOTE: this slices the ORIGINAL mixed waveform. basic-pitch tells us
         # *when* each note sounds, but it does not separate sources, so any
@@ -1195,11 +1264,18 @@ def process(input_path: Path, parent_dir: Path, settings: Settings | None = None
         if end_frame <= start_frame:
             continue
         seg = audio[start_frame:end_frame]
+        peak_db = to_db(peak_of(seg))
+        if s.gate_threshold_db is not None and peak_db < s.gate_threshold_db:
+            too_quiet += 1  # the gate would silence all of it
+            continue
         takes.append(Take(
             pitch, midi_to_note_name(pitch, s.note_naming), conf, start_frame, end_frame, seg,
-            rms_db=to_db(rms_of(seg)), peak_db=to_db(peak_of(seg)),
+            rms_db=to_db(rms_of(seg)), peak_db=peak_db,
             overlap_ratio=overlap, bend_range_cents=bend_cents,
         ))
+    if s.gate_threshold_db is not None:
+        log(f"Noise gate:    {s.gate_threshold_db:g} dBFS (the recording's quietest parts reach "
+            f"about {quietest_level(audio, sr):.0f}); {too_quiet} note(s) dropped as too quiet")
 
     takes = rank_and_select(takes, s.rank_by, s.takes_per_pitch, sr=sr)
     if s.takes_per_pitch > 0:
@@ -1232,8 +1308,9 @@ def process(input_path: Path, parent_dir: Path, settings: Settings | None = None
         "sample_rate": sr,
         "channels": channels,
         "notes_detected": len(note_events),
-        "notes_passed_filters": len(candidates),
+        "notes_passed_filters": len(candidates) - too_quiet,
         "notes_kept": len(takes),
+        "estimated_key": keys[0] if key_is_clear else None,
         "global_pitch_offset_cents": None if global_offset is None else round(global_offset, 1),
         "global_pitch_shift_cents": None if global_shift is None else round(global_shift, 1),
         "settings": asdict(s),
@@ -1341,6 +1418,7 @@ NUMBER_RULES: dict[str, tuple[str, float | None, float | None, bool]] = {
     "fade_in_ms": ("Fade in", 0, None, False),
     "fade_out_ms": ("Fade out", 0, None, False),
     "takes_per_pitch": ("Takes per pitch", 0, None, False),
+    "gate_threshold_db": ("Noise gate", None, 0, True),
     "normalize_lufs": ("Target LUFS", None, 0, True),
     "max_gain_db": ("Max gain", 0, None, True),
     "comp_threshold_db": ("Compressor threshold", None, None, False),
@@ -1578,6 +1656,11 @@ def build_parser(json_mode: bool = False) -> argparse.ArgumentParser:
                    help="keep every take and skip normalization, compression and pitch "
                         "correction (the original unprocessed output); flags given "
                         "alongside it still apply")
+    g.add_argument("--gate-threshold-db", type=float, default=None, metavar="DB",
+                   help="noise gate: silence what stays below this level (dBFS), and drop "
+                        "notes that never reach it. Try 10 above the recording's noise, "
+                        "which the log reports (default: "
+                        f"{'off' if GATE_THRESHOLD_DB is None else GATE_THRESHOLD_DB})")
     g.add_argument("--normalize-lufs", type=float, default=None, metavar="LUFS",
                    help=f"loudness target for each slice (default: {NORMALIZE_LUFS}; "
                         "needs pyloudnorm)")
@@ -1652,7 +1735,8 @@ def build_parser(json_mode: bool = False) -> argparse.ArgumentParser:
 # What --raw changes: every take, the original edges and fades, and no processing.
 RAW_SETTINGS = {
     "snap_edges": False, "fade_in_ms": FADE_MS, "fade_out_ms": FADE_MS, "fade_curve": "linear",
-    "takes_per_pitch": 0, "normalize_lufs": None, "compress": False, "pitch_correct": False,
+    "takes_per_pitch": 0, "gate_threshold_db": None, "normalize_lufs": None,
+    "compress": False, "pitch_correct": False,
 }
 
 
@@ -1965,6 +2049,7 @@ class PitchSplitterGUI:
         self.v_snap, self.v_pre, self.v_tail = flag(), text(), text()
         self.v_fade_in, self.v_fade_out, self.v_fade_curve = text(), text(), text()
         self.v_takes, self.v_rank = text(), text()
+        self.v_gate = text()
         self.v_norm, self.v_lufs, self.v_max_gain = flag(), text(), text()
         self.v_comp, self.v_threshold, self.v_ratio = flag(), text(), text()
         self.v_attack, self.v_release, self.v_makeup = text(), text(), text()
@@ -1989,6 +2074,7 @@ class PitchSplitterGUI:
             "fade_in_ms": self.v_fade_in,
             "fade_out_ms": self.v_fade_out,
             "takes_per_pitch": self.v_takes,
+            "gate_threshold_db": self.v_gate,
             "max_gain_db": self.v_max_gain,
             "comp_threshold_db": self.v_threshold,
             "comp_ratio": self.v_ratio,
@@ -2073,9 +2159,13 @@ class PitchSplitterGUI:
         from tkinter import ttk
         tab.columnconfigure((0, 1), weight=1, uniform="half")
 
-        # Left: loudness and peak. Right: pitch. Compression spans below.
+        # Top: gate. Left: loudness and peak. Right: pitch. Compression spans below.
+        gate = ttk.Frame(tab)
+        gate.grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
+        self._spin(gate, 0, "Noise gate", self.v_gate, -100, 0, 1,
+                   "dBFS, blank = off. Silences what stays below this level")
         norm = ttk.Frame(tab)
-        norm.grid(row=0, column=0, sticky="nw")
+        norm.grid(row=1, column=0, sticky="nw")
         norm_check = ttk.Checkbutton(norm, text="Loudness normalization", variable=self.v_norm)
         norm_check.grid(row=0, column=0, columnspan=3, sticky="w")
         self.norm_widgets = [
@@ -2096,7 +2186,7 @@ class PitchSplitterGUI:
                 row=6, column=0, columnspan=3, sticky="w")
 
         pitch = ttk.Frame(tab)
-        pitch.grid(row=0, column=1, sticky="nw")
+        pitch.grid(row=1, column=1, sticky="nw")
         pitch_check = ttk.Checkbutton(pitch, text="Pitch correction (Rubber Band)",
                                       variable=self.v_pitch)
         pitch_check.grid(row=0, column=0, columnspan=3, sticky="w")
@@ -2119,7 +2209,7 @@ class PitchSplitterGUI:
                 row=5, column=0, columnspan=3, sticky="w")
 
         comp = ttk.Frame(tab)
-        comp.grid(row=1, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        comp.grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
         ttk.Checkbutton(comp, text="Compression", variable=self.v_comp).grid(
             row=0, column=0, columnspan=3, sticky="w")
         self.comp_widgets = [
