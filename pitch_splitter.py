@@ -56,6 +56,10 @@ FADE_OUT_MS = 10.0          # gentle fade-out to avoid abrupt cutoffs (ms)
 FADE_CURVE = "cosine"       # cosine | linear
 OUTPUT_SUBTYPE = "PCM_24"   # uncompressed 24-bit PCM WAV
 
+# Detector sensitivity (0.05-0.95): how sure basic-pitch must be
+ONSET_THRESHOLD = 0.5       # ... that a note starts; lower splits more, higher merges more
+FRAME_THRESHOLD = 0.3       # ... that a note is sounding; lower finds more and longer notes
+
 # Filtering and deduplication
 MIN_NOTE = None             # optional minimum MIDI pitch (0-127 or name like C1)
 MAX_NOTE = None             # optional maximum MIDI pitch (0-127 or name like C6)
@@ -110,6 +114,7 @@ import argparse
 import contextlib
 import csv
 import functools
+import hashlib
 import importlib.util
 import json
 import math
@@ -122,6 +127,7 @@ import sys
 import tempfile
 import threading
 import traceback
+from bisect import bisect_left
 from collections import Counter
 from dataclasses import asdict, dataclass, field, replace
 from decimal import Decimal
@@ -160,6 +166,8 @@ _NOTE_OFFSETS = {
 @dataclass
 class Settings:
     """All tunable options for one run (defaults come from the constants above)."""
+    onset_threshold: float = ONSET_THRESHOLD
+    frame_threshold: float = FRAME_THRESHOLD
     min_duration_s: float = MIN_NOTE_DURATION_S
     min_confidence: float = MIN_CONFIDENCE
     min_note: int | None = MIN_NOTE
@@ -410,16 +418,51 @@ def load_audio(input_path: Path, tmp_dir: Path, log=print):
 # ---------------------------------------------------------------------------
 # 2. Note detection
 # ---------------------------------------------------------------------------
-def detect_notes(audio_path: Path):
+DETECTOR_FRAME_S = 256 / 22050   # basic-pitch's time step (about 12 ms)
+DETECTOR_MIN_NOTE_S = 0.1277     # it drops shorter notes unless told otherwise...
+DETECTOR_MIN_FRAMES = 2          # ... and below this it reports mostly noise
+MAX_CACHED_DETECTIONS = 100
+_DETECTIONS: dict[tuple, list] = {}  # recent results, so a run after a preview is quick
+
+
+@functools.lru_cache(maxsize=1)
+def _detector_model():
+    """basic-pitch's model, loaded only once (that takes longer than analysing a
+    short clip), or its path for versions that can't be given a loaded model."""
+    from basic_pitch import ICASSP_2022_MODEL_PATH
+    try:
+        from basic_pitch.inference import Model
+    except ImportError:
+        return ICASSP_2022_MODEL_PATH
+    return Model(ICASSP_2022_MODEL_PATH)
+
+
+def detect_notes(audio_path: Path, s: Settings) -> list:
     """Run basic-pitch and return its note events.
 
     Each event is (start_s, end_s, midi_pitch, amplitude, pitch_bends).
-    Imported lazily because loading the model is slow.
     """
-    from basic_pitch.inference import predict
+    options = {"onset_threshold": s.onset_threshold, "frame_threshold": s.frame_threshold}
+    if s.min_duration_s < DETECTOR_MIN_NOTE_S:
+        # One frame less than asked for, because note times are rounded to frames;
+        # process() then applies the exact minimum.
+        frames = max(DETECTOR_MIN_FRAMES, int(s.min_duration_s / DETECTOR_FRAME_S) - 1)
+        options["minimum_note_length"] = frames * DETECTOR_FRAME_S * 1000
 
-    _model_output, _midi_data, note_events = predict(str(audio_path))
-    return note_events
+    digest = hashlib.sha1()
+    with open(audio_path, "rb") as f:
+        while chunk := f.read(1 << 20):
+            digest.update(chunk)
+    key = (digest.hexdigest(), *options.items())
+    if key not in _DETECTIONS:
+        from basic_pitch.inference import predict  # imported late because it's slow
+
+        _model_output, _midi_data, note_events = predict(
+            str(audio_path), _detector_model(), **options)
+        while len(_DETECTIONS) >= MAX_CACHED_DETECTIONS:
+            del _DETECTIONS[next(iter(_DETECTIONS))]
+        _DETECTIONS[key] = note_events
+    return _DETECTIONS[key]
 
 
 # ---------------------------------------------------------------------------
@@ -444,6 +487,9 @@ def compute_overlap_ratios(
 ) -> list[float]:
     """For each event (start, end, pitch, conf, bend), return fraction of its duration
     overlapped by the union of all other events."""
+    by_start = sorted(range(len(events)), key=lambda i: events[i][0])
+    starts = [events[i][0] for i in by_start]
+    longest = max((e - s for s, e, *_ in events), default=0.0) + 1e-6
     ratios = []
     for i, (s1, e1, *_rest) in enumerate(events):
         dur = e1 - s1
@@ -451,7 +497,10 @@ def compute_overlap_ratios(
             ratios.append(0.0)
             continue
         spans = []
-        for j, (s2, e2, *_other) in enumerate(events):
+        # Comparing every pair takes minutes in long recordings. Only notes that start
+        # before this one ends, but not too long before it starts, can overlap it.
+        for j in by_start[bisect_left(starts, s1 - longest):bisect_left(starts, e1)]:
+            s2, e2, *_other = events[j]
             if i == j:
                 continue
             lo, hi = max(s1, s2), min(e1, e2)
@@ -990,7 +1039,7 @@ def process(input_path: Path, parent_dir: Path, settings: Settings | None = None
             f"{total_frames / sr:.2f} s (decoded with {decoder})")
 
         log("Running basic-pitch note detection (this can take a moment)...")
-        note_events = detect_notes(analysis_path)
+        note_events = detect_notes(analysis_path, s)
     log(f"Notes detected: {len(note_events)}")
 
     valid_events: list[tuple[float, float, int, float, float | None]] = []
@@ -1198,6 +1247,8 @@ def write_metadata_csv(path: Path, slices: list[dict]) -> None:
 # ---------------------------------------------------------------------------
 # Numeric settings: field -> (label in the GUI, min, max, None allowed).
 NUMBER_RULES: dict[str, tuple[str, float | None, float | None, bool]] = {
+    "onset_threshold": ("Onset threshold", 0.05, 0.95, False),
+    "frame_threshold": ("Frame threshold", 0.05, 0.95, False),
     "min_duration_s": ("Min duration", 0, None, False),
     "min_confidence": ("Min confidence", 0, 1, False),
     "min_note": ("Min note", 0, 127, True),
@@ -1388,11 +1439,18 @@ def build_parser(json_mode: bool = False) -> argparse.ArgumentParser:
     # Each flag below is stored under the name of the Settings field it sets (except
     # --fade-ms, --best-only, --raw and --no-normalize) and is None unless given.
     g = parser.add_argument_group("detection and slicing")
+    g.add_argument("--onset-threshold", type=float, default=None, metavar="0.05-0.95",
+                   help="how sure the detector must be that a note starts; lower splits "
+                        f"notes more, higher merges them (default: {ONSET_THRESHOLD})")
+    g.add_argument("--frame-threshold", type=float, default=None, metavar="0.05-0.95",
+                   help="how sure the detector must be that a note is sounding; lower finds "
+                        f"more and longer notes (default: {FRAME_THRESHOLD})")
     g.add_argument("--min-duration", dest="min_duration_s", type=float, default=None,
                    metavar="SECONDS",
                    help=f"drop notes shorter than this (default: {MIN_NOTE_DURATION_S})")
     g.add_argument("--min-confidence", type=float, default=None, metavar="0-1",
-                   help=f"drop notes below this amplitude/confidence (default: {MIN_CONFIDENCE})")
+                   help=f"drop notes below this amplitude/confidence (default: {MIN_CONFIDENCE}; "
+                        "going lower also needs a lower --frame-threshold)")
     g.add_argument("--min-note", type=str, default=None, metavar="NOTE",
                    help="drop notes below this MIDI number or note name (e.g. 36 or C1; "
                         "octaves follow --note-naming)")
@@ -1807,6 +1865,7 @@ class PitchSplitterGUI:
         """One Tk variable per setting. The dicts map Settings fields to them, so
         filling and reading the form both cover every field."""
         text, flag = self.tk.StringVar, self.tk.BooleanVar
+        self.v_onset, self.v_frame = text(), text()
         self.v_min_dur, self.v_min_conf = text(), text()
         self.v_min_note, self.v_max_note = text(), text()
         self.v_max_overlap, self.v_merge_gap = text(), text()
@@ -1824,6 +1883,8 @@ class PitchSplitterGUI:
         self.v_csv, self.v_map, self.v_sfz = flag(), flag(), flag()
 
         self.number_vars = {
+            "onset_threshold": self.v_onset,
+            "frame_threshold": self.v_frame,
             "min_duration_s": self.v_min_dur,  # shown in ms
             "min_confidence": self.v_min_conf,
             "min_note": self.v_min_note,       # MIDI number or note name
@@ -1888,25 +1949,29 @@ class PitchSplitterGUI:
         def note_entry(var):
             return lambda p: ttk.Entry(p, width=10, textvariable=var)
 
-        self._spin(tab, 0, "Min duration", self.v_min_dur, 0, 5000, 10, "ms")
-        self._spin(tab, 1, "Min confidence", self.v_min_conf, 0, 1, 0.05, "0–1")
-        self._row(tab, 2, "Min note", note_entry(self.v_min_note), "blank = no limit")
-        self._row(tab, 3, "Max note", note_entry(self.v_max_note), "blank = no limit")
-        self._spin(tab, 4, "Max overlap", self.v_max_overlap, 0, 1, 0.05, "0–1, blank = off")
-        self._spin(tab, 5, "Merge gap", self.v_merge_gap, 0, 5000, 5, "ms, blank = off")
-        self._spin(tab, 6, "Takes per pitch", self.v_takes, 0, 128, 1,
-                   "0 = all, 1 = best only")
+        self._spin(tab, 0, "Onset threshold", self.v_onset, 0.05, 0.95, 0.05,
+                   "lower = split more")
+        self._spin(tab, 1, "Frame threshold", self.v_frame, 0.05, 0.95, 0.05,
+                   "lower = find more")
+        self._spin(tab, 2, "Min duration", self.v_min_dur, 0, 5000, 10, "ms")
+        self._spin(tab, 3, "Min confidence", self.v_min_conf, 0, 1, 0.05, "0–1")
+        self._row(tab, 4, "Min note", note_entry(self.v_min_note), "blank = no limit")
+        self._row(tab, 5, "Max note", note_entry(self.v_max_note), "blank = no limit")
+        self._spin(tab, 6, "Max overlap", self.v_max_overlap, 0, 1, 0.05, "0–1, blank = off")
+        self._spin(tab, 7, "Merge gap", self.v_merge_gap, 0, 5000, 5, "ms, blank = off")
         self._spin(tab, 0, "Padding before", self.v_pre, 0, 1000, 5, "ms", column=3)
         self._spin(tab, 1, "Padding after", self.v_tail, 0, 1000, 5, "ms", column=3)
         self._spin(tab, 2, "Fade in", self.v_fade_in, 0, 1000, 1, "ms", column=3)
         self._spin(tab, 3, "Fade out", self.v_fade_out, 0, 1000, 1, "ms", column=3)
         self._combo(tab, 4, "Fade curve", self.v_fade_curve, FADE_CURVES, column=3)
-        self._combo(tab, 6, "Rank takes by", self.v_rank, RANK_METRICS, column=3)
+        self._spin(tab, 6, "Takes per pitch", self.v_takes, 0, 128, 1,
+                   "0 = all, 1 = best only", column=3)
+        self._combo(tab, 7, "Rank takes by", self.v_rank, RANK_METRICS, column=3)
         ttk.Label(tab, foreground="gray",
                   text="Notes: MIDI number or name (60, C1, F#4). Octaves follow the note "
                        "naming on the Export tab. 2+ takes become round robins or "
                        "velocity layers.", wraplength=660).grid(
-            row=7, column=0, columnspan=6, sticky="w", pady=(6, 0))
+            row=8, column=0, columnspan=6, sticky="w", pady=(6, 0))
 
     def _build_processing_tab(self, tab):
         from tkinter import ttk

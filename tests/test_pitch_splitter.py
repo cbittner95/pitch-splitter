@@ -6,6 +6,7 @@ import re
 import subprocess
 import sys
 import time
+import types
 from dataclasses import asdict, fields, replace
 from pathlib import Path
 
@@ -305,7 +306,7 @@ def test_end_to_end_process_with_mocked_detection(tmp_path: Path, monkeypatch):
     # Include one out-of-range MIDI event to verify it is skipped with a warning
     monkeypatch.setattr(
         ps, "detect_notes",
-        lambda _p: [
+        lambda *_: [
             (0.0, 0.35, 60, 0.9, []),
             (0.4, 0.75, 64, 0.8, []),
             (0.1, 0.3, 130, 0.9, []),
@@ -332,7 +333,7 @@ def test_end_to_end_zero_notes_kept_warns(tmp_path: Path, monkeypatch):
     sr = 44100
     wav_path = tmp_path / "empty.wav"
     sf.write(str(wav_path), np.zeros((sr // 2, 1), dtype=np.float32), sr)
-    monkeypatch.setattr(ps, "detect_notes", lambda _p: [])
+    monkeypatch.setattr(ps, "detect_notes", lambda *_: [])
 
     settings = ps.Settings(normalize_lufs=None, compress=False, pitch_correct=False)
     summary = ps.process(wav_path, tmp_path / "out", settings)
@@ -390,6 +391,37 @@ def test_compute_overlap_ratios_uses_union_of_others():
     assert math.isclose(ratios[1], 1.0, abs_tol=1e-6)
     assert math.isclose(ratios[2], 1.0, abs_tol=1e-6)
     assert ratios[3] == 0.0
+
+
+def test_compute_overlap_ratios_matches_comparing_every_pair():
+    def by_every_pair(events):
+        ratios = []
+        for i, (s1, e1, *_) in enumerate(events):
+            spans = sorted((max(s1, s2), min(e1, e2)) for j, (s2, e2, *_) in enumerate(events)
+                           if j != i and min(e1, e2) > max(s1, s2))
+            covered, end = 0.0, s1
+            merged = []
+            for lo, hi in spans:
+                if merged and lo <= end:
+                    end = max(end, hi)
+                    merged[-1][1] = end
+                else:
+                    merged.append([lo, hi])
+                    end = hi
+            for lo, hi in merged:
+                covered += hi - lo
+            ratios.append(min(1.0, covered / (e1 - s1)) if e1 > s1 else 0.0)
+        return ratios
+
+    rng = np.random.default_rng(1)
+    for count in (0, 1, 2, 60):
+        for grid in (0.0, 0.1):  # rounding to a grid gives equal starts, ends and lengths
+            start = rng.uniform(0, 10, count)
+            end = start + rng.choice([0.0, 0.2, 0.7, 6.0], count)
+            if grid:
+                start, end = np.round(start / grid) * grid, np.round(end / grid) * grid
+            events = [(float(a), float(b), 60, 0.5, None) for a, b in zip(start, end)]
+            assert ps.compute_overlap_ratios(events) == by_every_pair(events)
 
 
 def test_merge_close_same_pitch():
@@ -496,7 +528,7 @@ def test_dry_run_and_note_overlap_filters(tmp_path: Path, monkeypatch):
 
     monkeypatch.setattr(
         ps, "detect_notes",
-        lambda _p: [
+        lambda *_: [
             (0.0, 0.4, 48, 0.9, []),       # C2 - below min_note C3
             (0.0, 0.4, 60, 0.9, [-1, 1]),  # C3 - overlaps C2 -> 1.0
             (0.5, 0.9, 64, 0.9, [0, 0]),   # E3 - isolated -> 0.0
@@ -585,7 +617,7 @@ def test_export_toggles_naming_and_log_callback(tmp_path: Path, monkeypatch, cap
     wav_path = tmp_path / "clip.wav"
     sf.write(str(wav_path), sine(261.63), 44100)
     monkeypatch.setattr(
-        ps, "detect_notes", lambda _p: [(0.0, 0.4, 60, 0.9, []), (0.0, 0.4, 130, 0.9, [])])
+        ps, "detect_notes", lambda *_: [(0.0, 0.4, 60, 0.9, []), (0.0, 0.4, 130, 0.9, [])])
     s = ps.Settings(
         normalize_lufs=None, compress=False, pitch_correct=False, note_naming="standard",
         write_metadata=False, write_sampler_map=False, write_sfz=False,
@@ -603,7 +635,7 @@ def test_export_toggles_naming_and_log_callback(tmp_path: Path, monkeypatch, cap
 def test_pitch_correct_before_slicing_shifts_recording_once(tmp_path: Path, monkeypatch):
     wav_path = tmp_path / "clip.wav"
     sf.write(str(wav_path), sine(261.63, duration_s=1.5), 44100)
-    monkeypatch.setattr(ps, "detect_notes", lambda _p: [
+    monkeypatch.setattr(ps, "detect_notes", lambda *_: [
         (0.0, 0.4, 60, 0.9, []),
         (0.5, 0.9, 64, 0.9, []),
         (1.0, 1.4, 67, 0.9, [-3, 3]),  # bent: excluded from the tuning estimate
@@ -651,7 +683,7 @@ def test_gui_form_and_batch_run(tmp_path: Path, monkeypatch):
     try:
         for name in ("one.wav", "two.wav"):
             sf.write(str(tmp_path / name), sine(261.63), 44100)
-        monkeypatch.setattr(ps, "detect_notes", lambda _p: [(0.0, 0.4, 60, 0.9, [])])
+        monkeypatch.setattr(ps, "detect_notes", lambda *_: [(0.0, 0.4, 60, 0.9, [])])
         gui = ps.PitchSplitterGUI(root, tmp_path)
         gui.v_norm.set(False)
         gui.v_pitch.set(False)
@@ -678,8 +710,9 @@ def test_gui_form_and_batch_run(tmp_path: Path, monkeypatch):
 
 # Every field differs from its default, with values that %g or ms/s conversion would lose.
 CUSTOM = ps.Settings(
-    min_duration_s=0.1234567891, min_confidence=0.123456789, min_note=0, max_note=66,
-    max_overlap=0.25, merge_gap_ms=0.0, pre_roll_ms=12345.678, tail_ms=0.0,
+    onset_threshold=0.45, frame_threshold=0.123456, min_duration_s=0.1234567891,
+    min_confidence=0.123456789, min_note=0, max_note=66, max_overlap=0.25,
+    merge_gap_ms=0.0, pre_roll_ms=12345.678, tail_ms=0.0,
     fade_in_ms=1.5, fade_out_ms=33.0, fade_curve="linear", takes_per_pitch=3,
     rank_by="isolation", normalize_lufs=-23.5, max_gain_db=None, compress=False,
     comp_threshold_db=-20.25, comp_ratio=4.0, comp_attack_ms=3.0, comp_release_ms=250.0,
@@ -856,7 +889,7 @@ def test_estimate_offset_cents_is_accurate_for_high_notes(sr, midi):
 def test_failed_run_leaves_no_partial_folder(tmp_path: Path, monkeypatch, error):
     wav_path = tmp_path / "clip.wav"
     sf.write(str(wav_path), sine(261.63, duration_s=1.0), 44100)
-    monkeypatch.setattr(ps, "detect_notes", lambda _p: [
+    monkeypatch.setattr(ps, "detect_notes", lambda *_: [
         (0.0, 0.3, 60, 0.9, []), (0.4, 0.8, 64, 0.9, [])])
     out_dir = tmp_path / "out" / "clip_slices"
     process_take = ps.process_take
@@ -882,7 +915,7 @@ def test_failed_run_leaves_no_partial_folder(tmp_path: Path, monkeypatch, error)
 def test_more_takes_than_a_sampler_can_map(tmp_path: Path, monkeypatch, mode, limit):
     wav_path = tmp_path / "riff.wav"
     sf.write(str(wav_path), sine(261.63, duration_s=2.0, channels=1), 44100)
-    monkeypatch.setattr(ps, "detect_notes", lambda _p: [
+    monkeypatch.setattr(ps, "detect_notes", lambda *_: [
         (i * 0.01, i * 0.01 + 0.2, 60, 0.9, []) for i in range(130)])
     s = ps.Settings(normalize_lufs=None, compress=False, pitch_correct=False,
                     takes_per_pitch=0, export_mode=mode)
@@ -979,7 +1012,7 @@ def two_clips(tmp_path: Path, monkeypatch):
         sf.write(str(folder / name), sine(261.63), 44100)
     (folder / "b.wav").write_text("not audio")
     (folder / "readme.txt").write_text("ignored")
-    monkeypatch.setattr(ps, "detect_notes", lambda _p: [(0.0, 0.4, 60, 0.9, [])])
+    monkeypatch.setattr(ps, "detect_notes", lambda *_: [(0.0, 0.4, 60, 0.9, [])])
     monkeypatch.setattr(ps.shutil, "which", lambda _name: None)  # no ffmpeg to try b.wav with
     return folder
 
@@ -1073,3 +1106,69 @@ def test_main_opens_the_gui_with_inputs_and_preset(make_gui, monkeypatch, tmp_pa
     gui.load_preset(preset)
     assert gui.settings_from_form() == ps.Settings(tail_ms=9.0) and not gui.errors
     assert any("tail_sm" in item[1] for item in gui.queue.queue)
+
+
+@pytest.fixture
+def fake_basic_pitch(monkeypatch):
+    """Stand-in for basic-pitch that records its calls (it isn't installed in CI)."""
+    calls = {"models": 0, "predict": []}
+
+    class Model:
+        def __init__(self, _path):
+            calls["models"] += 1
+
+    def predict(path, model, **options):
+        assert isinstance(model, Model)
+        calls["predict"].append((Path(path).name, options))
+        return {}, None, [(0.0, 0.4, 60, 0.9, [0, 1])]
+
+    package, inference = types.ModuleType("basic_pitch"), types.ModuleType("inference")
+    package.ICASSP_2022_MODEL_PATH = "model"
+    inference.Model, inference.predict = Model, predict
+    monkeypatch.setitem(sys.modules, "basic_pitch", package)
+    monkeypatch.setitem(sys.modules, "basic_pitch.inference", inference)
+    monkeypatch.setattr(ps, "_DETECTIONS", {})
+    ps._detector_model.cache_clear()
+    yield calls
+    ps._detector_model.cache_clear()
+
+
+def test_detect_notes_passes_the_settings_on(fake_basic_pitch, tmp_path: Path):
+    clip = tmp_path / "clip.wav"
+    clip.write_bytes(b"x")
+
+    def options(**settings):
+        ps.detect_notes(clip, ps.Settings(**settings))
+        return fake_basic_pitch["predict"][-1][1]
+
+    # By default, basic-pitch gets its own defaults, so results stay what they were.
+    assert options() == {"onset_threshold": 0.5, "frame_threshold": 0.3}
+    assert options(min_duration_s=0.128) == options()
+    changed = options(onset_threshold=0.6, frame_threshold=0.2, min_duration_s=0.05)
+    length_ms = changed.pop("minimum_note_length")
+    assert changed == {"onset_threshold": 0.6, "frame_threshold": 0.2}
+    # basic-pitch keeps notes longer than this many frames: here 4 or more, 46 ms
+    assert round(length_ms / 1000 * 22050 / 256, 6) == 3
+    assert round(options(min_duration_s=0.0)["minimum_note_length"] * 22.05 / 256, 6) == 2
+
+
+def test_detect_notes_loads_the_model_once_and_remembers_results(
+        fake_basic_pitch, tmp_path: Path, monkeypatch):
+    clip, copy, other = (tmp_path / name for name in ("clip.wav", "copy.wav", "other.wav"))
+    clip.write_bytes(b"same audio")
+    copy.write_bytes(b"same audio")
+    other.write_bytes(b"other audio")
+    s = ps.Settings()
+    first = ps.detect_notes(clip, s)
+    # Filters don't matter to the detector, and neither does the file's name.
+    assert ps.detect_notes(copy, replace(s, min_confidence=0.9, tail_ms=50.0)) == first
+    assert len(fake_basic_pitch["predict"]) == 1
+    ps.detect_notes(other, s)
+    ps.detect_notes(clip, replace(s, onset_threshold=0.4))
+    names = [name for name, _options in fake_basic_pitch["predict"]]
+    assert names == ["clip.wav", "other.wav", "clip.wav"]
+    assert fake_basic_pitch["models"] == 1
+
+    monkeypatch.setattr(ps, "MAX_CACHED_DETECTIONS", 2)
+    ps.detect_notes(other, replace(s, onset_threshold=0.4))
+    assert len(ps._DETECTIONS) == 2

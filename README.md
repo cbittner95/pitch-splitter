@@ -61,10 +61,10 @@ Opens a window (needs a display and tkinter):
 - **Files:** choose one or more audio files, or a folder (its audio files are
   processed, not subfolders). Leave **Output** blank to save next to each
   input, or choose a folder. Each input gets its own `<name>_slices` folder.
-- **Detection & Slicing** tab: minimum duration (ms) and confidence, optional
-  note range (MIDI numbers or names like `C1`, `F#4`), overlap filter and
-  merge gap, padding, fades and fade curve, takes per pitch (0 = all, 1 = best
-  only, 2+ = round robins/layers) and the ranking metric.
+- **Detection & Slicing** tab: detector thresholds, minimum duration (ms) and
+  confidence, optional note range (MIDI numbers or names like `C1`, `F#4`),
+  overlap filter and merge gap, padding, fades and fade curve, takes per pitch
+  (0 = all, 1 = best only, 2+ = round robins/layers) and the ranking metric.
 - **Processing** tab: loudness normalization (LUFS target, maximum gain),
   compression (threshold, ratio, attack, release, makeup gain), Rubber Band
   pitch correction after slicing (each slice) or before slicing (whole
@@ -112,8 +112,10 @@ or without an `INPUT`, the preset is loaded into the window instead.
 | --- | --- | --- |
 | `-o`, `--output-dir` | current directory | Parent folder for the new slices folder (created if missing) |
 | `--preset` | none | Preset or saved `--json` result to take the settings from |
-| `--min-duration` | 0.15 | Drop notes shorter than this many seconds |
-| `--min-confidence` | 0.3 | Drop notes below this amplitude/confidence (0–1) |
+| `--onset-threshold` | 0.5 | How sure basic-pitch must be that a note starts (0.05–0.95). Lower splits notes more (try it when repeated notes come out as one), higher merges them. |
+| `--frame-threshold` | 0.3 | How sure basic-pitch must be that a note is sounding (0.05–0.95). Lower finds more and longer notes, but well below 0.2 it finds mostly noise. |
+| `--min-duration` | 0.15 | Drop notes shorter than this many seconds. Notes under about 0.035 s are never found. |
+| `--min-confidence` | 0.3 | Drop notes below this amplitude/confidence (0–1). To get notes below 0.3, also lower `--frame-threshold`. |
 | `--min-note` / `--max-note` | none | Drop notes outside this MIDI number or note name (e.g. `C1`, `96`). Octaves follow `--note-naming`. |
 | `--max-overlap` | none | Drop notes overlapped by other detected notes more than this fraction (0–1) |
 | `--merge-gap-ms` | none | Merge overlapping or closely spaced detections of the same pitch (ms) |
