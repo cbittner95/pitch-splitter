@@ -3,7 +3,9 @@ import importlib.util
 import itertools
 import json
 import math
+import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -685,12 +687,18 @@ def pump(gui, until):
         time.sleep(0.005)
 
 
-def test_gui_form_and_batch_run(tmp_path: Path, monkeypatch):
+def tk_root():
     tk = pytest.importorskip("tkinter")
     try:
-        root = tk.Tk()
+        return tk.Tk()
     except tk.TclError:
+        if os.environ.get("CI"):  # CI has a virtual display, so this is a fault there
+            raise
         pytest.skip("no display")
+
+
+def test_gui_form_and_batch_run(tmp_path: Path, monkeypatch):
+    root = tk_root()
     try:
         for name in ("one.wav", "two.wav"):
             sf.write(str(tmp_path / name), sine(261.63), 44100)
@@ -762,11 +770,7 @@ def test_settings_from_dict_rejects_bad_values(data, message):
 @pytest.fixture
 def make_gui(monkeypatch):
     """Factory for a GUI with the given optional tools missing (all others found)."""
-    tk = pytest.importorskip("tkinter")
-    try:
-        root = tk.Tk()
-    except tk.TclError:
-        pytest.skip("no display")
+    root = tk_root()
 
     def make(*missing):
         monkeypatch.setattr(ps.importlib.util, "find_spec",
@@ -1478,3 +1482,55 @@ def test_gui_asks_before_closing_during_a_run(working_gui, monkeypatch, tmp_path
     gui.close()  # nothing running: closes without asking
     assert len(destroyed) == 2 and not answers
     monkeypatch.setattr(gui.root, "destroy", destroy)
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs ffmpeg")
+def test_ffmpeg_reads_other_formats(tmp_path: Path, monkeypatch):
+    clip = tmp_path / "clip.wav"
+    sf.write(str(clip), sine(261.63, sr=22050, duration_s=1.0), 22050)
+    subprocess.run(["ffmpeg", "-v", "error", "-i", str(clip), str(tmp_path / "clip.m4a")],
+                   check=True)
+    analysed = []
+
+    def detect(path, *_):
+        analysed.append(sf.info(str(path)))
+        return [(0.2, 0.8, 60, 0.9, [])]
+
+    monkeypatch.setattr(ps, "detect_notes", detect)
+    s = ps.Settings(normalize_lufs=None, compress=False, pitch_correct=False)
+    summary = ps.process(tmp_path / "clip.m4a", tmp_path / "out", s)
+    assert summary["decoder"] == "ffmpeg"
+    assert (summary["sample_rate"], summary["channels"]) == (22050, 2)
+    assert analysed[0].samplerate == 22050  # the detector reads the decoded copy
+    written, _sr = sf.read(str(Path(summary["output_dir"]) / "060_C3_001.wav"))
+    assert ps.peak_of(written) == pytest.approx(0.5, abs=0.05)
+
+
+@pytest.mark.skipif(not all(map(importlib.util.find_spec, ("basic_pitch", "librosa")))
+                    or shutil.which("rubberband") is None,
+                    reason="needs basic-pitch, librosa and the Rubber Band CLI")
+def test_with_the_real_tools(tmp_path: Path, capsys):
+    """Everything together, on a D major scale played 30 cents sharp."""
+    scale = [50, 52, 54, 55, 57, 59, 61, 62]
+    starts = [0.3 + 0.6 * i for i in range(len(scale))]
+    clip = tmp_path / "scale.wav"
+    sf.write(str(clip), plucks([(start, 440 * 2 ** ((pitch - 69 + 0.30) / 12))
+                                for start, pitch in zip(starts, scale)], duration_s=5.5), 44100)
+
+    assert ps.main([str(clip), "-o", str(tmp_path / "out"), "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    slices = {entry["midi_note"]: entry for entry in result["slices"]}
+    assert set(scale) <= set(slices) and result["estimated_key"] == "D major"
+    assert not result["warnings"]
+    for start, pitch in zip(starts, scale):
+        assert slices[pitch]["start_time_s"] == pytest.approx(start, abs=0.05)
+        assert slices[pitch]["pitch_offset_cents"] == pytest.approx(30, abs=5)
+        audio, sr = sf.read(str(Path(result["output_dir"]) / slices[pitch]["filename"]),
+                            dtype="float32", always_2d=True)
+        assert abs(ps.estimate_offset_cents(audio, sr, pitch)) < 5  # corrected
+        assert ps.measure_lufs(audio, sr) == pytest.approx(-18, abs=1)
+
+    assert ps.main([str(clip), "--json", "--dry-run", "--snap-edges", "--pre-roll-ms", "0"]) == 0
+    slices = {entry["midi_note"]: entry
+              for entry in json.loads(capsys.readouterr().out)["slices"]}
+    assert [slices[pitch]["start_time_s"] for pitch in scale] == pytest.approx(starts, abs=0.002)

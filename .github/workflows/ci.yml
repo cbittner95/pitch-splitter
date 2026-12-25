@@ -5,17 +5,19 @@ on:
     branches: [main]
   pull_request:
 
+# xvfb is a virtual display, which the tests of the window need.
 jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - run: pip install ruff
       - run: ruff check .
 
+  # Quick, on every Python version: without basic-pitch, librosa and Rubber Band
   test:
     runs-on: ubuntu-latest
     strategy:
@@ -23,9 +25,25 @@ jobs:
       matrix:
         python-version: ["3.10", "3.11", "3.12"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
+      - run: sudo apt-get update && sudo apt-get install -y xvfb
       - run: pip install numpy soundfile pyloudnorm pytest
-      - run: pytest -v
+      - run: xvfb-run -a pytest -v
+
+  # With everything installed, which adds the tests of real note detection and pitch correction
+  full:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg rubberband-cli xvfb
+      - run: pip install -e ".[dev]"
+      - run: xvfb-run -a pytest -v -rs
