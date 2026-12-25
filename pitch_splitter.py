@@ -112,10 +112,12 @@ WRITE_SFZ = True            # <stem>.sfz
 
 import argparse
 import contextlib
+import copy
 import csv
 import functools
 import hashlib
 import importlib.util
+import itertools
 import json
 import math
 import os
@@ -380,6 +382,10 @@ class ToolMissing(Exception):
     pass
 
 
+class Cancelled(Exception):
+    """Raised by a progress callback to stop the run."""
+
+
 # ---------------------------------------------------------------------------
 # 1. Input decoding
 # ---------------------------------------------------------------------------
@@ -437,10 +443,11 @@ def _detector_model():
     return Model(ICASSP_2022_MODEL_PATH)
 
 
-def detect_notes(audio_path: Path, s: Settings) -> list:
+def detect_notes(audio_path: Path, s: Settings, progress=lambda _fraction: None) -> list:
     """Run basic-pitch and return its note events.
 
     Each event is (start_s, end_s, midi_pitch, amplitude, pitch_bends).
+    `progress` is called with the fraction done as the detector moves along.
     """
     options = {"onset_threshold": s.onset_threshold, "frame_threshold": s.frame_threshold}
     if s.min_duration_s < DETECTOR_MIN_NOTE_S:
@@ -457,8 +464,21 @@ def detect_notes(audio_path: Path, s: Settings) -> list:
     if key not in _DETECTIONS:
         from basic_pitch.inference import predict  # imported late because it's slow
 
-        _model_output, _midi_data, note_events = predict(
-            str(audio_path), _detector_model(), **options)
+        model = _detector_model()
+        if hasattr(model, "predict"):
+            # basic-pitch has no progress callback, but it calls model.predict once per
+            # window (of about 1.6 s). Count those on a copy that shares the weights.
+            windows = math.ceil(sf.info(str(audio_path)).duration * 22050 / 36164)
+            started = itertools.count()
+            plain_predict = model.predict
+
+            def counted_predict(window):
+                progress(min(1.0, next(started) / max(1, windows)))
+                return plain_predict(window)
+
+            model = copy.copy(model)
+            model.predict = counted_predict
+        _model_output, _midi_data, note_events = predict(str(audio_path), model, **options)
         while len(_DETECTIONS) >= MAX_CACHED_DETECTIONS:
             del _DETECTIONS[next(iter(_DETECTIONS))]
         _DETECTIONS[key] = note_events
@@ -804,8 +824,10 @@ def pitch_correct(
     return rubberband_shift(x, sr, -offset / 100.0, log)
 
 
-def correct_whole_recording(audio: np.ndarray, sr: int, notes: list, s: Settings,
-                            log=print) -> tuple[np.ndarray, float | None, float]:
+def correct_whole_recording(
+    audio: np.ndarray, sr: int, notes: list, s: Settings, log=print,
+    progress=lambda _fraction: None,
+) -> tuple[np.ndarray, float | None, float]:
     """Pitch-correct the entire recording once, before slicing.
 
     Estimates the detuning of every kept note (except those --skip-bend-cents
@@ -815,7 +837,8 @@ def correct_whole_recording(audio: np.ndarray, sr: int, notes: list, s: Settings
     (audio, offset, shift) in cents.
     """
     offsets = []
-    for start_s, end_s, pitch, _conf, _overlap, bend_cents in notes:
+    for n, (start_s, end_s, pitch, _conf, _overlap, bend_cents) in enumerate(notes):
+        progress(n / len(notes))
         if _bends_too_much(bend_cents, s):
             continue
         seg = audio[int(start_s * sr):int(end_s * sr)]
@@ -1014,14 +1037,20 @@ def _slice_entry(t: Take, sr: int) -> dict:
 
 
 def process(input_path: Path, parent_dir: Path, settings: Settings | None = None,
-            log=print) -> dict:
+            log=print, progress=None) -> dict:
     """Detect notes in input_path and write slices to a new folder in parent_dir.
 
     `log` receives every progress message (the GUI passes a thread-safe one).
+    `progress` is called often with the fraction done so far. It may raise an
+    exception (such as Cancelled) to stop the run, which then leaves no output.
     Returns a summary dict (output folder, counts, settings, and one entry per slice).
     """
     s = settings or Settings()
     warnings: list[str] = []
+
+    def stage(start: float, end: float):
+        """Progress callback for a stage that takes the run from `start` to `end`."""
+        return lambda fraction: progress and progress(start + (end - start) * fraction)
 
     def warn(msg: str) -> None:
         warnings.append(msg)
@@ -1039,7 +1068,7 @@ def process(input_path: Path, parent_dir: Path, settings: Settings | None = None
             f"{total_frames / sr:.2f} s (decoded with {decoder})")
 
         log("Running basic-pitch note detection (this can take a moment)...")
-        note_events = detect_notes(analysis_path, s)
+        note_events = detect_notes(analysis_path, s, stage(0.0, 1.0 if s.dry_run else 0.4))
     log(f"Notes detected: {len(note_events)}")
 
     valid_events: list[tuple[float, float, int, float, float | None]] = []
@@ -1086,9 +1115,11 @@ def process(input_path: Path, parent_dir: Path, settings: Settings | None = None
             for p, n in sorted(counts.items())))
 
     global_offset, global_shift = None, None
+    slicing = stage(0.4, 1.0)
     if s.pitch_correct and s.pitch_correct_stage == "before" and candidates and not s.dry_run:
         audio, global_offset, global_shift = correct_whole_recording(
-            audio, sr, candidates, s, log)
+            audio, sr, candidates, s, log, stage(0.4, 0.8))
+        slicing = stage(0.8, 1.0)
 
     pre = int(round(s.pre_roll_ms / 1000.0 * sr))
     tail = int(round(s.tail_ms / 1000.0 * sr))
@@ -1123,33 +1154,40 @@ def process(input_path: Path, parent_dir: Path, settings: Settings | None = None
     # Sort by pitch, then by time, so slice indices follow the browser order.
     takes.sort(key=lambda t: (t.pitch, t.start_frame))
 
+    for idx, t in enumerate(takes, start=1):
+        t.filename = f"{t.pitch:03d}_{t.note_name}_{idx:03d}.wav"
+
+    slices: list[dict] = []
+    summary = {
+        "version": __version__,
+        "schema_version": SCHEMA_VERSION,
+        "dry_run": s.dry_run,
+        "input_file": str(input_path),
+        "decoder": decoder,
+        "output_dir": None,
+        "metadata_csv": None,
+        "sfz": None,
+        "sampler_map": None,
+        "sample_rate": sr,
+        "channels": channels,
+        "notes_detected": len(note_events),
+        "notes_passed_filters": len(candidates),
+        "notes_kept": len(takes),
+        "global_pitch_offset_cents": None if global_offset is None else round(global_offset, 1),
+        "global_pitch_shift_cents": None if global_shift is None else round(global_shift, 1),
+        "settings": asdict(s),
+        "warnings": warnings,
+        "slices": slices,
+    }
     if s.dry_run:
-        slices = []
         for idx, t in enumerate(takes, start=1):
-            t.filename = f"{t.pitch:03d}_{t.note_name}_{idx:03d}.wav"
             slices.append(_slice_entry(t, sr))
+            minutes, seconds = divmod(round(t.start_frame / sr, 2), 60)
+            log(f"  [{idx:3d}/{len(takes)}] {t.filename:<16} {minutes:3.0f}:{seconds:05.2f} "
+                f"{(t.end_frame - t.start_frame) / sr:6.2f} s  conf {t.confidence:.2f}  "
+                f"overlap {t.overlap_ratio:4.0%}  take {t.take_rank}/{t.takes_at_pitch}")
         log(f"Dry run:       would write {len(slices)} slice(s) (no files created)")
-        return {
-            "version": __version__,
-            "schema_version": SCHEMA_VERSION,
-            "dry_run": True,
-            "input_file": str(input_path),
-            "decoder": decoder,
-            "output_dir": None,
-            "metadata_csv": None,
-            "sfz": None,
-            "sampler_map": None,
-            "sample_rate": sr,
-            "channels": channels,
-            "notes_detected": len(note_events),
-            "notes_passed_filters": len(candidates),
-            "notes_kept": len(slices),
-            "global_pitch_offset_cents": None,
-            "global_pitch_shift_cents": None,
-            "settings": asdict(s),
-            "warnings": warnings,
-            "slices": slices,
-        }
+        return summary
 
     parent_dir.mkdir(parents=True, exist_ok=True)
     out_dir = unique_output_dir(parent_dir, input_path.stem)
@@ -1158,14 +1196,15 @@ def process(input_path: Path, parent_dir: Path, settings: Settings | None = None
     csv_path = out_dir / "metadata.csv" if s.write_metadata else None
     sfz_path = out_dir / f"{input_path.stem}.sfz" if s.write_sfz else None
     map_path = out_dir / "sampler_map.json" if s.write_sampler_map else None
-    slices = []
+    written = [path for path in (csv_path, sfz_path, map_path) if path]
     try:
         for idx, t in enumerate(takes, start=1):
-            t.filename = f"{t.pitch:03d}_{t.note_name}_{idx:03d}.wav"
+            slicing((idx - 1) / len(takes))
             segment = process_take(t, sr, s, log)
             if channels == 1:
                 segment = segment[:, 0]  # write mono files as mono
-            sf.write(str(out_dir / t.filename), segment, sr, subtype=OUTPUT_SUBTYPE)
+            written.append(out_dir / t.filename)
+            sf.write(str(written[-1]), segment, sr, subtype=OUTPUT_SUBTYPE)
             slices.append(_slice_entry(t, sr))
             log(f"  [{idx:3d}/{len(takes)}] {t.filename}")
 
@@ -1179,11 +1218,9 @@ def process(input_path: Path, parent_dir: Path, settings: Settings | None = None
     except BaseException:  # including Ctrl-C
         # Don't leave a partial folder that looks like a finished one. Remove only
         # what this run wrote; rmdir keeps the folder if anything else is in it.
-        for path in (*(out_dir / t.filename for t in takes if t.filename),
-                     csv_path, sfz_path, map_path):
-            if path:
-                with contextlib.suppress(OSError):
-                    path.unlink()
+        for path in written:
+            with contextlib.suppress(OSError):
+                path.unlink()
         with contextlib.suppress(OSError):
             out_dir.rmdir()
         raise
@@ -1196,27 +1233,10 @@ def process(input_path: Path, parent_dir: Path, settings: Settings | None = None
              f"the best {limit} of each. Every WAV was still written.")
 
     log(f"Output folder: {out_dir}")
-    return {
-        "version": __version__,
-        "schema_version": SCHEMA_VERSION,
-        "dry_run": False,
-        "input_file": str(input_path),
-        "decoder": decoder,
-        "output_dir": str(out_dir),
-        "metadata_csv": str(csv_path) if csv_path else None,
-        "sfz": str(sfz_path) if sfz_path else None,
-        "sampler_map": str(map_path) if map_path else None,
-        "sample_rate": sr,
-        "channels": channels,
-        "notes_detected": len(note_events),
-        "notes_passed_filters": len(candidates),
-        "notes_kept": len(slices),
-        "global_pitch_offset_cents": None if global_offset is None else round(global_offset, 1),
-        "global_pitch_shift_cents": None if global_shift is None else round(global_shift, 1),
-        "settings": asdict(s),
-        "warnings": warnings,
-        "slices": slices,
-    }
+    summary["output_dir"] = str(out_dir)
+    for key, path in (("metadata_csv", csv_path), ("sfz", sfz_path), ("sampler_map", map_path)):
+        summary[key] = str(path) if path else None
+    return summary
 
 
 CSV_COLUMNS = [
@@ -1780,6 +1800,8 @@ class PitchSplitterGUI:
         self.queue: queue.Queue = queue.Queue()
         self.outputs: list[str] = []
         self.running = False
+        self.stopping = threading.Event()  # tells the worker thread to stop
+        self.closing = False               # close the window once the worker has stopped
         self.pitch_missing = [
             name for name, found in (
                 ("Rubber Band CLI", shutil.which("rubberband")),
@@ -1791,6 +1813,7 @@ class PitchSplitterGUI:
 
         root.title("Pitch Splitter")
         root.minsize(720, 720)
+        root.protocol("WM_DELETE_WINDOW", self.close)
         self.v_inputs = tk.StringVar(value=str(prefill) if prefill else "")
         self.v_output = tk.StringVar()
         self.v_status = tk.StringVar(value="Ready")
@@ -1799,7 +1822,7 @@ class PitchSplitterGUI:
         frm = ttk.Frame(root, padding=10)
         frm.pack(fill="both", expand=True)
         frm.columnconfigure(0, weight=1)
-        frm.rowconfigure(4, weight=1)
+        frm.rowconfigure(5, weight=1)
 
         # Files
         io = ttk.LabelFrame(frm, text="Files", padding=8)
@@ -1840,18 +1863,23 @@ class PitchSplitterGUI:
 
         # Run controls
         bar = ttk.Frame(frm)
-        bar.grid(row=3, column=0, sticky="ew", pady=8)
+        bar.grid(row=3, column=0, sticky="ew", pady=(8, 4))
+        self.preview_btn = ttk.Button(bar, text="Preview", command=self.preview)
         self.run_btn = ttk.Button(bar, text="Run", command=self.run)
-        self.run_btn.pack(side="left")
+        self.stop_btn = ttk.Button(bar, text="Stop", command=self.stop)
         self.open_btn = ttk.Button(bar, text="Open output folder", command=self.open_output)
-        self.open_btn.pack(side="left", padx=8)
+        for button in (self.preview_btn, self.run_btn, self.stop_btn, self.open_btn):
+            button.pack(side="left", padx=(0, 6))
+        self.stop_btn.state(["disabled"])
         self.open_btn.state(["disabled"])
-        ttk.Label(bar, textvariable=self.v_status).pack(side="left", padx=8)
+        ttk.Label(bar, textvariable=self.v_status).pack(side="left", padx=4)
+        self.progress = ttk.Progressbar(frm, maximum=1.0)
+        self.progress.grid(row=4, column=0, sticky="ew", pady=(0, 8))
 
         # Log
         self.log_box = scrolledtext.ScrolledText(frm, height=12, state="disabled",
                                                  wrap="word")
-        self.log_box.grid(row=4, column=0, sticky="nsew")
+        self.log_box.grid(row=5, column=0, sticky="nsew")
 
         self._fill_form(Settings())
         for toggle in (self.v_norm, self.v_comp, self.v_pitch):
@@ -2159,11 +2187,16 @@ class PitchSplitterGUI:
                 kind, *payload = self.queue.get_nowait()
                 if kind == "log":
                     self._append(payload[0])
+                elif kind == "progress":
+                    self.progress["value"] = payload[0]
                 elif kind == "done":
                     self._finish(*payload)
         except queue.Empty:
             pass
-        self.root.after(100, self._poll)
+        if self.closing and not self.running:
+            self.root.destroy()
+        else:
+            self.root.after(100, self._poll)
 
     # -- run
     def _read_number(self, name: str, var, naming: str):
@@ -2221,50 +2254,96 @@ class PitchSplitterGUI:
             return "Pitch correction"
         return None
 
-    def run(self):
+    def preview(self):
+        """List the slices a run would write, without writing anything."""
+        self.run(dry_run=True)
+
+    def run(self, dry_run: bool = False):
         if self.running:
             return
         try:
             files = collect_inputs(self.v_inputs.get())
             if not files:
                 raise ValueError("Choose at least one input audio file or folder.")
-            settings = self.settings_from_form()
+            settings = replace(self.settings_from_form(), dry_run=dry_run)
         except (ValueError, OSError) as exc:
             self._error(str(exc))
             return
         output = self.v_output.get().strip()
         self.running = True
-        self.outputs = []
-        self.run_btn.state(["disabled"])
-        self.open_btn.state(["disabled"])
-        self.v_status.set(f"Processing {len(files)} file(s)…")
+        self.stopping.clear()
+        if not dry_run:
+            self.outputs = []
+        for button in (self.preview_btn, self.run_btn, self.open_btn):
+            button.state(["disabled"])
+        self.stop_btn.state(["!disabled"])
+        self.progress["value"] = 0
+        self.v_status.set(f"{'Previewing' if dry_run else 'Processing'} {len(files)} file(s)…")
         threading.Thread(target=self._work, args=(files, output, settings),
                          daemon=True).start()
 
-    def _work(self, files: list[Path], output: str, settings: Settings):
-        outputs, failures = [], 0
-        for w in drop_unavailable_steps(settings):
-            self.log(f"Warning: {w}")
-        for n, path in enumerate(files, start=1):
-            self.log(f"\n=== [{n}/{len(files)}] {path.name} ===")
-            try:
-                parent = Path(output).expanduser() if output else path.parent
-                summary = process(path, parent, settings, log=self.log)
-                outputs.append(summary["output_dir"])
-            except Exception as exc:
-                failures += 1
-                self.log(f"ERROR processing {path.name}: {type(exc).__name__}: {exc}")
-        self.queue.put(("done", outputs, failures))
+    def stop(self):
+        """Ask the worker to stop. It finishes its current step first, such as one
+        slice or one Rubber Band run."""
+        if self.running:
+            self.stopping.set()
+            self.stop_btn.state(["disabled"])
+            self.v_status.set("Stopping…")
 
-    def _finish(self, outputs: list[str], failures: int):
+    def close(self):
+        if not self.running:
+            self.root.destroy()
+        elif self.messagebox.askokcancel(
+                "Pitch Splitter", "Still working. Stop and close the window?", parent=self.root):
+            self.closing = True  # _poll closes it once the worker has cleaned up
+            self.stop()
+
+    def _work(self, files: list[Path], output: str, settings: Settings):
+        """Process the files (on the worker thread)."""
+        summaries, failures, stopped = [], 0, False
+
+        def progress(fraction: float) -> None:
+            if self.stopping.is_set():
+                raise Cancelled
+            self.queue.put(("progress", (n + fraction) / len(files)))
+
+        try:
+            for w in drop_unavailable_steps(settings):
+                self.log(f"Warning: {w}")
+            for n, path in enumerate(files):
+                self.log(f"\n=== [{n + 1}/{len(files)}] {path.name} ===")
+                try:
+                    progress(0.0)
+                    parent = Path(output).expanduser() if output else path.parent
+                    summaries.append(
+                        process(path, parent, settings, log=self.log, progress=progress))
+                except Cancelled:
+                    stopped = True
+                    break
+                except Exception as exc:
+                    failures += 1
+                    self.log(f"ERROR processing {path.name}: {type(exc).__name__}: {exc}")
+        finally:
+            self.queue.put(("done", settings.dry_run, summaries, failures, stopped))
+
+    def _finish(self, dry_run: bool, summaries: list[dict], failures: int, stopped: bool):
         self.running = False
-        self.outputs = outputs
-        self.run_btn.state(["!disabled"])
-        if outputs:
-            self.open_btn.state(["!disabled"])
-        status = f"Done: {len(outputs)} folder(s) written"
+        if dry_run:
+            count = sum(summary["notes_kept"] for summary in summaries)
+            status = (f"{'Stopped' if stopped else 'Preview'}: a run would write {count} "
+                      f"slice(s) from {len(summaries)} file(s)")
+        else:
+            self.outputs = [summary["output_dir"] for summary in summaries]
+            status = (f"{'Stopped' if stopped else 'Done'}: "
+                      f"{len(self.outputs)} folder(s) written")
         if failures:
             status += f", {failures} failed (see log)"
+        self.preview_btn.state(["!disabled"])
+        self.run_btn.state(["!disabled"])
+        self.stop_btn.state(["disabled"])
+        if self.outputs:
+            self.open_btn.state(["!disabled"])
+        self.progress["value"] = 0 if stopped else 1
         self.v_status.set(status)
         self._append(status)
 

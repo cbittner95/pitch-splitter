@@ -1,10 +1,12 @@
 import csv
 import importlib.util
+import itertools
 import json
 import math
 import re
 import subprocess
 import sys
+import threading
 import time
 import types
 from dataclasses import asdict, fields, replace
@@ -674,6 +676,15 @@ def test_collect_inputs(tmp_path: Path):
         ps.collect_inputs(str(tmp_path / "missing.wav"))
 
 
+def pump(gui, until):
+    """Run the window's event loop until the condition holds."""
+    deadline = time.monotonic() + 30
+    while not until():
+        assert time.monotonic() < deadline, "timed out"
+        gui.root.update()
+        time.sleep(0.005)
+
+
 def test_gui_form_and_batch_run(tmp_path: Path, monkeypatch):
     tk = pytest.importorskip("tkinter")
     try:
@@ -695,11 +706,7 @@ def test_gui_form_and_batch_run(tmp_path: Path, monkeypatch):
         assert gui.settings_from_form().min_duration_s == 0.1
 
         gui.run()
-        deadline = time.monotonic() + 30
-        while gui.running and time.monotonic() < deadline:
-            root.update()
-            time.sleep(0.01)
-        assert not gui.running
+        pump(gui, until=lambda: not gui.running)
         assert len(gui.outputs) == 2
         for stem in ("one", "two"):
             assert (tmp_path / f"{stem}_slices" / "060_C4_001.wav").is_file()
@@ -1111,15 +1118,20 @@ def test_main_opens_the_gui_with_inputs_and_preset(make_gui, monkeypatch, tmp_pa
 @pytest.fixture
 def fake_basic_pitch(monkeypatch):
     """Stand-in for basic-pitch that records its calls (it isn't installed in CI)."""
-    calls = {"models": 0, "predict": []}
+    calls = {"models": 0, "predict": [], "windows": []}
 
     class Model:
         def __init__(self, _path):
             calls["models"] += 1
 
+        def predict(self, window):
+            calls["windows"].append(window)
+
     def predict(path, model, **options):
         assert isinstance(model, Model)
         calls["predict"].append((Path(path).name, options))
+        for window in range(3):
+            model.predict(window)
         return {}, None, [(0.0, 0.4, 60, 0.9, [0, 1])]
 
     package, inference = types.ModuleType("basic_pitch"), types.ModuleType("inference")
@@ -1135,7 +1147,7 @@ def fake_basic_pitch(monkeypatch):
 
 def test_detect_notes_passes_the_settings_on(fake_basic_pitch, tmp_path: Path):
     clip = tmp_path / "clip.wav"
-    clip.write_bytes(b"x")
+    sf.write(str(clip), sine(261.63), 44100)
 
     def options(**settings):
         ps.detect_notes(clip, ps.Settings(**settings))
@@ -1155,9 +1167,8 @@ def test_detect_notes_passes_the_settings_on(fake_basic_pitch, tmp_path: Path):
 def test_detect_notes_loads_the_model_once_and_remembers_results(
         fake_basic_pitch, tmp_path: Path, monkeypatch):
     clip, copy, other = (tmp_path / name for name in ("clip.wav", "copy.wav", "other.wav"))
-    clip.write_bytes(b"same audio")
-    copy.write_bytes(b"same audio")
-    other.write_bytes(b"other audio")
+    for path, freq in ((clip, 440), (copy, 440), (other, 220)):
+        sf.write(str(path), sine(freq), 44100)
     s = ps.Settings()
     first = ps.detect_notes(clip, s)
     # Filters don't matter to the detector, and neither does the file's name.
@@ -1172,3 +1183,132 @@ def test_detect_notes_loads_the_model_once_and_remembers_results(
     monkeypatch.setattr(ps, "MAX_CACHED_DETECTIONS", 2)
     ps.detect_notes(other, replace(s, onset_threshold=0.4))
     assert len(ps._DETECTIONS) == 2
+
+
+def test_progress_and_cancelling(fake_basic_pitch, tmp_path: Path, monkeypatch):
+    clip = tmp_path / "clip.wav"
+    sf.write(str(clip), sine(261.63, duration_s=4.0), 44100)
+    out = tmp_path / "out"
+    s = ps.Settings(normalize_lufs=None, compress=False, pitch_correct=False)
+
+    seen = []
+    ps.process(clip, out, s, log=lambda _m: None, progress=seen.append)
+    assert seen == sorted(seen) and seen[0] == 0 and 0.3 < seen[-1] < 1
+    assert len(seen) == 4  # three detector windows and one slice
+    assert fake_basic_pitch["windows"] == [0, 1, 2]
+
+    # Whenever the callback raises, the run stops and leaves nothing behind.
+    for last in range(1, 5):
+        ps._DETECTIONS.clear()
+        calls = itertools.count(1)
+
+        def cancel(_fraction):
+            if next(calls) == last:
+                raise ps.Cancelled
+
+        with pytest.raises(ps.Cancelled):
+            ps.process(clip, tmp_path / "cancelled", s, log=lambda _m: None, progress=cancel)
+        assert list((tmp_path / "cancelled").glob("*")) == []
+    # A cancelled detection isn't remembered as a result.
+    ps._DETECTIONS.clear()
+    with pytest.raises(ps.Cancelled):
+        ps.detect_notes(clip, s, lambda _f: (_ for _ in ()).throw(ps.Cancelled()))
+    assert not ps._DETECTIONS
+
+
+def test_dry_run_lists_the_slices(tmp_path: Path, monkeypatch):
+    clip = tmp_path / "clip.wav"
+    sf.write(str(clip), np.tile(sine(261.63, duration_s=1.0, channels=1), (70, 1)), 44100)
+    monkeypatch.setattr(ps, "detect_notes", lambda *_: [
+        (1.0, 1.5, 60, 0.8, []), (59.999, 61.0, 60, 0.9, []), (62.0, 63.0, 64, 0.5, [])])
+    log: list[str] = []
+    ps.process(clip, tmp_path / "out", ps.Settings(dry_run=True, pre_roll_ms=0), log=log.append)
+    lines = [line for line in log if line.startswith("  [")]
+    assert lines == [
+        "  [  1/2] 060_C3_001.wav     1:00.00   1.01 s  conf 0.90  overlap   0%  take 1/2",
+        "  [  2/2] 064_E3_002.wav     1:02.00   1.00 s  conf 0.50  overlap   0%  take 1/1"]
+
+
+@pytest.fixture
+def working_gui(make_gui, monkeypatch, tmp_path: Path):
+    """A GUI set up to process one.wav and two.wav. Detection of two.wav waits
+    for gui.release, so a test can act while the run is in progress."""
+    for name in ("one.wav", "two.wav"):
+        sf.write(str(tmp_path / name), sine(261.63), 44100)
+    gui = make_gui()
+    gui.v_inputs.set(str(tmp_path))
+    for toggle in (gui.v_norm, gui.v_comp, gui.v_pitch):
+        toggle.set(False)
+    gui.waiting, gui.release = threading.Event(), threading.Event()
+
+    def detect(path, _settings, progress):
+        progress(0.5)
+        if path.name == "two.wav":
+            gui.waiting.set()
+            assert gui.release.wait(20)
+            progress(0.6)
+        return [(0.0, 0.3, 60, 0.9, []), (0.3, 0.5, 64, 0.9, [])]
+
+    monkeypatch.setattr(ps, "detect_notes", detect)
+    return gui
+
+
+def test_gui_preview_then_run(working_gui, tmp_path: Path):
+    gui = working_gui
+    gui.release.set()
+    gui.preview_btn.invoke()
+    assert gui.running and gui.run_btn.instate(["disabled"])
+    pump(gui, until=lambda: not gui.running)
+    assert gui.v_status.get() == "Preview: a run would write 4 slice(s) from 2 file(s)"
+    log = gui.log_box.get("1.0", "end")
+    assert log.count("064_E3_002.wav") == 2 and "conf 0.90" in log
+    assert not list(tmp_path.glob("*_slices")) and gui.open_btn.instate(["disabled"])
+
+    gui.run_btn.invoke()
+    pump(gui, until=lambda: not gui.running)
+    assert gui.v_status.get() == "Done: 2 folder(s) written"
+    assert gui.progress["value"] == 1 and gui.stop_btn.instate(["disabled"])
+    folders = [str(tmp_path / f"{stem}_slices") for stem in ("one", "two")]
+    assert gui.outputs == folders and gui.open_btn.instate(["!disabled"])
+    gui.preview()  # keeps the last run's folders within reach
+    pump(gui, until=lambda: not gui.running)
+    assert gui.outputs == folders and gui.open_btn.instate(["!disabled"])
+
+
+def test_gui_stop_keeps_finished_files(working_gui, tmp_path: Path):
+    gui = working_gui
+    gui.run()
+    # File 1 of 2 is done and file 2 is halfway through detection, 40% of its work.
+    pump(gui, until=lambda: gui.progress["value"] == pytest.approx((1 + 0.5 * 0.4) / 2))
+    gui.stop_btn.invoke()
+    assert gui.v_status.get() == "Stopping…" and gui.stop_btn.instate(["disabled"])
+    gui.release.set()
+    pump(gui, until=lambda: not gui.running)
+    assert gui.v_status.get() == "Stopped: 1 folder(s) written"
+    assert [p.name for p in tmp_path.glob("*_slices")] == ["one_slices"]
+    assert gui.run_btn.instate(["!disabled"]) and gui.progress["value"] == 0
+
+    gui.run()  # and it can run again
+    pump(gui, until=lambda: not gui.running)
+    assert gui.v_status.get() == "Done: 2 folder(s) written"
+
+
+def test_gui_asks_before_closing_during_a_run(working_gui, monkeypatch, tmp_path: Path):
+    gui = working_gui
+    answers = [False, True]
+    monkeypatch.setattr(gui.messagebox, "askokcancel", lambda *_a, **_k: answers.pop(0))
+    destroyed = []
+    destroy = gui.root.destroy
+    monkeypatch.setattr(gui.root, "destroy", lambda: destroyed.append(1))
+    gui.run()
+    pump(gui, until=gui.waiting.is_set)
+    gui.close()
+    assert not gui.stopping.is_set()
+    gui.close()
+    assert gui.stopping.is_set() and not destroyed  # the worker still has to clean up
+    gui.release.set()
+    pump(gui, until=lambda: destroyed)
+    assert [p.name for p in tmp_path.glob("*_slices")] == ["one_slices"]
+    gui.close()  # nothing running: closes without asking
+    assert len(destroyed) == 2 and not answers
+    monkeypatch.setattr(gui.root, "destroy", destroy)

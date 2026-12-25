@@ -79,9 +79,14 @@ Opens a window (needs a display and tkinter):
   unknown keys are ignored, missing ones use the defaults, and steps whose tool
   isn't installed are switched off with a warning in the log. The command line
   reads the same files with `--preset`.
-- **Run** processes in the background, so the window stays responsive. The log
-  shows progress, detected pitches and any ffmpeg or Rubber Band warnings.
-  **Open output folder** opens the result when it's done.
+- **Preview** lists the slices a run would write (position, length, confidence,
+  overlap and rank) without writing anything. Detection results are remembered
+  while the window is open, so trying other filters takes no time.
+- **Run** processes in the background, so the window stays responsive. A bar and
+  the log show progress, detected pitches and any ffmpeg or Rubber Band
+  warnings. **Stop** ends the run after the current step: files that are done keep
+  their slices, and the unfinished one leaves nothing behind. **Open output
+  folder** opens the result when it's done.
 
 The GUI starts from the defaults at the top of the script. Fields marked
 "blank = ..." are optional.
@@ -180,7 +185,7 @@ from a mix, overlapping notes can make the reading less precise.
 | `--zone-mode` | `spread` | `spread`: zones fill the keys between root notes and reach 12 semitones beyond the lowest and highest. `root`: each zone is only its root key. |
 | `--export-mode` | `round-robin` | `round-robin`: multiple takes cycle (`seq_length`/`seq_position`). `velocity`: map takes softest-to-loudest across `lovel`/`hivel`. |
 | `--ampeg-release` | 0.05 | SFZ `ampeg_release` time in seconds |
-| `--dry-run` | off | Detect, filter and rank notes without processing or writing any files |
+| `--dry-run` | off | Detect, filter and rank notes, and list the slices, without processing or writing any files |
 | `--json` | off | Print one JSON object to stdout (progress goes to stderr) |
 
 The JSON has `version`, `schema_version`, `dry_run`, `output_dir`, `decoder`,
