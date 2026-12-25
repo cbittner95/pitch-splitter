@@ -2,9 +2,10 @@
 """
 pitch_splitter.py - Detect polyphonic notes in an audio clip with basic-pitch
 and slice the clip into one 24-bit WAV sample per note, named for Ableton.
-By default it keeps the best take of each pitch and applies conservative
-loudness normalization, compression and formant-preserving pitch correction
-(--raw turns all of that off), and writes SFZ/JSON sampler mappings.
+By default it leaves out overtones that a listener wouldn't hear as notes, keeps
+the best take of each pitch and applies conservative loudness normalization,
+compression and formant-preserving pitch correction (--raw turns all of that
+off), and writes SFZ/JSON sampler mappings.
 
 Install (use Python 3.10 or 3.11; on 3.12+ pip fails trying to compile
 NumPy, because basic-pitch's dependencies have no builds for it):
@@ -34,11 +35,12 @@ Usage:
         python pitch_splitter.py INPUT -o out --json   # machine-readable summary
     See `python pitch_splitter.py --help` for every option.
 
-Pipeline: decode -> detect notes -> filter -> estimate the key ->
-[pitch-correct whole recording, if stage=before] -> slice -> rank/select takes
-per pitch -> [noise gate] -> normalize -> compress -> [pitch-correct each slice,
-if stage=after] -> peak ceiling -> fades -> write WAVs, metadata.csv,
-<stem>.sfz and sampler_map.json.
+Pipeline: decode -> detect notes -> join split notes and leave out overtones ->
+[strongest note of each chord] -> filter -> estimate the key -> [pitch-correct
+whole recording, if stage=before] -> slice -> rank/select takes per pitch ->
+[noise gate] -> normalize -> compress -> [pitch-correct each slice, if
+stage=after] -> peak ceiling -> fades -> write WAVs, metadata.csv, <stem>.sfz
+and sampler_map.json.
 """
 
 __version__ = "0.1.0"
@@ -49,6 +51,8 @@ SCHEMA_VERSION = 1
 # ---------------------------------------------------------------------------
 MIN_NOTE_DURATION_S = 0.15  # drop notes shorter than this (seconds)
 MIN_CONFIDENCE = 0.3        # drop notes whose basic-pitch amplitude is below this (0-1)
+AUDIBLE_ONLY = True         # leave out overtones and join split notes, as a listener would
+ONE_PER_CHORD = False       # give each chord only one slice, for the note heard most strongly
 SNAP_EDGES = False          # start slices at the audible attack, end them before the next one
 PRE_ROLL_MS = 5.0           # padding kept before each detected onset (ms)
 TAIL_MS = 5.0               # padding kept after each detected offset (ms)
@@ -175,6 +179,8 @@ class Settings:
     frame_threshold: float = FRAME_THRESHOLD
     min_duration_s: float = MIN_NOTE_DURATION_S
     min_confidence: float = MIN_CONFIDENCE
+    audible_only: bool = AUDIBLE_ONLY
+    one_per_chord: bool = ONE_PER_CHORD
     min_note: int | None = MIN_NOTE
     max_note: int | None = MAX_NOTE
     max_overlap: float | None = MAX_OVERLAP
@@ -438,6 +444,7 @@ def load_audio(input_path: Path, tmp_dir: Path, log=print):
 # 2. Note detection
 # ---------------------------------------------------------------------------
 DETECTOR_FRAME_S = 256 / 22050   # basic-pitch's time step (about 12 ms)
+DETECTOR_WINDOW = 36164          # how many samples (at 22050 Hz) it analyses at a time
 DETECTOR_MIN_NOTE_S = 0.1277     # it drops shorter notes unless told otherwise...
 DETECTOR_MIN_FRAMES = 2          # ... and below this it reports mostly noise
 MAX_CACHED_DETECTIONS = 100
@@ -459,7 +466,8 @@ def _detector_model():
 def detect_notes(audio_path: Path, s: Settings, progress=lambda _fraction: None) -> list:
     """Run basic-pitch and return its note events.
 
-    Each event is (start_s, end_s, midi_pitch, amplitude, pitch_bends).
+    Each event is (start_s, end_s, midi_pitch, amplitude, pitch_bends, onset), where
+    onset is how sure basic-pitch is that a note starts there (0-1, None if unknown).
     `progress` is called with the fraction done as the detector moves along.
     """
     options = {"onset_threshold": s.onset_threshold, "frame_threshold": s.frame_threshold}
@@ -481,7 +489,7 @@ def detect_notes(audio_path: Path, s: Settings, progress=lambda _fraction: None)
         if hasattr(model, "predict"):
             # basic-pitch has no progress callback, but it calls model.predict once per
             # window (of about 1.6 s). Count those on a copy that shares the weights.
-            windows = math.ceil(sf.info(str(audio_path)).duration * 22050 / 36164)
+            windows = math.ceil(sf.info(str(audio_path)).duration * 22050 / DETECTOR_WINDOW)
             started = itertools.count()
             plain_predict = model.predict
 
@@ -491,15 +499,242 @@ def detect_notes(audio_path: Path, s: Settings, progress=lambda _fraction: None)
 
             model = copy.copy(model)
             model.predict = counted_predict
-        _model_output, _midi_data, note_events = predict(str(audio_path), model, **options)
+        model_output, _midi_data, note_events = predict(str(audio_path), model, **options)
         while len(_DETECTIONS) >= MAX_CACHED_DETECTIONS:
             del _DETECTIONS[next(iter(_DETECTIONS))]
-        _DETECTIONS[key] = note_events
+        onsets = model_output.get("onset")  # per time step, for the 88 piano keys
+        _DETECTIONS[key] = [(*event[:5], onset_near(onsets, event[0], int(event[2])))
+                            for event in note_events]
     return _DETECTIONS[key]
 
 
+def onset_near(onsets: np.ndarray | None, start: float, pitch: int) -> float | None:
+    """How sure basic-pitch is that `pitch` starts at about `start` (seconds)."""
+    key = pitch - 21
+    if onsets is None or not 0 <= key < onsets.shape[1]:
+        return None
+    step = int(round(start * 22050 / DETECTOR_WINDOW * 142))  # it takes 142 steps per window
+    nearby = onsets[max(0, step - 3):step + 4, key]
+    return float(nearby.max()) if nearby.size else None
+
+
 # ---------------------------------------------------------------------------
-# 3. Selection and ranking (runs on raw slices, before any processing)
+# 3. What a listener hears
+# ---------------------------------------------------------------------------
+# basic-pitch reports every pitch that it finds traces of, so one low piano note can
+# come out as three: itself and its overtones an octave and more above. It also splits
+# held notes. A listener does neither. The numbers below were tuned on music made for
+# that from instrument samples, where it's known what was played, and how loud.
+PARTIALS = 16               # how many partials to measure (the fundamental is the first)
+LOUD_PARTIALS = 8           # the ones that a note's loudness is judged by
+LISTEN_S = 0.35             # how much of a note's beginning they are measured in
+PITCH_HZ = 440 * 2 ** ((np.arange(128) - 69) / 12)
+
+AUDIBLE_MARGIN = 0.05       # confidence that a note needs above the minimum, at least
+OVERTONE_DOUBT = 0.005      # extra for each dB (up to 20) that overtones of others explain
+SOFT_START_DOUBT = 0.015    # extra for each dB (up to 10) that it lacks to starting 4 dB louder
+
+ATTACK_MARGIN = 0.2         # onset strength that a new note needs above the threshold,
+ATTACK_PER_DB = 0.02        # where each dB that the pitch gets louder counts this much
+SPLIT_GAP_MS = 25           # detections of one pitch this close may be one split note
+STRUM_GAP_MS = 80           # notes of a chord start at most this long after one another
+CHORD_OVERLAP_S = 0.03      # and sound together for longer than this
+LATE_NOTE_S = 0.25          # how late basic-pitch may find another note of a chord
+
+
+@functools.lru_cache(maxsize=64)
+def hann(size: int) -> np.ndarray:
+    return np.hanning(size)
+
+
+def fft_size(samples: float) -> int:
+    """The power of two from `samples` on, which transforms fastest."""
+    return 2 ** math.ceil(math.log2(samples))
+
+
+def ear_gain_db(hz: np.ndarray) -> np.ndarray:
+    """How sensitive the ear is at a frequency: the threshold in quiet (Terhardt), inverted."""
+    khz = np.maximum(hz, 20) / 1000
+    return np.clip(3.4 - 3.64 * khz ** -0.8 + 6.5 * np.exp(-0.6 * (khz - 3.3) ** 2)
+                   - 0.001 * khz ** 4, -40, 8)
+
+
+@functools.lru_cache(maxsize=None)
+def shared_partials(pitch: int, other: int) -> tuple[np.ndarray, np.ndarray]:
+    """Which partials (from 0) of two pitches coincide, as (those of pitch, those of other)."""
+    place = PITCH_HZ[pitch] / PITCH_HZ[other] * np.arange(1, PARTIALS + 1)
+    nearest = np.maximum(np.round(place), 1)
+    shared = (nearest <= PARTIALS) & (np.abs(place / nearest - 1) < 0.02)  # about 35 cents
+    return np.flatnonzero(shared), nearest[shared].astype(int) - 1
+
+
+def explained_by(power: dict[int, np.ndarray], pitch: int, other: int) -> np.ndarray:
+    """How much of the power of each of pitch's partials belongs to the note `other`.
+
+    `power` holds the power of each pitch's partials. Where two coincide, the other note's
+    part is taken to be as much as its nearest partials that don't coincide have."""
+    mine, theirs = shared_partials(pitch, other)
+    explained = np.zeros(PARTIALS)
+    if other > pitch and np.count_nonzero(theirs < 4) == 4:
+        # An octave above, for example: none of the other's partials is its own, so
+        # nothing tells the two apart. Count only the rest for the lower note.
+        explained[mine] = np.inf
+        return explained
+    alone = np.setdiff1d(np.flatnonzero(power[other]), theirs)
+    for i, k in zip(mine, theirs):
+        neighbors = (*alone[alone < k][-1:], *alone[alone > k][:1])
+        explained[i] = max((power[other][n] for n in neighbors if abs(n - k) <= 2), default=0)
+    return explained
+
+
+class Listener:
+    """Judges detected notes by the recording itself, roughly the way an ear does.
+
+    `onsets` holds how sure basic-pitch is that a note starts, by (pitch, start)."""
+
+    def __init__(self, audio: np.ndarray, sr: int, onset_threshold: float = ONSET_THRESHOLD,
+                 onsets: dict[tuple[int, float], float] | None = None):
+        self.audio, self.sr = audio, sr
+        self.onset_threshold, self.onsets = onset_threshold, onsets or {}
+        self.hz = PITCH_HZ[:, np.newaxis] * np.arange(1, PARTIALS + 1)
+        self.gain = 10 ** (ear_gain_db(self.hz) / 10) * (self.hz < 0.475 * sr)
+        self.rises: dict[tuple[int, float], float] = {}
+
+    def sound(self, first: int, count: int) -> np.ndarray:
+        """`count` samples from `first` on, in mono, and silent beyond the recording's ends."""
+        sound = np.zeros(count)
+        part = self.audio[max(0, first):max(0, first + count)].mean(axis=1)
+        sound[max(0, -first):][:part.size] = part
+        return sound
+
+    def near(self, power: np.ndarray, hz: np.ndarray) -> np.ndarray:
+        """The most power within 50 cents of each frequency, for one or more spectra."""
+        top = power.shape[-1] - 1
+        low, high = (hz * 2 ** (cents / 1200) * 2 * top / self.sr for cents in (-50, 50))
+        edges = np.stack([np.round(low), np.round(high) + 1], axis=-1).clip(0, top)
+        return np.maximum.reduceat(power, edges.astype(int).ravel(), axis=-1)[..., ::2]
+
+    def partials(self, start: float, end: float, pitches) -> dict[int, np.ndarray]:
+        """The power of the partials of each of these pitches as a note begins."""
+        first = int(round((start + 0.01) * self.sr))
+        last = int(round(min(end, start + LISTEN_S) * self.sr))
+        window = hann(max(8, last - first))
+        spectrum = np.fft.rfft(self.sound(first, window.size) * window,
+                               fft_size(2 * LISTEN_S * self.sr))
+        power = np.abs(spectrum * 2 / window.sum()) ** 2
+        # Only peaks count, not the slopes of a loud neighbor.
+        inner = power[1:-1]
+        power[1:-1] = np.where((inner >= power[:-2]) & (inner >= power[2:]), inner, 0)
+        return {pitch: self.near(power, self.hz[pitch]) for pitch in pitches}
+
+    def loudness(self, power: dict[int, np.ndarray], pitch: int) -> tuple[float, float]:
+        """How loud a note's partials are to the ear: (the part of them that the other
+        pitches in `power` don't explain, all of it)."""
+        explained = sum(explained_by(power, pitch, other) for other in power if other != pitch)
+        own = np.maximum(power[pitch] - explained, 0)
+        # Ten times the power sounds about twice as loud.
+        own, whole = ((self.gain[pitch] * part)[:LOUD_PARTIALS] ** 0.3
+                      for part in (own, power[pitch]))
+        return float(own.sum()), float(whole.sum())
+
+    def rise_db(self, pitch: int, start: float) -> float:
+        """How much louder a pitch gets within 80 ms, somewhere around `start`."""
+        if (pitch, start) not in self.rises:
+            size = max(8, round(self.sr * max(0.046, 5 / PITCH_HZ[pitch])))
+            centers = np.round((start + np.arange(-70, 71, 10) / 1000) * self.sr).astype(int)
+            sound = self.sound(int(centers[0]) - size // 2, int(centers[-1] - centers[0]) + size)
+            frames = np.lib.stride_tricks.sliding_window_view(sound, size)[centers - centers[0]]
+            power = np.abs(np.fft.rfft(frames * hann(size), fft_size(size)) / size) ** 2
+            partials = self.near(power, self.hz[pitch, :LOUD_PARTIALS])
+            loud = ((self.gain[pitch, :LOUD_PARTIALS] * partials + 1e-15) ** 0.3).sum(axis=1)
+            self.rises[pitch, start] = 10 / 0.3 * math.log10((loud[8:] / loud[:-8]).max())
+        return self.rises[pitch, start]
+
+    def starts(self, pitch: int, start: float) -> bool:
+        """Whether a note really starts here, rather than going on from before."""
+        onset = self.onsets.get((pitch, start), self.onset_threshold)
+        return (onset + ATTACK_PER_DB * min(20, self.rise_db(pitch, start))
+                >= self.onset_threshold + ATTACK_MARGIN)
+
+
+def join_split_notes(events: list[tuple], listener: Listener) -> list[tuple]:
+    """Make detections of a pitch that follow on from each other one note, unless it's
+    played again where they meet. (basic-pitch often splits a held note, mostly when
+    another note joins in.)"""
+    return merge_close_same_pitch(
+        events, SPLIT_GAP_MS, lambda pitch, start: not listener.starts(pitch, start))
+
+
+def leave_out_overtones(events: list[tuple], listener: Listener,
+                        min_confidence: float) -> list[tuple]:
+    """Keep the notes that a listener would hear as notes of their own.
+
+    Goes from the surest note to the least sure. basic-pitch must be the surer of a note,
+    the more of its sound could just as well be overtones of the notes kept so far, and
+    the less the sound swells where the note is supposed to start."""
+    needed = min_confidence + AUDIBLE_MARGIN
+    by_start = sorted(range(len(events)), key=lambda i: events[i][0])
+    starts = [events[i][0] for i in by_start]
+    longest = max((end - start for start, end, *_ in events), default=0.0) + 1e-6
+    kept: set[int] = set()
+    for i in sorted(range(len(events)), key=lambda i: -events[i][3]):
+        start, end, pitch, confidence, *_ = events[i]
+        doubt = 0.0
+        if needed <= confidence < needed + 20 * OVERTONE_DOUBT + 10 * SOFT_START_DOUBT:
+            first, last = start + 0.01, min(end, start + LISTEN_S)
+            nearby = by_start[bisect_left(starts, start - longest):bisect_left(starts, last)]
+            others = {events[j][2] for j in nearby if j in kept and
+                      min(last, events[j][1]) - max(first, events[j][0]) > 0.3 * (last - first)}
+            own, whole = listener.loudness(
+                listener.partials(start, end, others | {pitch}), pitch)
+            share_db = 10 / 0.3 * math.log10(max(own, 1e-9) / max(whole, 1e-9))
+            soft_db = 4 - listener.rise_db(pitch, start)
+            doubt = (OVERTONE_DOUBT * min(20, -share_db)
+                     + SOFT_START_DOUBT * min(10, max(0, soft_db)))
+        if confidence - doubt >= needed:
+            kept.add(i)
+    return [event for i, event in enumerate(events) if i in kept]
+
+
+def strongest_of_chords(notes: list[tuple], listener: Listener) -> list[tuple]:
+    """Leave each chord only the note that is heard most strongly, from the chord's start on.
+
+    A chord is notes that sound together and start together, or strummed. basic-pitch finds
+    some of them late, so notes that turn up shortly after a chord without anything starting
+    there belong to it too. A note played while a chord still sounds is a note of its own."""
+    strums: list[list[tuple]] = []
+    for note in sorted(notes, key=lambda n: (n[0], n[2])):
+        if (strums and note[0] - strums[-1][-1][0] <= STRUM_GAP_MS / 1000
+                and note[0] + CHORD_OVERLAP_S < strums[-1][0][1]):
+            strums[-1].append(note)
+        else:
+            strums.append([note])
+    chords: list[list[tuple]] = []
+    struck = -math.inf  # when the last note of the latest chord started
+    for strum in strums:
+        start = strum[0][0]
+        if (start - struck <= LATE_NOTE_S
+                and any(note[1] > start + CHORD_OVERLAP_S for note in chords[-1])
+                and not any(listener.starts(note[2], note[0]) for note in strum)):
+            chords[-1] += strum
+        else:
+            chords.append(strum)
+            struck = strum[-1][0]
+
+    strongest = []
+    for chord in chords:
+        start, pitches = chord[0][0], {note[2] for note in chord}
+        note = chord[0]
+        if len(pitches) > 1:
+            power = listener.partials(start, max(note[1] for note in chord), pitches)
+            own = {pitch: listener.loudness(power, pitch)[0] for pitch in pitches}
+            note = max(chord, key=lambda note: own[note[2]])
+        strongest.append((start, *note[1:]))
+    return strongest
+
+
+# ---------------------------------------------------------------------------
+# 4. Selection and ranking (runs on raw slices, before any processing)
 # ---------------------------------------------------------------------------
 def bend_range_cents_of(pitch_bends) -> float | None:
     """Return pitch-bend range in cents from basic-pitch pitch_bends, if present.
@@ -616,27 +851,6 @@ def estimate_key(
 
 SNAP_BEFORE_MS, SNAP_AFTER_MS = 60, 35  # where to look for the attack around a detected start
 SNAP_TRIM_S = 0.25                      # how much of a slice's end may go to avoid the next attack
-SPLIT_GAP_MS = 25                       # detections of one pitch this close may be one split note
-
-
-def is_played_again(audio: np.ndarray, sr: int, pitch: int, start: float) -> bool:
-    """Whether a note that already sounds is struck again near `start` (seconds).
-
-    basic-pitch often splits a held note, mostly when another note joins in. If it's
-    really played again, its fundamental gets at least 6 dB louder within 60 ms."""
-    hz = 440 * 2 ** ((pitch - 69) / 12)
-    win = max(8, round(sr * max(0.04, 5 / hz)))
-    centers = int(round(start * sr)) + np.round(np.arange(-90, 91, 5) / 1000 * sr).astype(int)
-    begin = int(centers[0]) - win // 2
-    nearby = np.zeros(int(centers[-1] - centers[0]) + win)  # silent beyond the recording's ends
-    part = audio[max(0, begin):max(0, begin + nearby.size)].mean(axis=1)
-    nearby[max(0, -begin):][:part.size] = part
-    frames = np.lib.stride_tricks.sliding_window_view(nearby, win)[centers - centers[0]]
-    # Look a quarter tone up and down too, as the note may be out of tune.
-    probes = hz * 2 ** (np.arange(-50, 51, 25) / 1200)
-    waves = np.exp(-2j * np.pi * np.outer(np.arange(win), probes) / sr)
-    level = np.abs((frames * np.hanning(win)) @ waves).max(axis=1) / win + 1e-7
-    return bool((level[12:] / level[:-12]).max() >= 2)
 
 
 def find_attacks(audio: np.ndarray, sr: int, starts: list[float]) -> list[float]:
@@ -718,7 +932,7 @@ def rank_and_select(
 
 
 # ---------------------------------------------------------------------------
-# 4. Per-slice processing
+# 5. Per-slice processing
 # ---------------------------------------------------------------------------
 def apply_gate(x: np.ndarray, sr: int, threshold_db: float, info: dict) -> np.ndarray:
     """Fade to silence wherever the level stays below threshold_db.
@@ -1019,7 +1233,7 @@ def process_take(take: Take, sr: int, s: Settings, log=print) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------
-# 5. Sampler exports
+# 6. Sampler exports
 # ---------------------------------------------------------------------------
 def key_zones(roots: list[int], mode: str) -> dict[int, tuple[int, int]]:
     """Map each root note to a (lokey, hikey) range."""
@@ -1205,16 +1419,19 @@ def process(input_path: Path, parent_dir: Path, settings: Settings | None = None
     log(f"Notes detected: {len(note_events)}")
 
     valid_events: list[tuple[float, float, int, float, float | None]] = []
+    onsets: dict[tuple[int, float], float] = {}
     out_of_range = 0
     for start, end, pitch, amp, *extra in note_events:
         pitch_int = int(pitch)
         if not 0 <= pitch_int <= 127:
             out_of_range += 1
             continue
-        bends = extra[0] if extra else None
+        bends, onset = (*extra, None, None)[:2]
         valid_events.append((
             float(start), float(end), pitch_int, float(amp), bend_range_cents_of(bends),
         ))
+        if onset is not None:
+            onsets[pitch_int, float(start)] = onset
     if out_of_range:
         msg = f"Skipped {out_of_range} detected note(s) outside MIDI range 0-127."
         warn(msg)
@@ -1225,18 +1442,31 @@ def process(input_path: Path, parent_dir: Path, settings: Settings | None = None
         if len(valid_events) < before_merge:
             log(f"Merged notes:  {before_merge - len(valid_events)} same-pitch duplicate(s) "
                 f"(gap <= {s.merge_gap_ms} ms)")
-    if s.snap_edges:
+    listener = Listener(audio, sr, s.onset_threshold, onsets)
+    if s.audible_only or s.snap_edges:
         before_merge = len(valid_events)
-        valid_events = merge_close_same_pitch(
-            valid_events, SPLIT_GAP_MS,
-            lambda pitch, start: not is_played_again(audio, sr, pitch, start))
+        valid_events = join_split_notes(valid_events, listener)
         if len(valid_events) < before_merge:
             log(f"Joined notes:  {before_merge - len(valid_events)} continued without a new attack")
+    if s.audible_only:
+        confident = [event for event in valid_events if event[3] >= s.min_confidence]
+        valid_events = leave_out_overtones(confident, listener, s.min_confidence)
+        if len(valid_events) < len(confident):
+            log(f"Left out:      {len(confident) - len(valid_events)} that a listener would hardly "
+                "hear as notes, such as overtones")
 
     overlaps = compute_overlap_ratios(valid_events)
+    notes = [(*event[:4], overlap, event[4]) for event, overlap in zip(valid_events, overlaps)
+             if event[3] >= s.min_confidence]
+    if s.one_per_chord:
+        before_choice = len(notes)
+        notes = strongest_of_chords(notes, listener)
+        log(f"Chords:        {before_choice - len(notes)} note(s) left out, as each chord gets "
+            "one slice, for its strongest note")
     candidates = []
-    for (start, end, pitch_int, amp, bend_cents), overlap in zip(valid_events, overlaps):
-        if (end - start) < s.min_duration_s or amp < s.min_confidence:
+    for note in notes:
+        start, end, pitch_int, _amp, overlap, _bend_cents = note
+        if (end - start) < s.min_duration_s:
             continue
         if s.min_note is not None and pitch_int < s.min_note:
             continue
@@ -1244,7 +1474,7 @@ def process(input_path: Path, parent_dir: Path, settings: Settings | None = None
             continue
         if s.max_overlap is not None and overlap > s.max_overlap:
             continue
-        candidates.append((start, end, pitch_int, amp, overlap, bend_cents))
+        candidates.append(note)
     log(f"Notes kept:    {len(candidates)} "
         f"(min duration {s.min_duration_s}s, min confidence {s.min_confidence})")
 
@@ -1640,6 +1870,15 @@ def build_parser(json_mode: bool = False) -> argparse.ArgumentParser:
     g.add_argument("--min-confidence", type=float, default=None, metavar="0-1",
                    help=f"drop notes below this amplitude/confidence (default: {MIN_CONFIDENCE}; "
                         "going lower also needs a lower --frame-threshold)")
+    g.add_argument("--audible-only", action=argparse.BooleanOptionalAction, default=None,
+                   help="keep only what a listener would hear as notes: leave out detections "
+                        "that other notes' overtones explain, and rejoin notes that the "
+                        f"detector split (default: {'on' if AUDIBLE_ONLY else 'off'}, "
+                        "or off with --raw)")
+    g.add_argument("--one-per-chord", action=argparse.BooleanOptionalAction, default=None,
+                   help="make only one slice of each chord, for the note that is heard most "
+                        "strongly, instead of one for each of its notes "
+                        f"(default: {'on' if ONE_PER_CHORD else 'off'})")
     g.add_argument("--min-note", type=str, default=None, metavar="NOTE",
                    help="drop notes below this MIDI number or note name (e.g. 36 or C1; "
                         "octaves follow --note-naming)")
@@ -1684,9 +1923,9 @@ def build_parser(json_mode: bool = False) -> argparse.ArgumentParser:
     g = parser.add_argument_group(
         "processing (on by default with conservative settings)")
     g.add_argument("--raw", action="store_true",
-                   help="keep every take and skip normalization, compression and pitch "
-                        "correction (the original unprocessed output); flags given "
-                        "alongside it still apply")
+                   help="keep every detected note and take, and skip normalization, "
+                        "compression and pitch correction (the original unprocessed "
+                        "output); flags given alongside it still apply")
     g.add_argument("--gate-threshold-db", type=float, default=None, metavar="DB",
                    help="noise gate: silence what stays below this level (dBFS), and drop "
                         "notes that never reach it. Try 10 above the recording's noise, "
@@ -1765,7 +2004,8 @@ def build_parser(json_mode: bool = False) -> argparse.ArgumentParser:
 
 # What --raw changes: every take, the original edges and fades, and no processing.
 RAW_SETTINGS = {
-    "snap_edges": False, "fade_in_ms": FADE_MS, "fade_out_ms": FADE_MS, "fade_curve": "linear",
+    "audible_only": False, "one_per_chord": False, "snap_edges": False,
+    "fade_in_ms": FADE_MS, "fade_out_ms": FADE_MS, "fade_curve": "linear",
     "takes_per_pitch": 0, "gate_threshold_db": None, "normalize_lufs": None,
     "compress": False, "pitch_correct": False,
 }
@@ -2077,6 +2317,7 @@ class PitchSplitterGUI:
         self.v_min_dur, self.v_min_conf = text(), text()
         self.v_min_note, self.v_max_note = text(), text()
         self.v_max_overlap, self.v_merge_gap = text(), text()
+        self.v_audible, self.v_chords = flag(), flag()
         self.v_snap, self.v_pre, self.v_tail = flag(), text(), text()
         self.v_fade_in, self.v_fade_out, self.v_fade_curve = text(), text(), text()
         self.v_takes, self.v_rank = text(), text()
@@ -2120,6 +2361,8 @@ class PitchSplitterGUI:
         # Used as-is. normalize_lufs (v_norm + v_lufs) and note_naming (v_ableton)
         # are the two fields handled separately.
         self.plain_vars = {
+            "audible_only": self.v_audible,
+            "one_per_chord": self.v_chords,
             "snap_edges": self.v_snap,
             "fade_curve": self.v_fade_curve,
             "rank_by": self.v_rank,
@@ -2180,11 +2423,15 @@ class PitchSplitterGUI:
         self._spin(tab, 6, "Takes per pitch", self.v_takes, 0, 128, 1,
                    "0 = all, 1 = best only", column=3)
         self._combo(tab, 7, "Rank takes by", self.v_rank, RANK_METRICS, column=3)
+        ttk.Checkbutton(tab, text="Leave out overtones, rejoin split notes",
+                        variable=self.v_audible).grid(row=8, column=0, columnspan=3, sticky="w")
+        ttk.Checkbutton(tab, text="One slice per chord: its strongest note",
+                        variable=self.v_chords).grid(row=8, column=3, columnspan=3, sticky="w")
         ttk.Label(tab, foreground="gray",
                   text="Notes: MIDI number or name (60, C1, F#4). Octaves follow the note "
                        "naming on the Export tab. 2+ takes become round robins or "
                        "velocity layers.", wraplength=660).grid(
-            row=8, column=0, columnspan=6, sticky="w", pady=(6, 0))
+            row=9, column=0, columnspan=6, sticky="w", pady=(6, 0))
 
     def _build_processing_tab(self, tab):
         from tkinter import ttk

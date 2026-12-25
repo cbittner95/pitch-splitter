@@ -2,10 +2,11 @@
 
 Detects polyphonic notes in an audio clip with [basic-pitch](https://github.com/spotify/basic-pitch)
 and slices the clip into one 24-bit WAV per note, named for Ableton's browser
-(`060_C3_001.wav`, MIDI 60 = C3). By default it keeps the best take of each
-pitch and applies conservative loudness normalization, compression and
-formant-preserving pitch correction (`--raw` turns all of that off). It also
-writes `metadata.csv`, an SFZ instrument and a JSON sampler map.
+(`060_C3_001.wav`, MIDI 60 = C3). By default it leaves out overtones that a
+listener wouldn't hear as notes, keeps the best take of each pitch and applies
+conservative loudness normalization, compression and formant-preserving pitch
+correction (`--raw` turns all of that off). It also writes `metadata.csv`, an SFZ
+instrument and a JSON sampler map.
 
 ## Install
 
@@ -64,9 +65,9 @@ Opens a window (needs a display and tkinter):
   input, or choose a folder. Each input gets its own `<name>_slices` folder.
 - **Detection & Slicing** tab: detector thresholds, minimum duration (ms) and
   confidence, optional note range (MIDI numbers or names like `C1`, `F#4`),
-  overlap filter and merge gap, padding, fades and fade curve, snapping slice
-  edges to note attacks, takes per pitch (0 = all, 1 = best only, 2+ = round
-  robins/layers) and the ranking metric.
+  overlap filter and merge gap, leaving out overtones, one slice per chord,
+  padding, fades and fade curve, snapping slice edges to note attacks, takes per
+  pitch (0 = all, 1 = best only, 2+ = round robins/layers) and the ranking metric.
 - **Processing** tab: noise gate, loudness normalization (LUFS target, maximum
   gain), compression (threshold, ratio, attack, release, makeup gain), Rubber
   Band pitch correction after slicing (each slice) or before slicing (whole
@@ -99,6 +100,7 @@ The GUI starts from the defaults at the top of the script. Fields marked
 python pitch_splitter.py INPUT... -o OUTPUT_PARENT_DIR [options]
 python pitch_splitter.py song.mp3 -o ./out --min-confidence 0.2 --tail-ms 30
 python pitch_splitter.py keys.m4a -o ./out --takes-per-pitch 3 --no-pitch-correct
+python pitch_splitter.py guitar.wav -o ./out --one-per-chord
 python pitch_splitter.py song.wav -o ./out --raw   # every take, no processing
 python pitch_splitter.py ./recordings -o ./out --preset my-preset.json
 python pitch_splitter.py song.wav -o ./out --json > result.json
@@ -123,10 +125,12 @@ or without an `INPUT`, the preset is loaded into the window instead.
 | `--frame-threshold` | 0.3 | How sure basic-pitch must be that a note is sounding (0.05–0.95). Lower finds more and longer notes, but well below 0.2 it finds mostly noise. |
 | `--min-duration` | 0.15 | Drop notes shorter than this many seconds. Notes under about 0.035 s are never found. |
 | `--min-confidence` | 0.3 | Drop notes below this amplitude/confidence (0–1). To get notes below 0.3, also lower `--frame-threshold`. |
+| `--audible-only` / `--no-audible-only` | on (off with `--raw`) | Keep only what a listener would hear as notes: leave out overtones and rejoin split notes (see below) |
+| `--one-per-chord` / `--no-one-per-chord` | off | Make one slice of each chord, for the note that is heard most strongly, instead of one for each of its notes (see below) |
 | `--min-note` / `--max-note` | none | Drop notes outside this MIDI number or note name (e.g. `C1`, `96`). Octaves follow `--note-naming`. |
 | `--max-overlap` | none | Drop notes overlapped by other detected notes more than this fraction (0–1) |
 | `--merge-gap-ms` | none | Merge overlapping or closely spaced detections of the same pitch (ms) |
-| `--snap-edges` / `--no-snap-edges` | off | Start each slice where its attack becomes audible, end it before the next note's attack, and rejoin split notes (see below) |
+| `--snap-edges` / `--no-snap-edges` | off | Start each slice where its attack becomes audible, and end it before the next note's attack (see below) |
 | `--pre-roll-ms` | 5 | Padding before each note onset |
 | `--tail-ms` | 5 | Padding after each note end |
 | `--fade-in-ms` | 2 (5 with `--raw`) | Fade-in length to prevent clicks while preserving transients |
@@ -134,19 +138,49 @@ or without an `INPUT`, the preset is loaded into the window instead.
 | `--fade-ms` | | Set both fade-in and fade-out to the same length |
 | `--fade-curve` | `cosine` (`linear` with `--raw`) | `cosine` or `linear` fade shape |
 
-basic-pitch's note times are rough: a start is often 10–30 ms late, an end can
-come after the next note has begun, and a held note is sometimes split in two.
-Slices then miss their attack, end with a click of the next note, or start in
-the middle of a note. `--snap-edges` corrects the times from the audio itself:
+basic-pitch reports every pitch that it finds traces of, so one low note can come
+out as several: itself and its overtones, an octave or more above. It also splits
+held notes, often when another note joins in. `--audible-only` checks each
+detection against the audio:
+
+- The more of a note's sound could just as well be overtones of surer notes that
+  sound at the same time, and the less it swells where the note is supposed to
+  start, the surer basic-pitch has to be of it. That takes at least 0.05 more than
+  `--min-confidence`, and up to 0.3 more.
+- Detections of the same pitch that follow on from each other become one slice,
+  unless the note is played again where they meet: then basic-pitch is surer that
+  a note starts there, or the note gets clearly louder.
+
+It can't tell everything. A soft note that doubles another an octave above may be
+left out, and an octave that isn't played may stay, most often in dense mixes and
+with organs. If notes are missing, lower `--min-confidence` or try
+`--no-audible-only`. If there are too many, raise `--min-confidence`.
+
+Without `--one-per-chord`, every note of a chord gets a slice, and each of them
+holds the whole chord (see [Output](#output)). With it, a chord gets one slice,
+named after its strongest note. That is the note with the most sound of its own,
+weighted by how well the ear hears its frequencies, in the chord's first 0.35 s.
+
+- A chord is notes that start together, each at most 80 ms after the one before,
+  so most strums count as one. A note played while a chord still sounds is not
+  part of it, and gets its own slice.
+- The slice starts where the chord starts, and ends with its strongest note.
+- If the strongest note is outside `--min-note` and `--max-note`, the chord gets
+  no slice.
+- It's an estimate. In tests with sampled instruments, it picked the loudest note
+  in about 7 of 10 chords that had one clearly loudest note, and about one chord in
+  ten still got more than one slice.
+
+basic-pitch's note times are rough: a start is often 10–30 ms late, and an end can
+come after the next note has begun. Slices then miss their attack, or end with a
+click of the next note. `--snap-edges` corrects the times from the audio itself:
 
 - A slice starts where its attack begins, which is searched for from 60 ms
   before to 35 ms after the detected start. If nothing stands out, as in slow
   swells, the start moves 15 ms earlier.
 - A slice ends before the attack of a note that starts in its last 0.25 s (and
   in its second half).
-- Detections of the same pitch that follow on from each other become one slice,
-  unless the note gets at least 6 dB louder where they meet: then it was played
-  again.
+- Split notes are rejoined, as with `--audible-only`.
 
 In fast strums, the strings are too close together to tell apart, so slices
 often start at the strum's first string.
@@ -171,7 +205,7 @@ peak ceiling → fades.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `--raw` | off | Keep every take, use 5 ms linear fades, and skip normalization, compression and pitch correction: the original unprocessed output. Flags given alongside it still apply (e.g. `--raw --compress`). |
+| `--raw` | off | Keep every detected note and take, use 5 ms linear fades, and skip normalization, compression and pitch correction: the original unprocessed output. Flags given alongside it still apply (e.g. `--raw --compress`). |
 | `--gate-threshold-db DB` | off | Noise gate: silence whatever stays below this level (dBFS), and drop notes that never reach it. |
 | `--normalize-lufs LUFS` | -18 | Normalize each slice to this integrated loudness. Slices shorter than 400 ms are measured with a shortened gating block. |
 | `--max-gain-db DB` | 24 | Cap positive normalization boost so very quiet bleed doesn't amplify noise |
@@ -269,7 +303,9 @@ are read directly. Anything else is decoded once by ffmpeg to a temporary
 32-bit float WAV at its original sample rate and channel count.
 
 Slices come from the original mixed waveform, so notes that overlap a slice's
-time window (other chord tones, etc.) remain audible in it.
+time window (other chord tones, etc.) remain audible in it. `--one-per-chord`
+avoids getting the same chord several times under different names, and
+`--max-overlap` drops notes that others overlap.
 
 The key in the log is an estimate from the pitches found and how long they
 sound. When two keys fit about equally well, the log names both. It assumes

@@ -726,7 +726,8 @@ def test_gui_form_and_batch_run(tmp_path: Path, monkeypatch):
 # Every field differs from its default, with values that %g or ms/s conversion would lose.
 CUSTOM = ps.Settings(
     onset_threshold=0.45, frame_threshold=0.123456, min_duration_s=0.1234567891,
-    min_confidence=0.123456789, min_note=0, max_note=66, max_overlap=0.25,
+    min_confidence=0.123456789, audible_only=False, one_per_chord=True,
+    min_note=0, max_note=66, max_overlap=0.25,
     merge_gap_ms=0.0, snap_edges=True, pre_roll_ms=12345.678, tail_ms=0.0,
     fade_in_ms=1.5, fade_out_ms=33.0, fade_curve="linear", takes_per_pitch=3,
     rank_by="isolation", gate_threshold_db=-55.5, normalize_lufs=-23.5, max_gain_db=None,
@@ -930,7 +931,7 @@ def test_more_takes_than_a_sampler_can_map(tmp_path: Path, monkeypatch, mode, li
     monkeypatch.setattr(ps, "detect_notes", lambda *_: [
         (i * 0.01, i * 0.01 + 0.2, 60, 0.9, []) for i in range(130)])
     s = ps.Settings(normalize_lufs=None, compress=False, pitch_correct=False,
-                    takes_per_pitch=0, export_mode=mode)
+                    takes_per_pitch=0, export_mode=mode, audible_only=False)
     summary = ps.process(wav_path, tmp_path / "out", s)
     assert any("C3 (130)" in w and f"best {limit}" in w for w in summary["warnings"])
     assert summary["notes_kept"] == len(list(Path(summary["output_dir"]).glob("*.wav"))) == 130
@@ -1234,15 +1235,19 @@ def test_dry_run_lists_the_slices(tmp_path: Path, monkeypatch):
         "  [  2/2] 064_E3_002.wav     1:02.00   1.00 s  conf 0.50  overlap   0%  take 1/1"]
 
 
-def plucks(notes, sr: int = 44100, duration_s: float = 3.0) -> np.ndarray:
-    """Quiet noise plus decaying tones, given as (start in seconds, frequency)."""
+def plucks(notes, sr: int = 44100, duration_s: float = 3.0, partials: int = 3) -> np.ndarray:
+    """Quiet noise plus decaying tones, given as (start in seconds, frequency[, level])."""
     t = np.arange(int(sr * duration_s)) / sr
     mix = 1e-4 * np.random.default_rng(0).standard_normal(t.size)
-    for start, freq in notes:
+    for start, freq, level in ((*note, 0.2)[:3] for note in notes):
         since = np.maximum(t - start, 0)
-        mix += 0.2 * np.exp(-4 * since) * sum(
-            np.sin(2 * np.pi * freq * k * since) / k for k in (1, 2, 3))
+        mix += level * np.exp(-4 * since) * sum(
+            np.sin(2 * np.pi * freq * k * since) / k for k in range(1, partials + 1))
     return mix.astype(np.float32)[:, np.newaxis]
+
+
+def hz(pitch: float) -> float:
+    return 440 * 2 ** ((pitch - 69) / 12)
 
 
 @pytest.mark.parametrize("sr", [8000, 44100, 96000])
@@ -1291,23 +1296,117 @@ def test_snap_edges(tmp_path: Path, monkeypatch):
 
     # The same pitch twice, 30 cents sharp, each time reported in two parts: the first is
     # one held note, the second is played again halfway.
-    hz = 440 * 2 ** ((60 - 69 + 0.30) / 12)
-    sf.write(str(clip), plucks([(0.5, hz), (1.5, hz), (1.9, hz), (0.9, 392)]), 44100)
+    sf.write(str(clip), plucks([
+        (0.5, hz(60.3)), (1.5, hz(60.3)), (1.9, hz(60.3)), (0.9, 392)]), 44100)
     monkeypatch.setattr(ps, "detect_notes", lambda *_: [
         (0.51, 0.91, 60, 0.6, []), (0.91, 1.4, 60, 0.9, []),
         (1.51, 1.91, 60, 0.9, []), (1.91, 2.4, 60, 0.9, [])])
-    assert len(edges()) == 4
-    assert edges(snap_edges=True) == pytest.approx(np.array(
-        [(0.495, 1.405), (1.495, 1.896), (1.895, 2.405)]), abs=0.001)
+    assert len(edges(audible_only=False)) == 4 and len(edges()) == 3
+    for audible_only in (True, False):
+        assert edges(snap_edges=True, audible_only=audible_only) == pytest.approx(np.array(
+            [(0.495, 1.405), (1.495, 1.896), (1.895, 2.405)]), abs=0.001)
     assert len(edges(snap_edges=True, merge_gap_ms=0)) == 2  # merges them regardless
     for sr in (8000, 44100):  # near the ends, and pitches the sample rate can't hold
         for start in (0.0, 2.99, 3.0, 4.0):
             for pitch in (0, 60, 127):
-                assert ps.is_played_again(plucks([], sr), sr, pitch, start) in (True, False)
+                assert ps.Listener(plucks([], sr), sr).starts(pitch, start) in (True, False)
 
     assert cli_settings("--dry-run", "--snap-edges")[0].snap_edges is True
     assert cli_settings("--dry-run", "--raw")[0].snap_edges is False
     assert cli_settings("--dry-run", "--raw", "--snap-edges")[0].snap_edges is True
+
+
+@pytest.fixture
+def found(tmp_path: Path, monkeypatch):
+    """Returns a function that runs made-up detections through all the filters, and returns
+    (start, pitch) of each slice in order of time, and the log."""
+    def run(audio, events, **settings):
+        clip = tmp_path / "clip.wav"
+        sf.write(str(clip), audio, 44100)
+        monkeypatch.setattr(ps, "detect_notes", lambda *_: events)
+        log: list[str] = []
+        s = ps.Settings(dry_run=True, takes_per_pitch=0, pre_roll_ms=0, tail_ms=0, **settings)
+        summary = ps.process(clip, tmp_path, s, log=log.append)
+        return (sorted((round(entry["start_time_s"], 2), entry["midi_note"])
+                       for entry in summary["slices"]), "\n".join(log))
+    return run
+
+
+def test_overtones_are_not_notes(found):
+    # A low C twice. basic-pitch also reports its overtones, but the second time, two of those
+    # pitches are really played: one along with it and one later.
+    audio = plucks([(0.3, hz(36), 0.3), (1.5, hz(36), 0.3), (1.5, hz(55), 0.2),
+                    (2.0, hz(60), 0.1)], partials=10)
+    events = [(0.3, 1.3, 36, 0.8, []), (0.3, 1.0, 48, 0.44, []), (0.31, 1.0, 55, 0.42, []),
+              (0.6, 1.0, 60, 0.4, []),
+              (1.5, 2.7, 36, 0.8, []), (1.5, 2.2, 48, 0.44, []), (1.5, 2.3, 55, 0.6, []),
+              (2.0, 2.7, 60, 0.5, []), (2.0, 2.7, 84, 0.25, [])]
+    slices, log = found(audio, events)
+    assert slices == [(0.3, 36), (1.5, 36), (1.5, 55), (2.0, 60)]
+    assert "Left out:      4 that a listener would hardly hear as notes" in log
+    slices, log = found(audio, events, audible_only=False)
+    assert len(slices) == 8 and "Left out" not in log
+
+    # What counts is the balance of the sound, not its level.
+    assert len(found(audio * 0.003, events)[0]) == 4
+    # Overtones don't count as overlapping the note that they belong to.
+    assert found(audio, events, max_overlap=0.1)[0] == [(0.3, 36)]
+    assert (0.3, 36) in found(np.zeros((44100, 2)), events[:4])[0]
+    assert found(audio, [])[0] == []
+
+    assert cli_settings("--dry-run")[0].audible_only is True
+    assert cli_settings("--dry-run", "--no-audible-only")[0].audible_only is False
+    assert cli_settings("--dry-run", "--raw")[0].audible_only is False
+    assert cli_settings("--dry-run", "--raw", "--audible-only")[0].audible_only is True
+
+
+def test_onset_strength_decides_with_the_sound(found):
+    """The same small swell is a new note only if basic-pitch is sure that one starts."""
+    audio = plucks([(0.3, hz(60)), (0.9, hz(60), 0.02)])
+    for onset, starts in ((0.95, [0.3, 0.9]), (0.52, [0.3])):
+        events = [(0.3, 0.9, 60, 0.8, [], 0.9), (0.9, 1.5, 60, 0.8, [], onset)]
+        assert found(audio, events)[0] == [(start, 60) for start in starts]
+
+    onsets = np.zeros((1400, 88))
+    onsets[866, 60 - 21] = 0.9  # 10 s in
+    assert ps.onset_near(onsets, 10.0, 60) == ps.onset_near(onsets, 10.03, 60) == 0.9
+    assert ps.onset_near(onsets, 10.1, 60) == ps.onset_near(onsets, 10.0, 61) == 0
+    for nowhere in ((None, 10.0, 60), (onsets, 10.0, 20), (onsets, 10.0, 109), (onsets, 99, 60)):
+        assert ps.onset_near(*nowhere) is None
+
+
+def test_one_slice_per_chord(found):
+    # E is the loudest note of the first chord, and C of the second. G is quiet and found late.
+    # A high A is played while the first chord still sounds.
+    audio = plucks([(0.5, hz(48), 0.1), (0.52, hz(52), 0.25), (0.54, hz(55), 0.04),
+                    (1.2, hz(69), 0.1),
+                    (2.0, hz(48), 0.25), (2.0, hz(52), 0.1), (2.0, hz(55), 0.1)], partials=10)
+    events = [(0.5, 1.7, 48, 0.9, []), (0.56, 1.7, 52, 0.7, []), (0.75, 1.5, 55, 0.5, []),
+              (1.2, 1.7, 69, 0.6, []),
+              (2.0, 2.9, 52, 0.9, []), (2.01, 2.9, 48, 0.7, []), (2.02, 2.9, 55, 0.8, [])]
+    everything = [(start, pitch) for start, _end, pitch, *_ in events]
+    assert found(audio, events)[0] == sorted(everything)
+    for audible_only in (True, False):
+        slices, log = found(audio, events, one_per_chord=True, audible_only=audible_only)
+        assert slices == [(0.5, 52), (1.2, 69), (2.0, 48)]
+        assert "Chords:        4 note(s) left out" in log
+    # The second chord counts as its C, even if that isn't wanted.
+    assert found(audio, events, one_per_chord=True, min_note=50)[0] == [(0.5, 52), (1.2, 69)]
+    assert found(audio, events, one_per_chord=True, snap_edges=True)[0] == [
+        (0.5, 52), (1.2, 69), (2.0, 48)]
+    # Its notes overlap, although only one of them gets a slice.
+    assert found(audio, events, one_per_chord=True, max_overlap=0.5)[0] == []
+    assert found(audio, [], one_per_chord=True)[0] == []
+
+    # Notes in quick succession are no chord, unless they are held.
+    run = plucks([(0.5 + 0.07 * i, hz(60 + 2 * i)) for i in range(4)])
+    for length, count in ((0.07, 4), (0.5, 1)):
+        events = [(0.5 + 0.07 * i, 0.5 + 0.07 * i + length, 60 + 2 * i, 0.9, []) for i in range(4)]
+        assert len(found(run, events, one_per_chord=True, min_duration_s=0.05)[0]) == count
+
+    assert cli_settings("--dry-run")[0].one_per_chord is False
+    assert cli_settings("--dry-run", "--one-per-chord")[0].one_per_chord is True
+    assert cli_settings("--dry-run", "--raw", "--one-per-chord")[0].one_per_chord is True
 
 
 def notes_of(*pitches):
@@ -1514,13 +1613,13 @@ def test_with_the_real_tools(tmp_path: Path, capsys):
     scale = [50, 52, 54, 55, 57, 59, 61, 62]
     starts = [0.3 + 0.6 * i for i in range(len(scale))]
     clip = tmp_path / "scale.wav"
-    sf.write(str(clip), plucks([(start, 440 * 2 ** ((pitch - 69 + 0.30) / 12))
+    sf.write(str(clip), plucks([(start, hz(pitch + 0.30))
                                 for start, pitch in zip(starts, scale)], duration_s=5.5), 44100)
 
     assert ps.main([str(clip), "-o", str(tmp_path / "out"), "--json"]) == 0
     result = json.loads(capsys.readouterr().out)
     slices = {entry["midi_note"]: entry for entry in result["slices"]}
-    assert set(scale) <= set(slices) and result["estimated_key"] == "D major"
+    assert set(scale) == set(slices) and result["estimated_key"] == "D major"
     assert not result["warnings"]
     for start, pitch in zip(starts, scale):
         assert slices[pitch]["start_time_s"] == pytest.approx(start, abs=0.05)
@@ -1534,3 +1633,24 @@ def test_with_the_real_tools(tmp_path: Path, capsys):
     slices = {entry["midi_note"]: entry
               for entry in json.loads(capsys.readouterr().out)["slices"]}
     assert [slices[pitch]["start_time_s"] for pitch in scale] == pytest.approx(starts, abs=0.002)
+
+
+@pytest.mark.skipif(not importlib.util.find_spec("basic_pitch"), reason="needs basic-pitch")
+def test_chords_with_basic_pitch(tmp_path: Path, capsys):
+    """Four chords with overtones, in each of which the last note is the loudest."""
+    chords = {0.3: (36, 52, 55), 1.5: (41, 60, 57), 2.7: (43, 50, 59), 3.9: (36, 48, 52)}
+    clip = tmp_path / "chords.wav"
+    sf.write(str(clip), plucks([
+        (start, hz(pitch), 0.25 if pitch == chord[-1] else 0.1)
+        for start, chord in chords.items() for pitch in chord], duration_s=5.2, partials=12), 44100)
+
+    def found(*flags):
+        assert ps.main([str(clip), "--json", "--dry-run", "--takes-per-pitch", "0", *flags]) == 0
+        slices = json.loads(capsys.readouterr().out)["slices"]
+        return sorted((min(chords, key=lambda start: abs(entry["start_time_s"] - start)),
+                       entry["midi_note"]) for entry in slices)
+
+    played = [(start, pitch) for start in chords for pitch in sorted(chords[start])]
+    assert len(found("--raw")) > len(played)  # with overtones, and notes in two parts
+    assert found() == played
+    assert found("--one-per-chord") == [(start, chord[-1]) for start, chord in chords.items()]
