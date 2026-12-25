@@ -836,3 +836,77 @@ def test_gui_error_in_switched_off_step_names_the_step(make_gui):
     gui.v_comp.set(False)
     with pytest.raises(ValueError, match="switch on Compression"):
         gui.settings_from_form()
+
+
+@pytest.mark.parametrize("sr, midi", [(8000, 90), (8000, 105), (44100, 108), (44100, 69)])
+def test_estimate_offset_cents_is_accurate_for_high_notes(sr, midi):
+    """Periods of only a few samples used to be read tens of cents off, or to crash."""
+    pytest.importorskip("librosa")
+    freq = 440 * 2 ** ((midi - 69 + 0.20) / 12)  # 20 cents sharp
+    offset = ps.estimate_offset_cents(sine(freq, sr=sr, duration_s=0.6), sr, midi)
+    assert offset == pytest.approx(20, abs=3)
+    # Too close to what the sample rate can hold, or above it: no reading, no error
+    for too_high in (106, 108):
+        assert ps.estimate_offset_cents(sine(3700, sr=8000), 8000, too_high) is None
+
+
+@pytest.mark.parametrize("error", [RuntimeError("rubberband failed"), KeyboardInterrupt()])
+def test_failed_run_leaves_no_partial_folder(tmp_path: Path, monkeypatch, error):
+    wav_path = tmp_path / "clip.wav"
+    sf.write(str(wav_path), sine(261.63, duration_s=1.0), 44100)
+    monkeypatch.setattr(ps, "detect_notes", lambda _p: [
+        (0.0, 0.3, 60, 0.9, []), (0.4, 0.8, 64, 0.9, [])])
+    out_dir = tmp_path / "out" / "clip_slices"
+    process_take = ps.process_take
+
+    def fail_on_second(take, *args, **kwargs):
+        if take.pitch == 64:
+            assert (out_dir / "060_C3_001.wav").is_file()
+            if user_file:
+                (out_dir / "notes.txt").write_text("mine")
+            raise error
+        return process_take(take, *args, **kwargs)
+
+    monkeypatch.setattr(ps, "process_take", fail_on_second)
+    s = ps.Settings(normalize_lufs=None, compress=False, pitch_correct=False)
+    for user_file in (False, True):  # a file this run didn't write is never removed
+        with pytest.raises(type(error)):
+            ps.process(wav_path, tmp_path / "out", s)
+        left = [p.name for p in out_dir.iterdir()] if out_dir.exists() else None
+        assert left == (["notes.txt"] if user_file else None)
+
+
+@pytest.mark.parametrize("mode, limit", [("round-robin", 100), ("velocity", 127)])
+def test_more_takes_than_a_sampler_can_map(tmp_path: Path, monkeypatch, mode, limit):
+    wav_path = tmp_path / "riff.wav"
+    sf.write(str(wav_path), sine(261.63, duration_s=2.0, channels=1), 44100)
+    monkeypatch.setattr(ps, "detect_notes", lambda _p: [
+        (i * 0.01, i * 0.01 + 0.2, 60, 0.9, []) for i in range(130)])
+    s = ps.Settings(normalize_lufs=None, compress=False, pitch_correct=False,
+                    takes_per_pitch=0, export_mode=mode)
+    summary = ps.process(wav_path, tmp_path / "out", s)
+    assert any("C3 (130)" in w and f"best {limit}" in w for w in summary["warnings"])
+    assert summary["notes_kept"] == len(list(Path(summary["output_dir"]).glob("*.wav"))) == 130
+    sfz = Path(summary["sfz"]).read_text()
+    assert sfz.count("<region>") == limit
+    if mode == "round-robin":
+        assert "seq_length=100" in sfz and "seq_position=101" not in sfz
+    else:  # each velocity plays exactly one layer
+        bounds = [int(line.split("=")[1]) for line in sfz.split() if "vel=" in line]
+        assert bounds == [v for v in range(1, 128) for _ in range(2)]
+
+
+def test_collect_inputs_skips_hidden_files(tmp_path: Path):
+    for name in ("song.wav", "._song.wav"):
+        (tmp_path / name).write_bytes(b"")
+    assert [p.name for p in ps.collect_inputs(str(tmp_path))] == ["song.wav"]
+
+
+def test_gui_opens_output_without_a_common_folder(make_gui, monkeypatch):
+    gui = make_gui()
+    opened = []
+    monkeypatch.setattr(ps, "open_folder", opened.append)
+    for outputs in (["/a/x/one", "/a/x/two"], ["relative/one", "/absolute/two"]):
+        gui.outputs = outputs
+        gui.open_output()
+    assert opened == ["/a/x", "relative/one"]

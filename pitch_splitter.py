@@ -88,6 +88,7 @@ PITCH_CORRECT = True        # snap slices to the nearest semitone (formant-prese
 PITCH_TOLERANCE_CENTS = 5.0 # leave slices this close to the semitone untouched
 SKIP_BEND_CENTS = None      # skip pitch correction if basic-pitch bend range >= this (cents)
 MAX_PITCH_ANALYSIS_S = 3.0  # cap audio window sent to pYIN so long pads stay fast
+MIN_PITCH_PERIOD_SAMPLES = 16  # upsample before pYIN when a note's period is shorter than this
 PITCH_CORRECT_STAGE = "after"  # after: each slice separately; before: whole recording once
 PEAK_CEILING_DB = -1.0      # peak limit applied after any processing (dBFS)
 TRUE_PEAK = False           # measure 4x-oversampled inter-sample peak for ceiling (needs scipy)
@@ -145,6 +146,8 @@ PRESET_FILETYPES = [("Pitch Splitter presets", "*.json"), ("All files", "*.*")]
 RANK_METRICS = ("score", "isolation", "rms", "peak", "confidence", "duration")
 FADE_CURVES = ("cosine", "linear")
 EXPORT_MODES = ("round-robin", "velocity")
+# SFZ's seq_length goes up to 100, and there are 127 velocities to split into layers.
+MAX_GROUP_TAKES = {"round-robin": 100, "velocity": 127}
 AUDIO_EXTENSIONS = {".wav", ".aif", ".aiff", ".flac", ".mp3", ".ogg", ".oga", ".opus",
                     ".m4a", ".aac", ".wma", ".mp4"}
 _NOTE_OFFSETS = {
@@ -631,11 +634,22 @@ def estimate_offset_cents(x: np.ndarray, sr: int, midi: int) -> float | None:
         return None
     import librosa
 
+    note_hz = float(librosa.midi_to_hz(midi))
+    if note_hz > 0.45 * sr:
+        return None  # within 10% of the highest frequency this sample rate holds, or above
+    mono = x.mean(axis=1)
+    if sr / note_hz < MIN_PITCH_PERIOD_SAMPLES:
+        # pYIN's lag resolution is too coarse for such short periods (it can be
+        # tens of cents off, or refuse the frequency outright), so upsample.
+        from scipy.signal import resample_poly  # librosa depends on scipy
+
+        factor = math.ceil(2 * MIN_PITCH_PERIOD_SAMPLES * note_hz / sr)
+        mono = resample_poly(mono, factor, 1)
+        sr *= factor
     fmin = float(librosa.midi_to_hz(midi - 2))
     fmax = float(librosa.midi_to_hz(midi + 2))
     # About four periods of the lowest searched pitch per analysis frame.
     frame_length = max(2048, 1 << math.ceil(math.log2(4 * sr / fmin)))
-    mono = x.mean(axis=1)
     # Trim brief attack/release edges so sharp transients or noisy tails don't skew the median.
     trim = min(int(round(0.030 * sr)), mono.shape[0] // 10)
     if trim > 0 and mono.shape[0] - 2 * trim >= frame_length // 2:
@@ -824,10 +838,13 @@ def velocity_ranges(count: int) -> list[tuple[int, int]]:
 
 def group_by_pitch(takes: list[Take], export_mode: str) -> dict[int, list[Take]]:
     """Group takes by pitch (lowest first). Within a pitch they are ordered best
-    take first for round robins, or softest to loudest for velocity layers."""
+    take first for round robins, or softest to loudest for velocity layers.
+    Only the best MAX_GROUP_TAKES of a pitch are used."""
     by_pitch: dict[int, list[Take]] = {}
     for t in sorted(takes, key=lambda t: (t.pitch, t.take_rank)):
-        by_pitch.setdefault(t.pitch, []).append(t)
+        group = by_pitch.setdefault(t.pitch, [])
+        if len(group) < MAX_GROUP_TAKES[export_mode]:
+            group.append(t)
     if export_mode == "velocity":
         for group in by_pitch.values():
             group.sort(key=lambda t: (t.rms_db, t.start_frame))
@@ -1084,26 +1101,45 @@ def process(input_path: Path, parent_dir: Path, settings: Settings | None = None
     out_dir = unique_output_dir(parent_dir, input_path.stem)
     out_dir.mkdir()
 
-    slices = []
-    for idx, t in enumerate(takes, start=1):
-        t.filename = f"{t.pitch:03d}_{t.note_name}_{idx:03d}.wav"
-        segment = process_take(t, sr, s, log)
-        if channels == 1:
-            segment = segment[:, 0]  # write mono files as mono
-        sf.write(str(out_dir / t.filename), segment, sr, subtype=OUTPUT_SUBTYPE)
-        slices.append(_slice_entry(t, sr))
-        log(f"  [{idx:3d}/{len(takes)}] {t.filename}")
-
     csv_path = out_dir / "metadata.csv" if s.write_metadata else None
     sfz_path = out_dir / f"{input_path.stem}.sfz" if s.write_sfz else None
     map_path = out_dir / "sampler_map.json" if s.write_sampler_map else None
-    if csv_path:
-        write_metadata_csv(csv_path, slices)
-    if sfz_path:
-        write_sfz(sfz_path, takes, s.zone_mode, s.export_mode, s.ampeg_release_s)
-    if map_path:
-        write_sampler_map(map_path, takes, sr, s.zone_mode, input_path.name,
-                          s.export_mode, s.ampeg_release_s, s.note_naming)
+    slices = []
+    try:
+        for idx, t in enumerate(takes, start=1):
+            t.filename = f"{t.pitch:03d}_{t.note_name}_{idx:03d}.wav"
+            segment = process_take(t, sr, s, log)
+            if channels == 1:
+                segment = segment[:, 0]  # write mono files as mono
+            sf.write(str(out_dir / t.filename), segment, sr, subtype=OUTPUT_SUBTYPE)
+            slices.append(_slice_entry(t, sr))
+            log(f"  [{idx:3d}/{len(takes)}] {t.filename}")
+
+        if csv_path:
+            write_metadata_csv(csv_path, slices)
+        if sfz_path:
+            write_sfz(sfz_path, takes, s.zone_mode, s.export_mode, s.ampeg_release_s)
+        if map_path:
+            write_sampler_map(map_path, takes, sr, s.zone_mode, input_path.name,
+                              s.export_mode, s.ampeg_release_s, s.note_naming)
+    except BaseException:  # including Ctrl-C
+        # Don't leave a partial folder that looks like a finished one. Remove only
+        # what this run wrote; rmdir keeps the folder if anything else is in it.
+        for path in (*(out_dir / t.filename for t in takes if t.filename),
+                     csv_path, sfz_path, map_path):
+            if path:
+                with contextlib.suppress(OSError):
+                    path.unlink()
+        with contextlib.suppress(OSError):
+            out_dir.rmdir()
+        raise
+
+    limit = MAX_GROUP_TAKES[s.export_mode]
+    crowded = [f"{midi_to_note_name(p, s.note_naming)} ({n})"
+               for p, n in Counter(t.pitch for t in takes).items() if n > limit]
+    if crowded and (sfz_path or map_path):
+        warn(f"More takes of {', '.join(crowded)} than a sampler can map; the instrument uses "
+             f"the best {limit} of each. Every WAV was still written.")
 
     log(f"Output folder: {out_dir}")
     return {
@@ -1509,7 +1545,8 @@ def run_cli(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
 # ---------------------------------------------------------------------------
 def collect_inputs(text: str) -> list[Path]:
     """Expand the GUI's input field ("; "-separated files and/or folders) into
-    audio files. Folders contribute their audio files (not subfolders)."""
+    audio files. Folders contribute their audio files (not subfolders or hidden
+    files, such as the "._song.wav" ones macOS writes to external drives)."""
     files = []
     for part in text.split(";"):
         part = part.strip().strip('"')
@@ -1518,7 +1555,8 @@ def collect_inputs(text: str) -> list[Path]:
         p = Path(part).expanduser()
         if p.is_dir():
             files += sorted(f for f in p.iterdir()
-                            if f.is_file() and f.suffix.lower() in AUDIO_EXTENSIONS)
+                            if f.is_file() and f.suffix.lower() in AUDIO_EXTENSIONS
+                            and not f.name.startswith("."))
         elif p.is_file():
             files.append(p)
         else:
@@ -2132,8 +2170,10 @@ class PitchSplitterGUI:
     def open_output(self):
         if not self.outputs:
             return
-        target = (self.outputs[0] if len(self.outputs) == 1
-                  else os.path.commonpath(self.outputs))
+        target = self.outputs[0]
+        if len(self.outputs) > 1:
+            with contextlib.suppress(ValueError):  # no common folder (e.g. two drives)
+                target = os.path.commonpath(self.outputs)
         try:
             open_folder(target)
         except Exception as exc:

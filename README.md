@@ -204,6 +204,10 @@ is overwritten) containing:
 - **`sampler_map.json`**: the same zones and round-robin or velocity-layer
   groups as plain JSON, for other samplers or scripts.
 
+The `.sfz` and `sampler_map.json` use at most 100 round robins (SFZ's limit) or
+127 velocity layers per note, taking the best ones. Any further takes are still
+written as WAVs. A run that fails or is interrupted removes its partial folder.
+
 With `--raw`, the WAVs are identical to the script's original output.
 
 Input formats: WAV, AIFF and FLAC (plus MP3/OGG where libsndfile supports them)
