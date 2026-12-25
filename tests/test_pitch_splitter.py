@@ -1,9 +1,16 @@
 import csv
 import importlib.util
+import itertools
 import json
 import math
+import os
+import re
+import shutil
 import subprocess
+import sys
+import threading
 import time
+import types
 from dataclasses import asdict, fields, replace
 from pathlib import Path
 
@@ -303,7 +310,7 @@ def test_end_to_end_process_with_mocked_detection(tmp_path: Path, monkeypatch):
     # Include one out-of-range MIDI event to verify it is skipped with a warning
     monkeypatch.setattr(
         ps, "detect_notes",
-        lambda _p: [
+        lambda *_: [
             (0.0, 0.35, 60, 0.9, []),
             (0.4, 0.75, 64, 0.8, []),
             (0.1, 0.3, 130, 0.9, []),
@@ -330,7 +337,7 @@ def test_end_to_end_zero_notes_kept_warns(tmp_path: Path, monkeypatch):
     sr = 44100
     wav_path = tmp_path / "empty.wav"
     sf.write(str(wav_path), np.zeros((sr // 2, 1), dtype=np.float32), sr)
-    monkeypatch.setattr(ps, "detect_notes", lambda _p: [])
+    monkeypatch.setattr(ps, "detect_notes", lambda *_: [])
 
     settings = ps.Settings(normalize_lufs=None, compress=False, pitch_correct=False)
     summary = ps.process(wav_path, tmp_path / "out", settings)
@@ -388,6 +395,37 @@ def test_compute_overlap_ratios_uses_union_of_others():
     assert math.isclose(ratios[1], 1.0, abs_tol=1e-6)
     assert math.isclose(ratios[2], 1.0, abs_tol=1e-6)
     assert ratios[3] == 0.0
+
+
+def test_compute_overlap_ratios_matches_comparing_every_pair():
+    def by_every_pair(events):
+        ratios = []
+        for i, (s1, e1, *_) in enumerate(events):
+            spans = sorted((max(s1, s2), min(e1, e2)) for j, (s2, e2, *_) in enumerate(events)
+                           if j != i and min(e1, e2) > max(s1, s2))
+            covered, end = 0.0, s1
+            merged = []
+            for lo, hi in spans:
+                if merged and lo <= end:
+                    end = max(end, hi)
+                    merged[-1][1] = end
+                else:
+                    merged.append([lo, hi])
+                    end = hi
+            for lo, hi in merged:
+                covered += hi - lo
+            ratios.append(min(1.0, covered / (e1 - s1)) if e1 > s1 else 0.0)
+        return ratios
+
+    rng = np.random.default_rng(1)
+    for count in (0, 1, 2, 60):
+        for grid in (0.0, 0.1):  # rounding to a grid gives equal starts, ends and lengths
+            start = rng.uniform(0, 10, count)
+            end = start + rng.choice([0.0, 0.2, 0.7, 6.0], count)
+            if grid:
+                start, end = np.round(start / grid) * grid, np.round(end / grid) * grid
+            events = [(float(a), float(b), 60, 0.5, None) for a, b in zip(start, end)]
+            assert ps.compute_overlap_ratios(events) == by_every_pair(events)
 
 
 def test_merge_close_same_pitch():
@@ -494,7 +532,7 @@ def test_dry_run_and_note_overlap_filters(tmp_path: Path, monkeypatch):
 
     monkeypatch.setattr(
         ps, "detect_notes",
-        lambda _p: [
+        lambda *_: [
             (0.0, 0.4, 48, 0.9, []),       # C2 - below min_note C3
             (0.0, 0.4, 60, 0.9, [-1, 1]),  # C3 - overlaps C2 -> 1.0
             (0.5, 0.9, 64, 0.9, [0, 0]),   # E3 - isolated -> 0.0
@@ -583,7 +621,7 @@ def test_export_toggles_naming_and_log_callback(tmp_path: Path, monkeypatch, cap
     wav_path = tmp_path / "clip.wav"
     sf.write(str(wav_path), sine(261.63), 44100)
     monkeypatch.setattr(
-        ps, "detect_notes", lambda _p: [(0.0, 0.4, 60, 0.9, []), (0.0, 0.4, 130, 0.9, [])])
+        ps, "detect_notes", lambda *_: [(0.0, 0.4, 60, 0.9, []), (0.0, 0.4, 130, 0.9, [])])
     s = ps.Settings(
         normalize_lufs=None, compress=False, pitch_correct=False, note_naming="standard",
         write_metadata=False, write_sampler_map=False, write_sfz=False,
@@ -601,7 +639,7 @@ def test_export_toggles_naming_and_log_callback(tmp_path: Path, monkeypatch, cap
 def test_pitch_correct_before_slicing_shifts_recording_once(tmp_path: Path, monkeypatch):
     wav_path = tmp_path / "clip.wav"
     sf.write(str(wav_path), sine(261.63, duration_s=1.5), 44100)
-    monkeypatch.setattr(ps, "detect_notes", lambda _p: [
+    monkeypatch.setattr(ps, "detect_notes", lambda *_: [
         (0.0, 0.4, 60, 0.9, []),
         (0.5, 0.9, 64, 0.9, []),
         (1.0, 1.4, 67, 0.9, [-3, 3]),  # bent: excluded from the tuning estimate
@@ -640,16 +678,31 @@ def test_collect_inputs(tmp_path: Path):
         ps.collect_inputs(str(tmp_path / "missing.wav"))
 
 
-def test_gui_form_and_batch_run(tmp_path: Path, monkeypatch):
+def pump(gui, until):
+    """Run the window's event loop until the condition holds."""
+    deadline = time.monotonic() + 30
+    while not until():
+        assert time.monotonic() < deadline, "timed out"
+        gui.root.update()
+        time.sleep(0.005)
+
+
+def tk_root():
     tk = pytest.importorskip("tkinter")
     try:
-        root = tk.Tk()
+        return tk.Tk()
     except tk.TclError:
+        if os.environ.get("CI"):  # CI has a virtual display, so this is a fault there
+            raise
         pytest.skip("no display")
+
+
+def test_gui_form_and_batch_run(tmp_path: Path, monkeypatch):
+    root = tk_root()
     try:
         for name in ("one.wav", "two.wav"):
             sf.write(str(tmp_path / name), sine(261.63), 44100)
-        monkeypatch.setattr(ps, "detect_notes", lambda _p: [(0.0, 0.4, 60, 0.9, [])])
+        monkeypatch.setattr(ps, "detect_notes", lambda *_: [(0.0, 0.4, 60, 0.9, [])])
         gui = ps.PitchSplitterGUI(root, tmp_path)
         gui.v_norm.set(False)
         gui.v_pitch.set(False)
@@ -661,11 +714,7 @@ def test_gui_form_and_batch_run(tmp_path: Path, monkeypatch):
         assert gui.settings_from_form().min_duration_s == 0.1
 
         gui.run()
-        deadline = time.monotonic() + 30
-        while gui.running and time.monotonic() < deadline:
-            root.update()
-            time.sleep(0.01)
-        assert not gui.running
+        pump(gui, until=lambda: not gui.running)
         assert len(gui.outputs) == 2
         for stem in ("one", "two"):
             assert (tmp_path / f"{stem}_slices" / "060_C4_001.wav").is_file()
@@ -676,12 +725,13 @@ def test_gui_form_and_batch_run(tmp_path: Path, monkeypatch):
 
 # Every field differs from its default, with values that %g or ms/s conversion would lose.
 CUSTOM = ps.Settings(
-    min_duration_s=0.1234567891, min_confidence=0.123456789, min_note=0, max_note=66,
-    max_overlap=0.25, merge_gap_ms=0.0, pre_roll_ms=12345.678, tail_ms=0.0,
+    onset_threshold=0.45, frame_threshold=0.123456, min_duration_s=0.1234567891,
+    min_confidence=0.123456789, min_note=0, max_note=66, max_overlap=0.25,
+    merge_gap_ms=0.0, snap_edges=True, pre_roll_ms=12345.678, tail_ms=0.0,
     fade_in_ms=1.5, fade_out_ms=33.0, fade_curve="linear", takes_per_pitch=3,
-    rank_by="isolation", normalize_lufs=-23.5, max_gain_db=None, compress=False,
-    comp_threshold_db=-20.25, comp_ratio=4.0, comp_attack_ms=3.0, comp_release_ms=250.0,
-    comp_makeup_db=-1.5, pitch_correct=False, pitch_tolerance_cents=7.0,
+    rank_by="isolation", gate_threshold_db=-55.5, normalize_lufs=-23.5, max_gain_db=None,
+    compress=False, comp_threshold_db=-20.25, comp_ratio=4.0, comp_attack_ms=3.0,
+    comp_release_ms=250.0, comp_makeup_db=-1.5, pitch_correct=False, pitch_tolerance_cents=7.0,
     skip_bend_cents=66.7, peak_ceiling_db=-0.3, true_peak=True, zone_mode="root",
     export_mode="velocity", ampeg_release_s=0.4, pitch_correct_stage="before",
     note_naming="standard", write_metadata=False, write_sampler_map=False, write_sfz=False,
@@ -720,11 +770,7 @@ def test_settings_from_dict_rejects_bad_values(data, message):
 @pytest.fixture
 def make_gui(monkeypatch):
     """Factory for a GUI with the given optional tools missing (all others found)."""
-    tk = pytest.importorskip("tkinter")
-    try:
-        root = tk.Tk()
-    except tk.TclError:
-        pytest.skip("no display")
+    root = tk_root()
 
     def make(*missing):
         monkeypatch.setattr(ps.importlib.util, "find_spec",
@@ -810,6 +856,7 @@ def test_gui_toggles_disable_children(make_gui):
     ("v_takes", "1.5", "Takes per pitch must be a whole number"),
     ("v_min_note", "H2", "Min note: invalid note"),
     ("v_min_note", "C5", "Min note must be <= Max note"),
+    ("v_gate", "3", "Noise gate must be <= 0"),
     ("v_lufs", "1", "Target LUFS must be <= 0"),
     ("v_lufs", "", "Target LUFS must be a number"),
     ("v_max_gain", "-1", "Max gain must be >= 0"),
@@ -836,3 +883,654 @@ def test_gui_error_in_switched_off_step_names_the_step(make_gui):
     gui.v_comp.set(False)
     with pytest.raises(ValueError, match="switch on Compression"):
         gui.settings_from_form()
+
+
+@pytest.mark.parametrize("sr, midi", [(8000, 90), (8000, 105), (44100, 108), (44100, 69)])
+def test_estimate_offset_cents_is_accurate_for_high_notes(sr, midi):
+    """Periods of only a few samples used to be read tens of cents off, or to crash."""
+    pytest.importorskip("librosa")
+    freq = 440 * 2 ** ((midi - 69 + 0.20) / 12)  # 20 cents sharp
+    offset = ps.estimate_offset_cents(sine(freq, sr=sr, duration_s=0.6), sr, midi)
+    assert offset == pytest.approx(20, abs=3)
+    # Too close to what the sample rate can hold, or above it: no reading, no error
+    for too_high in (106, 108):
+        assert ps.estimate_offset_cents(sine(3700, sr=8000), 8000, too_high) is None
+
+
+@pytest.mark.parametrize("error", [RuntimeError("rubberband failed"), KeyboardInterrupt()])
+def test_failed_run_leaves_no_partial_folder(tmp_path: Path, monkeypatch, error):
+    wav_path = tmp_path / "clip.wav"
+    sf.write(str(wav_path), sine(261.63, duration_s=1.0), 44100)
+    monkeypatch.setattr(ps, "detect_notes", lambda *_: [
+        (0.0, 0.3, 60, 0.9, []), (0.4, 0.8, 64, 0.9, [])])
+    out_dir = tmp_path / "out" / "clip_slices"
+    process_take = ps.process_take
+
+    def fail_on_second(take, *args, **kwargs):
+        if take.pitch == 64:
+            assert (out_dir / "060_C3_001.wav").is_file()
+            if user_file:
+                (out_dir / "notes.txt").write_text("mine")
+            raise error
+        return process_take(take, *args, **kwargs)
+
+    monkeypatch.setattr(ps, "process_take", fail_on_second)
+    s = ps.Settings(normalize_lufs=None, compress=False, pitch_correct=False)
+    for user_file in (False, True):  # a file this run didn't write is never removed
+        with pytest.raises(type(error)):
+            ps.process(wav_path, tmp_path / "out", s)
+        left = [p.name for p in out_dir.iterdir()] if out_dir.exists() else None
+        assert left == (["notes.txt"] if user_file else None)
+
+
+@pytest.mark.parametrize("mode, limit", [("round-robin", 100), ("velocity", 127)])
+def test_more_takes_than_a_sampler_can_map(tmp_path: Path, monkeypatch, mode, limit):
+    wav_path = tmp_path / "riff.wav"
+    sf.write(str(wav_path), sine(261.63, duration_s=2.0, channels=1), 44100)
+    monkeypatch.setattr(ps, "detect_notes", lambda *_: [
+        (i * 0.01, i * 0.01 + 0.2, 60, 0.9, []) for i in range(130)])
+    s = ps.Settings(normalize_lufs=None, compress=False, pitch_correct=False,
+                    takes_per_pitch=0, export_mode=mode)
+    summary = ps.process(wav_path, tmp_path / "out", s)
+    assert any("C3 (130)" in w and f"best {limit}" in w for w in summary["warnings"])
+    assert summary["notes_kept"] == len(list(Path(summary["output_dir"]).glob("*.wav"))) == 130
+    sfz = Path(summary["sfz"]).read_text()
+    assert sfz.count("<region>") == limit
+    if mode == "round-robin":
+        assert "seq_length=100" in sfz and "seq_position=101" not in sfz
+    else:  # each velocity plays exactly one layer
+        bounds = [int(line.split("=")[1]) for line in sfz.split() if "vel=" in line]
+        assert bounds == [v for v in range(1, 128) for _ in range(2)]
+
+
+def test_collect_inputs_skips_hidden_files(tmp_path: Path):
+    for name in ("song.wav", "._song.wav"):
+        (tmp_path / name).write_bytes(b"")
+    assert [p.name for p in ps.collect_inputs(str(tmp_path))] == ["song.wav"]
+
+
+def test_gui_opens_output_without_a_common_folder(make_gui, monkeypatch):
+    gui = make_gui()
+    opened = []
+    monkeypatch.setattr(ps, "open_folder", opened.append)
+    for outputs in (["/a/x/one", "/a/x/two"], ["relative/one", "/absolute/two"]):
+        gui.outputs = outputs
+        gui.open_output()
+    assert opened == ["/a/x", "relative/one"]
+
+
+def cli_settings(*argv, module=ps):
+    parser = module.build_parser()
+    return module.settings_from_args(parser.parse_args(["x.wav", *map(str, argv)]), parser)
+
+
+def test_preset_flag_order_and_warnings(tmp_path: Path, capsys):
+    preset = tmp_path / "preset.json"
+    # A dry run skips the checks for installed tools, so nothing is switched off.
+    assert cli_settings("--dry-run") == (ps.Settings(dry_run=True), [])
+    preset.write_text(json.dumps(asdict(CUSTOM)))
+    assert cli_settings("--dry-run", "--preset", preset) == (replace(CUSTOM, dry_run=True), [])
+
+    # defaults < preset < --raw < flags
+    s, _ = cli_settings("--dry-run", "--preset", preset, "--raw", "--tail-ms", "7",
+                        "--compress", "--no-true-peak", "--sfz", "--max-note", "C4")
+    assert s == replace(CUSTOM, dry_run=True, **{
+        **ps.RAW_SETTINGS, "tail_ms": 7.0, "compress": True, "true_peak": False,
+        "write_sfz": True, "max_note": 60})  # C4 in the preset's standard naming
+
+    # A saved --json result works too; settings it doesn't know are reported.
+    preset.write_text(json.dumps({"version": "9", "settings": {"tail_ms": 3, "tail_sm": 4}}))
+    s, warnings = cli_settings("--dry-run", "--preset", preset)
+    assert s == ps.Settings(tail_ms=3.0, dry_run=True)
+    assert warnings == ["unknown setting(s) in preset.json ignored: tail_sm"]
+
+    for text, message in (("{oops", "couldn't load preset"), ('{"comp_ratio": 0}', ">= 1")):
+        preset.write_text(text)
+        with pytest.raises(SystemExit) as exc:
+            cli_settings("--preset", preset)
+        assert exc.value.code == 2
+        assert message in capsys.readouterr().err
+
+
+def test_constants_at_the_top_reach_the_command_line(tmp_path: Path, monkeypatch):
+    """The CLI used to ignore MIN_NOTE, MAX_OVERLAP, TRUE_PEAK, WRITE_SFZ and others."""
+    source = Path(ps.__file__).read_text("utf-8")
+    constants = dict(re.findall(r"^    (\w+): .* = ([A-Z_]+)$", source, flags=re.M))
+    assert set(constants) == {f.name for f in fields(ps.Settings)} - {"dry_run"}
+    values = {**asdict(CUSTOM), "min_note": "C-1", "max_note": "F#4"}  # CUSTOM's, as names
+    for name, constant in constants.items():
+        source, count = re.subn(rf"^{constant} = (\"[^\"]*\"|\S+)",
+                                f"{constant} = {values[name]!r}", source, flags=re.M)
+        assert count == 1, constant
+    path = tmp_path / "edited_splitter.py"
+    path.write_text(source, "utf-8")
+    spec = importlib.util.spec_from_file_location("edited_splitter", path)
+    edited = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, edited)
+    spec.loader.exec_module(edited)
+
+    expected = asdict(CUSTOM)
+    assert asdict(edited.Settings()) == expected
+    s, warnings = cli_settings("--dry-run", module=edited)
+    assert asdict(s) == {**expected, "dry_run": True} and warnings == []
+
+
+@pytest.fixture
+def two_clips(tmp_path: Path, monkeypatch):
+    """A folder with a good clip, a file that isn't audio, and another good clip."""
+    folder = tmp_path / "in"
+    folder.mkdir()
+    for name in ("a.wav", "c.wav"):
+        sf.write(str(folder / name), sine(261.63), 44100)
+    (folder / "b.wav").write_text("not audio")
+    (folder / "readme.txt").write_text("ignored")
+    monkeypatch.setattr(ps, "detect_notes", lambda *_: [(0.0, 0.4, 60, 0.9, [])])
+    monkeypatch.setattr(ps.shutil, "which", lambda _name: None)  # no ffmpeg to try b.wav with
+    return folder
+
+
+def test_cli_batch(two_clips: Path, tmp_path: Path, capsys):
+    out = tmp_path / "out"
+    assert ps.main([str(two_clips), "-o", str(out), "--raw", "--json"]) == 1
+    captured = capsys.readouterr()
+    result = json.loads(captured.out)
+    assert "[3/3] c.wav" in captured.err and "2 of 3 file(s) processed, 1 failed" in captured.err
+    assert (result["succeeded"], result["failed"], result["warnings"]) == (2, 1, [])
+    assert result["schema_version"] == ps.SCHEMA_VERSION
+    good, bad, last = result["results"]
+    assert bad == {"input_file": str(two_clips / "b.wav"), "error": bad["error"]}
+    for summary, stem in ((good, "a"), (last, "c")):
+        assert summary["output_dir"] == str(out / f"{stem}_slices")
+        assert (out / f"{stem}_slices" / "060_C3_001.wav").is_file()
+        assert summary["settings"] == result["settings"]
+
+    # Files may come before and after options. Without --json, progress is on stdout.
+    a, c = str(two_clips / "a.wav"), str(two_clips / "c.wav")
+    assert ps.main([a, "-o", str(out), "--raw", c]) == 0
+    captured = capsys.readouterr()
+    assert "Done: 2 of 2 file(s) processed\n" in captured.out and captured.err == ""
+    assert (out / "a_slices_2").is_dir() and (out / "c_slices_2").is_dir()
+
+    # The batch result doubles as a preset.
+    saved = tmp_path / "result.json"
+    saved.write_text(json.dumps(result))
+    assert cli_settings("--preset", saved, "--dry-run")[0] == replace(
+        ps.Settings(**result["settings"]), dry_run=True)
+
+
+def test_cli_json_shape_depends_on_the_arguments(two_clips: Path, tmp_path: Path, capsys):
+    (two_clips / "b.wav").unlink()
+    (two_clips / "c.wav").unlink()
+    common = ["-o", str(tmp_path / "out"), "--raw", "--dry-run", "--json"]
+    assert ps.main([str(two_clips / "a.wav"), *common]) == 0
+    single = json.loads(capsys.readouterr().out)
+    assert "results" not in single and single["notes_kept"] == 1
+    assert ps.main([str(two_clips), *common]) == 0  # a folder that happens to hold one file
+    batch = json.loads(capsys.readouterr().out)
+    assert batch["results"] == [single]
+
+
+def test_cli_batch_interrupted(two_clips: Path, tmp_path: Path, monkeypatch, capsys):
+    process = ps.process
+
+    def interrupt_on_c(path, *args, **kwargs):
+        if path.name == "c.wav":
+            raise KeyboardInterrupt
+        return process(path, *args, **kwargs)
+
+    monkeypatch.setattr(ps, "process", interrupt_on_c)
+    assert ps.main([str(two_clips), "-o", str(tmp_path / "out"), "--raw", "--json"]) == 130
+    result = json.loads(capsys.readouterr().out)
+    assert result["error"] == "Interrupted"
+    assert (result["succeeded"], result["failed"], len(result["results"])) == (1, 1, 2)
+
+
+def test_cli_input_errors_come_before_any_work(two_clips: Path, tmp_path: Path, monkeypatch,
+                                               capsys):
+    monkeypatch.setattr(ps, "process", lambda *_a, **_k: pytest.fail("must not run"))
+    (tmp_path / "empty").mkdir()
+    for path, message in ((tmp_path / "missing.wav", "input file not found"),
+                          (tmp_path / "empty", "no audio files in")):
+        with pytest.raises(SystemExit) as exc:
+            ps.main([str(two_clips / "a.wav"), str(path), "--json"])
+        assert exc.value.code == 2
+        assert message in json.loads(capsys.readouterr().out)["error"]
+
+
+def test_cli_accepts_names_starting_with_a_dash(two_clips: Path, tmp_path: Path, monkeypatch,
+                                                capsys):
+    (two_clips / "a.wav").rename(two_clips / "-a.wav")
+    monkeypatch.chdir(two_clips)
+    assert ps.main(["-o", str(tmp_path / "out"), "--raw", "--json", "--", "-a.wav"]) == 0
+    assert json.loads(capsys.readouterr().out)["input_file"] == "-a.wav"
+
+
+def test_main_opens_the_gui_with_inputs_and_preset(make_gui, monkeypatch, tmp_path: Path):
+    opened = []
+    monkeypatch.setattr(ps, "run_gui", lambda *args: opened.append(args) or 0)
+    preset = tmp_path / "p.json"
+    assert ps.main(["--preset", str(preset)]) == 0
+    assert ps.main(["a.wav", "b.wav", "--gui"]) == 0
+    assert opened == [([], preset), ([Path("a.wav"), Path("b.wav")], None)]
+
+    gui = make_gui()
+    preset.write_text(json.dumps({"tail_ms": 9, "tail_sm": 1}))
+    gui.load_preset(preset)
+    assert gui.settings_from_form() == ps.Settings(tail_ms=9.0) and not gui.errors
+    assert any("tail_sm" in item[1] for item in gui.queue.queue)
+
+
+@pytest.fixture
+def fake_basic_pitch(monkeypatch):
+    """Stand-in for basic-pitch that records its calls (it isn't installed in CI)."""
+    calls = {"models": 0, "predict": [], "windows": []}
+
+    class Model:
+        def __init__(self, _path):
+            calls["models"] += 1
+
+        def predict(self, window):
+            calls["windows"].append(window)
+
+    def predict(path, model, **options):
+        assert isinstance(model, Model)
+        calls["predict"].append((Path(path).name, options))
+        for window in range(3):
+            model.predict(window)
+        return {}, None, [(0.0, 0.4, 60, 0.9, [0, 1])]
+
+    package, inference = types.ModuleType("basic_pitch"), types.ModuleType("inference")
+    package.ICASSP_2022_MODEL_PATH = "model"
+    inference.Model, inference.predict = Model, predict
+    monkeypatch.setitem(sys.modules, "basic_pitch", package)
+    monkeypatch.setitem(sys.modules, "basic_pitch.inference", inference)
+    monkeypatch.setattr(ps, "_DETECTIONS", {})
+    ps._detector_model.cache_clear()
+    yield calls
+    ps._detector_model.cache_clear()
+
+
+def test_detect_notes_passes_the_settings_on(fake_basic_pitch, tmp_path: Path):
+    clip = tmp_path / "clip.wav"
+    sf.write(str(clip), sine(261.63), 44100)
+
+    def options(**settings):
+        ps.detect_notes(clip, ps.Settings(**settings))
+        return fake_basic_pitch["predict"][-1][1]
+
+    # By default, basic-pitch gets its own defaults, so results stay what they were.
+    assert options() == {"onset_threshold": 0.5, "frame_threshold": 0.3}
+    assert options(min_duration_s=0.128) == options()
+    changed = options(onset_threshold=0.6, frame_threshold=0.2, min_duration_s=0.05)
+    length_ms = changed.pop("minimum_note_length")
+    assert changed == {"onset_threshold": 0.6, "frame_threshold": 0.2}
+    # basic-pitch keeps notes longer than this many frames: here 4 or more, 46 ms
+    assert round(length_ms / 1000 * 22050 / 256, 6) == 3
+    assert round(options(min_duration_s=0.0)["minimum_note_length"] * 22.05 / 256, 6) == 2
+
+
+def test_detect_notes_loads_the_model_once_and_remembers_results(
+        fake_basic_pitch, tmp_path: Path, monkeypatch):
+    clip, copy, other = (tmp_path / name for name in ("clip.wav", "copy.wav", "other.wav"))
+    for path, freq in ((clip, 440), (copy, 440), (other, 220)):
+        sf.write(str(path), sine(freq), 44100)
+    s = ps.Settings()
+    first = ps.detect_notes(clip, s)
+    # Filters don't matter to the detector, and neither does the file's name.
+    assert ps.detect_notes(copy, replace(s, min_confidence=0.9, tail_ms=50.0)) == first
+    assert len(fake_basic_pitch["predict"]) == 1
+    ps.detect_notes(other, s)
+    ps.detect_notes(clip, replace(s, onset_threshold=0.4))
+    names = [name for name, _options in fake_basic_pitch["predict"]]
+    assert names == ["clip.wav", "other.wav", "clip.wav"]
+    assert fake_basic_pitch["models"] == 1
+
+    monkeypatch.setattr(ps, "MAX_CACHED_DETECTIONS", 2)
+    ps.detect_notes(other, replace(s, onset_threshold=0.4))
+    assert len(ps._DETECTIONS) == 2
+
+
+def test_progress_and_cancelling(fake_basic_pitch, tmp_path: Path, monkeypatch):
+    clip = tmp_path / "clip.wav"
+    sf.write(str(clip), sine(261.63, duration_s=4.0), 44100)
+    out = tmp_path / "out"
+    s = ps.Settings(normalize_lufs=None, compress=False, pitch_correct=False)
+
+    seen = []
+    ps.process(clip, out, s, log=lambda _m: None, progress=seen.append)
+    assert seen == sorted(seen) and seen[0] == 0 and 0.3 < seen[-1] < 1
+    assert len(seen) == 4  # three detector windows and one slice
+    assert fake_basic_pitch["windows"] == [0, 1, 2]
+
+    # Whenever the callback raises, the run stops and leaves nothing behind.
+    for last in range(1, 5):
+        ps._DETECTIONS.clear()
+        calls = itertools.count(1)
+
+        def cancel(_fraction):
+            if next(calls) == last:
+                raise ps.Cancelled
+
+        with pytest.raises(ps.Cancelled):
+            ps.process(clip, tmp_path / "cancelled", s, log=lambda _m: None, progress=cancel)
+        assert list((tmp_path / "cancelled").glob("*")) == []
+    # A cancelled detection isn't remembered as a result.
+    ps._DETECTIONS.clear()
+    with pytest.raises(ps.Cancelled):
+        ps.detect_notes(clip, s, lambda _f: (_ for _ in ()).throw(ps.Cancelled()))
+    assert not ps._DETECTIONS
+
+
+def test_dry_run_lists_the_slices(tmp_path: Path, monkeypatch):
+    clip = tmp_path / "clip.wav"
+    sf.write(str(clip), np.tile(sine(261.63, duration_s=1.0, channels=1), (70, 1)), 44100)
+    monkeypatch.setattr(ps, "detect_notes", lambda *_: [
+        (1.0, 1.5, 60, 0.8, []), (59.999, 61.0, 60, 0.9, []), (62.0, 63.0, 64, 0.5, [])])
+    log: list[str] = []
+    ps.process(clip, tmp_path / "out", ps.Settings(dry_run=True, pre_roll_ms=0), log=log.append)
+    lines = [line for line in log if line.startswith("  [")]
+    assert lines == [
+        "  [  1/2] 060_C3_001.wav     1:00.00   1.01 s  conf 0.90  overlap   0%  take 1/2",
+        "  [  2/2] 064_E3_002.wav     1:02.00   1.00 s  conf 0.50  overlap   0%  take 1/1"]
+
+
+def plucks(notes, sr: int = 44100, duration_s: float = 3.0) -> np.ndarray:
+    """Quiet noise plus decaying tones, given as (start in seconds, frequency)."""
+    t = np.arange(int(sr * duration_s)) / sr
+    mix = 1e-4 * np.random.default_rng(0).standard_normal(t.size)
+    for start, freq in notes:
+        since = np.maximum(t - start, 0)
+        mix += 0.2 * np.exp(-4 * since) * sum(
+            np.sin(2 * np.pi * freq * k * since) / k for k in (1, 2, 3))
+    return mix.astype(np.float32)[:, np.newaxis]
+
+
+@pytest.mark.parametrize("sr", [8000, 44100, 96000])
+def test_find_attacks(sr):
+    notes = [(0.0, 262), (0.5, 262), (1.0, 330), (1.5, 65), (2.0, 1047), (2.35, 392)]
+    audio = plucks(notes, sr)
+    for late in (-0.03, 0.01, 0.05):  # how far off the detector is
+        found = ps.find_attacks(audio, sr, [start + late for start, _freq in notes])
+        assert found == pytest.approx([start for start, _freq in notes], abs=0.0005)
+
+    # No attack to find: move 15 ms earlier, but not to before the recording.
+    t = np.arange(2 * sr) / sr
+    tone = np.sin(2 * np.pi * 262 * t)
+    for sound in (tone * 0.3, tone * t / 4, tone * 0):  # steady, swelling, silent
+        audio = sound.astype(np.float32)[:, np.newaxis]
+        assert ps.find_attacks(audio, sr, [0.5, 1.0]) == pytest.approx([0.485, 0.985])
+    for frames in (0, 1, 100, sr):
+        assert ps.find_attacks(audio[:frames], sr, [0.01, 1.0]) == pytest.approx([0, 0.985])
+
+
+def test_snap_edges(tmp_path: Path, monkeypatch):
+    clip = tmp_path / "clip.wav"
+    sf.write(str(clip), plucks([(0.5, 262), (1.0, 330), (1.1, 392), (2.0, 262)]), 44100)
+    monkeypatch.setattr(ps, "detect_notes", lambda *_: [
+        (0.52, 1.04, 60, 0.9, []),   # 20 ms late, and runs into the next note
+        (1.03, 1.6, 64, 0.9, []),    # the note 0.1 s in is too early to end this one at
+        (1.12, 1.7, 67, 0.9, []),
+        (1.8, 2.3, 71, 0.2, []),     # below the minimum confidence: neither kept nor avoided
+        (2.02, 2.5, 60, 0.9, [])])
+
+    def edges(**settings):
+        summary = ps.process(clip, tmp_path, ps.Settings(
+            dry_run=True, takes_per_pitch=0, **settings), log=lambda _m: None)
+        return np.array(sorted((e["start_time_s"], e["end_time_s"]) for e in summary["slices"]))
+
+    assert edges() == pytest.approx(np.array(
+        [(0.515, 1.045), (1.025, 1.605), (1.115, 1.705), (2.015, 2.505)]), abs=0.0001)
+    assert edges(snap_edges=True) == pytest.approx(np.array(
+        [(0.495, 0.996), (0.995, 1.605), (1.095, 1.705), (1.995, 2.505)]), abs=0.001)
+    # Padding still applies before the attack, and never brings the next one back.
+    assert edges(snap_edges=True, pre_roll_ms=20, tail_ms=30)[0] == pytest.approx(
+        (0.48, 0.996), abs=0.001)
+    # A slice keeps its minimum duration, even if that takes in the next attack.
+    assert edges(snap_edges=True, min_duration_s=0.51)[0] == pytest.approx(
+        (0.495, 1.045), abs=0.001)
+
+    # The same pitch twice, 30 cents sharp, each time reported in two parts: the first is
+    # one held note, the second is played again halfway.
+    hz = 440 * 2 ** ((60 - 69 + 0.30) / 12)
+    sf.write(str(clip), plucks([(0.5, hz), (1.5, hz), (1.9, hz), (0.9, 392)]), 44100)
+    monkeypatch.setattr(ps, "detect_notes", lambda *_: [
+        (0.51, 0.91, 60, 0.6, []), (0.91, 1.4, 60, 0.9, []),
+        (1.51, 1.91, 60, 0.9, []), (1.91, 2.4, 60, 0.9, [])])
+    assert len(edges()) == 4
+    assert edges(snap_edges=True) == pytest.approx(np.array(
+        [(0.495, 1.405), (1.495, 1.896), (1.895, 2.405)]), abs=0.001)
+    assert len(edges(snap_edges=True, merge_gap_ms=0)) == 2  # merges them regardless
+    for sr in (8000, 44100):  # near the ends, and pitches the sample rate can't hold
+        for start in (0.0, 2.99, 3.0, 4.0):
+            for pitch in (0, 60, 127):
+                assert ps.is_played_again(plucks([], sr), sr, pitch, start) in (True, False)
+
+    assert cli_settings("--dry-run", "--snap-edges")[0].snap_edges is True
+    assert cli_settings("--dry-run", "--raw")[0].snap_edges is False
+    assert cli_settings("--dry-run", "--raw", "--snap-edges")[0].snap_edges is True
+
+
+def notes_of(*pitches):
+    return [(i * 0.5, i * 0.5 + 0.5, pitch, 0.8, None) for i, pitch in enumerate(pitches)]
+
+
+def test_estimate_key():
+    major_scale = [0, 2, 4, 5, 7, 9, 11, 12]
+    for tonic, name in ((60, "C major"), (66, "F# major"), (58, "Bb major")):
+        keys, clear = ps.estimate_key(notes_of(*(tonic + step for step in major_scale)))
+        assert keys[0] == name and clear
+    # i iv V i in F# minor, with the raised seventh
+    chords = (54, 57, 61), (59, 62, 66), (61, 65, 68), (54, 57, 61, 66)
+    keys, clear = ps.estimate_key(notes_of(*(p for chord in chords for p in chord)))
+    assert keys[0] == "F# minor" and clear
+
+    keys, clear = ps.estimate_key(notes_of(60, 64, 67))  # one chord isn't a key
+    assert keys[0] == "C major" and not clear
+    assert not ps.estimate_key(notes_of(60, 61, 62, 63, 66, 67, 68, 69))[1]
+    for nothing_to_go_on in ([], notes_of(*range(60, 72)), [(1.0, 1.0, 60, 0.9, None)] * 9):
+        assert ps.estimate_key(nothing_to_go_on) == ([], False)
+
+
+@pytest.mark.parametrize("sr", [8000, 44100])
+def test_apply_gate(sr):
+    """A low note that decays into noise, after 0.2 s of noise alone."""
+    t = np.arange(int(1.5 * sr)) / sr
+    since = np.maximum(t - 0.2, 0)
+    note = 0.5 * np.exp(-7 * since) * np.sin(2 * np.pi * 30 * since)
+    x = np.stack([note, note / 2], axis=1)
+    x = (x + 2e-4 * np.random.default_rng(0).standard_normal(x.shape)).astype(np.float32)
+    loud = np.flatnonzero(np.abs(x).max(axis=1) >= 10 ** (-50 / 20))
+    first, last = loud[0], loud[-1]
+
+    info: dict = {}
+    out = ps.apply_gate(x, sr, -50.0, info)
+    assert out.shape == x.shape and out.dtype == np.float32
+    # Untouched from the first loud moment to the last, however low the note
+    assert np.array_equal(out[first:last + 1], x[first:last + 1])
+    assert not out[:first - int(0.025 * sr)].any() and not out[last + int(0.075 * sr):].any()
+    assert info["gated_ms"] == pytest.approx(1500 - (last - first) / sr * 1000 - 72, abs=5)
+    # No clicks: opening or closing takes about 20 ms.
+    audible = np.abs(x[:, 0]) > 1e-5
+    gain = out[audible, 0] / x[audible, 0]
+    assert np.abs(np.diff(gain)).max() < 0.25 / (0.001 * sr)
+
+    assert ps.apply_gate(x[first:last], sr, -50.0, info) is not None and info["gated_ms"] == 0
+    assert not ps.apply_gate(x, sr, 0.0, info).any()
+
+
+def test_gate_and_key_in_a_run(tmp_path: Path, monkeypatch):
+    sr = 44100
+    clip = tmp_path / "clip.wav"
+    scale = [60, 62, 64, 65, 67, 69, 71, 72]
+    audio = np.concatenate([np.concatenate([
+        sine(440 * 2 ** ((pitch - 69) / 12), duration_s=0.3, amp=0.002 if pitch == 65 else 0.3),
+        sine(1000, duration_s=0.2, amp=0.001)]) for pitch in scale])
+    sf.write(str(clip), audio, sr, subtype="PCM_24")
+    monkeypatch.setattr(ps, "detect_notes", lambda *_: notes_of(*scale))
+
+    def run(**settings):
+        log: list[str] = []
+        s = ps.Settings(compress=False, pitch_correct=False, normalize_lufs=None,
+                        pre_roll_ms=0, tail_ms=0, fade_in_ms=0, fade_out_ms=0, **settings)
+        return ps.process(clip, tmp_path / "out", s, log=log.append), "\n".join(log)
+
+    summary, log = run()
+    assert "Key:           C major (estimate)" in log and "Noise gate" not in log
+    assert summary["estimated_key"] == "C major" and summary["notes_kept"] == 8
+    assert "gated_ms" not in summary["slices"][0]
+    # Notes outside the range still count towards the key.
+    assert run(max_note=64)[0]["estimated_key"] == "C major"
+    summary, log = run(min_confidence=0.9)
+    assert summary["estimated_key"] is None and "Key:" not in log
+
+    summary, log = run(gate_threshold_db=-40.0)
+    assert ("Noise gate:    -40 dBFS (the recording's quietest parts reach about -60); "
+            "1 note(s) dropped as too quiet") in log
+    assert (summary["notes_passed_filters"], summary["notes_kept"]) == (7, 7)
+    assert 65 not in [entry["midi_note"] for entry in summary["slices"]]
+    first = summary["slices"][0]
+    assert first["gated_ms"] == pytest.approx(200 - 61, abs=3)
+    written, _sr = sf.read(str(Path(summary["output_dir"]) / first["filename"]), always_2d=True)
+    assert np.allclose(written[:int(0.29 * sr)], audio[:int(0.29 * sr)], atol=1e-6)
+    assert not written[int(0.38 * sr):].any()
+
+    preview, _log = run(gate_threshold_db=-40.0, dry_run=True)
+    assert preview["notes_kept"] == 7
+    assert cli_settings("--dry-run", "--gate-threshold-db", "-48")[0].gate_threshold_db == -48
+
+
+@pytest.fixture
+def working_gui(make_gui, monkeypatch, tmp_path: Path):
+    """A GUI set up to process one.wav and two.wav. Detection of two.wav waits
+    for gui.release, so a test can act while the run is in progress."""
+    for name in ("one.wav", "two.wav"):
+        sf.write(str(tmp_path / name), sine(261.63), 44100)
+    gui = make_gui()
+    gui.v_inputs.set(str(tmp_path))
+    for toggle in (gui.v_norm, gui.v_comp, gui.v_pitch):
+        toggle.set(False)
+    gui.waiting, gui.release = threading.Event(), threading.Event()
+
+    def detect(path, _settings, progress):
+        progress(0.5)
+        if path.name == "two.wav":
+            gui.waiting.set()
+            assert gui.release.wait(20)
+            progress(0.6)
+        return [(0.0, 0.3, 60, 0.9, []), (0.3, 0.5, 64, 0.9, [])]
+
+    monkeypatch.setattr(ps, "detect_notes", detect)
+    return gui
+
+
+def test_gui_preview_then_run(working_gui, tmp_path: Path):
+    gui = working_gui
+    gui.release.set()
+    gui.preview_btn.invoke()
+    assert gui.running and gui.run_btn.instate(["disabled"])
+    pump(gui, until=lambda: not gui.running)
+    assert gui.v_status.get() == "Preview: a run would write 4 slice(s) from 2 file(s)"
+    log = gui.log_box.get("1.0", "end")
+    assert log.count("064_E3_002.wav") == 2 and "conf 0.90" in log
+    assert not list(tmp_path.glob("*_slices")) and gui.open_btn.instate(["disabled"])
+
+    gui.run_btn.invoke()
+    pump(gui, until=lambda: not gui.running)
+    assert gui.v_status.get() == "Done: 2 folder(s) written"
+    assert gui.progress["value"] == 1 and gui.stop_btn.instate(["disabled"])
+    folders = [str(tmp_path / f"{stem}_slices") for stem in ("one", "two")]
+    assert gui.outputs == folders and gui.open_btn.instate(["!disabled"])
+    gui.preview()  # keeps the last run's folders within reach
+    pump(gui, until=lambda: not gui.running)
+    assert gui.outputs == folders and gui.open_btn.instate(["!disabled"])
+
+
+def test_gui_stop_keeps_finished_files(working_gui, tmp_path: Path):
+    gui = working_gui
+    gui.run()
+    # File 1 of 2 is done and file 2 is halfway through detection, 40% of its work.
+    pump(gui, until=lambda: gui.progress["value"] == pytest.approx((1 + 0.5 * 0.4) / 2))
+    gui.stop_btn.invoke()
+    assert gui.v_status.get() == "Stopping…" and gui.stop_btn.instate(["disabled"])
+    gui.release.set()
+    pump(gui, until=lambda: not gui.running)
+    assert gui.v_status.get() == "Stopped: 1 folder(s) written"
+    assert [p.name for p in tmp_path.glob("*_slices")] == ["one_slices"]
+    assert gui.run_btn.instate(["!disabled"]) and gui.progress["value"] == 0
+
+    gui.run()  # and it can run again
+    pump(gui, until=lambda: not gui.running)
+    assert gui.v_status.get() == "Done: 2 folder(s) written"
+
+
+def test_gui_asks_before_closing_during_a_run(working_gui, monkeypatch, tmp_path: Path):
+    gui = working_gui
+    answers = [False, True]
+    monkeypatch.setattr(gui.messagebox, "askokcancel", lambda *_a, **_k: answers.pop(0))
+    destroyed = []
+    destroy = gui.root.destroy
+    monkeypatch.setattr(gui.root, "destroy", lambda: destroyed.append(1))
+    gui.run()
+    pump(gui, until=gui.waiting.is_set)
+    gui.close()
+    assert not gui.stopping.is_set()
+    gui.close()
+    assert gui.stopping.is_set() and not destroyed  # the worker still has to clean up
+    gui.release.set()
+    pump(gui, until=lambda: destroyed)
+    assert [p.name for p in tmp_path.glob("*_slices")] == ["one_slices"]
+    gui.close()  # nothing running: closes without asking
+    assert len(destroyed) == 2 and not answers
+    monkeypatch.setattr(gui.root, "destroy", destroy)
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs ffmpeg")
+def test_ffmpeg_reads_other_formats(tmp_path: Path, monkeypatch):
+    clip = tmp_path / "clip.wav"
+    sf.write(str(clip), sine(261.63, sr=22050, duration_s=1.0), 22050)
+    subprocess.run(["ffmpeg", "-v", "error", "-i", str(clip), str(tmp_path / "clip.m4a")],
+                   check=True)
+    analysed = []
+
+    def detect(path, *_):
+        analysed.append(sf.info(str(path)))
+        return [(0.2, 0.8, 60, 0.9, [])]
+
+    monkeypatch.setattr(ps, "detect_notes", detect)
+    s = ps.Settings(normalize_lufs=None, compress=False, pitch_correct=False)
+    summary = ps.process(tmp_path / "clip.m4a", tmp_path / "out", s)
+    assert summary["decoder"] == "ffmpeg"
+    assert (summary["sample_rate"], summary["channels"]) == (22050, 2)
+    assert analysed[0].samplerate == 22050  # the detector reads the decoded copy
+    written, _sr = sf.read(str(Path(summary["output_dir"]) / "060_C3_001.wav"))
+    assert ps.peak_of(written) == pytest.approx(0.5, abs=0.05)
+
+
+@pytest.mark.skipif(not all(map(importlib.util.find_spec, ("basic_pitch", "librosa")))
+                    or shutil.which("rubberband") is None,
+                    reason="needs basic-pitch, librosa and the Rubber Band CLI")
+def test_with_the_real_tools(tmp_path: Path, capsys):
+    """Everything together, on a D major scale played 30 cents sharp."""
+    scale = [50, 52, 54, 55, 57, 59, 61, 62]
+    starts = [0.3 + 0.6 * i for i in range(len(scale))]
+    clip = tmp_path / "scale.wav"
+    sf.write(str(clip), plucks([(start, 440 * 2 ** ((pitch - 69 + 0.30) / 12))
+                                for start, pitch in zip(starts, scale)], duration_s=5.5), 44100)
+
+    assert ps.main([str(clip), "-o", str(tmp_path / "out"), "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    slices = {entry["midi_note"]: entry for entry in result["slices"]}
+    assert set(scale) <= set(slices) and result["estimated_key"] == "D major"
+    assert not result["warnings"]
+    for start, pitch in zip(starts, scale):
+        assert slices[pitch]["start_time_s"] == pytest.approx(start, abs=0.05)
+        assert slices[pitch]["pitch_offset_cents"] == pytest.approx(30, abs=5)
+        audio, sr = sf.read(str(Path(result["output_dir"]) / slices[pitch]["filename"]),
+                            dtype="float32", always_2d=True)
+        assert abs(ps.estimate_offset_cents(audio, sr, pitch)) < 5  # corrected
+        assert ps.measure_lufs(audio, sr) == pytest.approx(-18, abs=1)
+
+    assert ps.main([str(clip), "--json", "--dry-run", "--snap-edges", "--pre-roll-ms", "0"]) == 0
+    slices = {entry["midi_note"]: entry
+              for entry in json.loads(capsys.readouterr().out)["slices"]}
+    assert [slices[pitch]["start_time_s"] for pitch in scale] == pytest.approx(starts, abs=0.002)

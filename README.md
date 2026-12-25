@@ -32,9 +32,10 @@ Getting Python 3.11:
 - **Windows:** the python.org 3.11.9 installer.
 - **Linux:** your distribution's `python3.11` and `python3.11-venv` packages.
 
-`numpy<2` and `setuptools<81` keep basic-pitch's TensorFlow 2.14 and its
-`resampy` dependency working. On macOS with Python 3.11, basic-pitch runs its
-model with Apple's CoreML instead of TensorFlow. `pyloudnorm` is used for loudness
+`numpy<2` and `setuptools<81` keep basic-pitch's TensorFlow 2.15 and its
+`resampy` dependency working. On macOS, basic-pitch runs its model with Apple's
+CoreML instead of TensorFlow, and with Python 3.10 it uses TensorFlow Lite
+(Linux) or ONNX Runtime (Windows). `pyloudnorm` is used for loudness
 normalization, and `librosa` is used for pitch-correction detuning analysis.
 
 Optional system tools:
@@ -61,13 +62,14 @@ Opens a window (needs a display and tkinter):
 - **Files:** choose one or more audio files, or a folder (its audio files are
   processed, not subfolders). Leave **Output** blank to save next to each
   input, or choose a folder. Each input gets its own `<name>_slices` folder.
-- **Detection & Slicing** tab: minimum duration (ms) and confidence, optional
-  note range (MIDI numbers or names like `C1`, `F#4`), overlap filter and
-  merge gap, padding, fades and fade curve, takes per pitch (0 = all, 1 = best
-  only, 2+ = round robins/layers) and the ranking metric.
-- **Processing** tab: loudness normalization (LUFS target, maximum gain),
-  compression (threshold, ratio, attack, release, makeup gain), Rubber Band
-  pitch correction after slicing (each slice) or before slicing (whole
+- **Detection & Slicing** tab: detector thresholds, minimum duration (ms) and
+  confidence, optional note range (MIDI numbers or names like `C1`, `F#4`),
+  overlap filter and merge gap, padding, fades and fade curve, snapping slice
+  edges to note attacks, takes per pitch (0 = all, 1 = best only, 2+ = round
+  robins/layers) and the ranking metric.
+- **Processing** tab: noise gate, loudness normalization (LUFS target, maximum
+  gain), compression (threshold, ratio, attack, release, makeup gain), Rubber
+  Band pitch correction after slicing (each slice) or before slicing (whole
   recording) with its tolerance and bend limit, peak ceiling and true peak.
   A step's options are greyed out while it's off, and a step whose tool isn't
   installed can't be switched on.
@@ -77,10 +79,16 @@ Opens a window (needs a display and tkinter):
 - **Load preset… / Save preset… / Reset defaults:** presets are JSON files
   holding every setting (not the input and output paths). When one is loaded,
   unknown keys are ignored, missing ones use the defaults, and steps whose tool
-  isn't installed are switched off with a warning in the log.
-- **Run** processes in the background, so the window stays responsive. The log
-  shows progress, detected pitches and any ffmpeg or Rubber Band warnings.
-  **Open output folder** opens the result when it's done.
+  isn't installed are switched off with a warning in the log. The command line
+  reads the same files with `--preset`.
+- **Preview** lists the slices a run would write (position, length, confidence,
+  overlap and rank) without writing anything. Detection results are remembered
+  while the window is open, so trying other filters takes no time.
+- **Run** processes in the background, so the window stays responsive. A bar and
+  the log show progress, detected pitches and any ffmpeg or Rubber Band
+  warnings. **Stop** ends the run after the current step: files that are done
+  keep their slices, and the unfinished one leaves nothing behind. **Open output
+  folder** opens the result when it's done.
 
 The GUI starts from the defaults at the top of the script. Fields marked
 "blank = ..." are optional.
@@ -88,29 +96,60 @@ The GUI starts from the defaults at the top of the script. Fields marked
 ## Command-line mode (no display needed; for scripts and AI agents)
 
 ```bash
-python pitch_splitter.py INPUT -o OUTPUT_PARENT_DIR [options]
+python pitch_splitter.py INPUT... -o OUTPUT_PARENT_DIR [options]
 python pitch_splitter.py song.mp3 -o ./out --min-confidence 0.2 --tail-ms 30
 python pitch_splitter.py keys.m4a -o ./out --takes-per-pitch 3 --no-pitch-correct
 python pitch_splitter.py song.wav -o ./out --raw   # every take, no processing
+python pitch_splitter.py ./recordings -o ./out --preset my-preset.json
 python pitch_splitter.py song.wav -o ./out --json > result.json
 ```
+
+`INPUT` can be several files and folders (a folder's audio files are processed,
+not its subfolders). They all use the same options, and one that fails doesn't
+stop the others.
+
+`--preset FILE` starts from the settings in a preset saved by the GUI, or in a
+saved `--json` result. The defaults (the constants at the top of the script) are
+overridden by the preset, then by `--raw`, then by any other flag. With `--gui`,
+or without an `INPUT`, the preset is loaded into the window instead.
 
 ### Detection and slicing
 
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `-o`, `--output-dir` | current directory | Parent folder for the new slices folder (created if missing) |
-| `--min-duration` | 0.15 | Drop notes shorter than this many seconds |
-| `--min-confidence` | 0.3 | Drop notes below this amplitude/confidence (0–1) |
+| `--preset` | none | Preset or saved `--json` result to take the settings from |
+| `--onset-threshold` | 0.5 | How sure basic-pitch must be that a note starts (0.05–0.95). Lower splits notes more (try it when repeated notes come out as one), higher merges them. |
+| `--frame-threshold` | 0.3 | How sure basic-pitch must be that a note is sounding (0.05–0.95). Lower finds more and longer notes, but well below 0.2 it finds mostly noise. |
+| `--min-duration` | 0.15 | Drop notes shorter than this many seconds. Notes under about 0.035 s are never found. |
+| `--min-confidence` | 0.3 | Drop notes below this amplitude/confidence (0–1). To get notes below 0.3, also lower `--frame-threshold`. |
 | `--min-note` / `--max-note` | none | Drop notes outside this MIDI number or note name (e.g. `C1`, `96`). Octaves follow `--note-naming`. |
 | `--max-overlap` | none | Drop notes overlapped by other detected notes more than this fraction (0–1) |
 | `--merge-gap-ms` | none | Merge overlapping or closely spaced detections of the same pitch (ms) |
+| `--snap-edges` / `--no-snap-edges` | off | Start each slice where its attack becomes audible, end it before the next note's attack, and rejoin split notes (see below) |
 | `--pre-roll-ms` | 5 | Padding before each note onset |
 | `--tail-ms` | 5 | Padding after each note end |
 | `--fade-in-ms` | 2 (5 with `--raw`) | Fade-in length to prevent clicks while preserving transients |
 | `--fade-out-ms` | 10 (5 with `--raw`) | Fade-out length to smooth note endings |
 | `--fade-ms` | | Set both fade-in and fade-out to the same length |
 | `--fade-curve` | `cosine` (`linear` with `--raw`) | `cosine` or `linear` fade shape |
+
+basic-pitch's note times are rough: a start is often 10–30 ms late, an end can
+come after the next note has begun, and a held note is sometimes split in two.
+Slices then miss their attack, end with a click of the next note, or start in
+the middle of a note. `--snap-edges` corrects the times from the audio itself:
+
+- A slice starts where its attack begins, which is searched for from 60 ms
+  before to 35 ms after the detected start. If nothing stands out, as in slow
+  swells, the start moves 15 ms earlier.
+- A slice ends before the attack of a note that starts in its last 0.25 s (and
+  in its second half).
+- Detections of the same pitch that follow on from each other become one slice,
+  unless the note gets at least 6 dB louder where they meet: then it was played
+  again.
+
+In fast strums, the strings are too close together to tell apart, so slices
+often start at the strum's first string.
 
 ### Take selection (per pitch, before any processing)
 
@@ -127,12 +166,13 @@ the metadata). `score` is a weighted mix of confidence (0.30), isolation
 
 ### Processing (on by default, conservative settings)
 
-Order: loudness normalization → compression → pitch correction → peak
-ceiling → fades.
+Order: noise gate → loudness normalization → compression → pitch correction →
+peak ceiling → fades.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `--raw` | off | Keep every take, use 5 ms linear fades, and skip normalization, compression and pitch correction: the original unprocessed output. Flags given alongside it still apply (e.g. `--raw --compress`). |
+| `--gate-threshold-db DB` | off | Noise gate: silence whatever stays below this level (dBFS), and drop notes that never reach it. |
 | `--normalize-lufs LUFS` | -18 | Normalize each slice to this integrated loudness. Slices shorter than 400 ms are measured with a shortened gating block. |
 | `--max-gain-db DB` | 24 | Cap positive normalization boost so very quiet bleed doesn't amplify noise |
 | `--no-normalize` | | Skip loudness normalization |
@@ -147,7 +187,12 @@ ceiling → fades.
 | `--pitch-tolerance-cents` | 5 | Leave slices (or, with `before`, the recording) this close to the semitone untouched |
 | `--skip-bend-cents` | off | Skip pitch correction when basic-pitch's pitch-bend range reaches this many cents (1/3-semitone bin resolution) |
 | `--peak-ceiling-db` | -1 | When any processing is on, lower slices whose peak exceeds this |
-| `--true-peak` | off | Use 4×-oversampled inter-sample peak measurement for `--peak-ceiling-db` (needs `scipy`) |
+| `--true-peak` / `--no-true-peak` | off | Use 4×-oversampled inter-sample peak measurement for `--peak-ceiling-db` (needs `scipy`) |
+
+The noise gate cleans up the noise before a note and after it has died away, not
+the noise under it. It should sit between the noise and the quietest notes: with
+a gate on, the log says how loud the recording's quietest parts are, and about
+10 dB above that is a good start. Try it with `--dry-run` or the GUI's Preview.
 
 Pitch correction measures each slice's detuning with librosa's pYIN (trimming
 brief attack/release edges when possible), using only readings within ±50 cents
@@ -160,24 +205,33 @@ from a mix, overlapping notes can make the reading less precise.
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `--note-naming` | `ableton` | `ableton`: MIDI 60 = C3. `standard`: MIDI 60 = C4. Affects file names and metadata. |
-| `--no-metadata` | | Don't write `metadata.csv` |
-| `--no-sampler-map` | | Don't write `sampler_map.json` |
-| `--no-sfz` | | Don't write the `.sfz` instrument |
+| `--metadata` / `--no-metadata` | on | Write `metadata.csv` |
+| `--sampler-map` / `--no-sampler-map` | on | Write `sampler_map.json` |
+| `--sfz` / `--no-sfz` | on | Write the `.sfz` instrument |
 | `--zone-mode` | `spread` | `spread`: zones fill the keys between root notes and reach 12 semitones beyond the lowest and highest. `root`: each zone is only its root key. |
 | `--export-mode` | `round-robin` | `round-robin`: multiple takes cycle (`seq_length`/`seq_position`). `velocity`: map takes softest-to-loudest across `lovel`/`hivel`. |
 | `--ampeg-release` | 0.05 | SFZ `ampeg_release` time in seconds |
-| `--dry-run` | off | Detect, filter and rank notes without processing or writing any files |
+| `--dry-run` | off | Detect, filter and rank notes, and list the slices, without processing or writing any files |
 | `--json` | off | Print one JSON object to stdout (progress goes to stderr) |
 
 The JSON has `version`, `schema_version`, `dry_run`, `output_dir`, `decoder`,
 `metadata_csv`, `sfz`, `sampler_map`, `notes_detected`, `notes_passed_filters`,
-`notes_kept`, `global_pitch_offset_cents`/`global_pitch_shift_cents` (set with
-`--pitch-correct-stage before`), `settings`, `warnings` (skipped steps, ignored flags, or
-empty-result notices) and a `slices` list. On failure (including exit code 2
-argument/tool errors) it is `{"error": "..."}`.
+`notes_kept`, `estimated_key` (such as `"F# minor"`, or null when it isn't
+clear), `global_pitch_offset_cents`/`global_pitch_shift_cents` (set with
+`--pitch-correct-stage before`), `settings`, `warnings` (skipped steps, ignored
+flags, or empty-result notices) and a `slices` list. Its entries have the
+columns of `metadata.csv`, plus `gated_ms` (how much the noise gate silenced)
+when that's on. On failure (including exit code 2 argument/tool errors) it is
+`{"error": "..."}`.
 
-Exit codes: `0` success, `1` processing error, `2` bad arguments, a missing
-tool for a requested feature, or the GUI with no display/tkinter, `130` interrupted.
+For a folder or several inputs, the JSON has `version`, `schema_version`,
+`succeeded`, `failed`, `settings`, `warnings` and `results`: a list with the
+object described above for each file, or `{"input_file": "...", "error": "..."}`
+for one that failed. If the run was interrupted, it also has an `error`.
+
+Exit codes: `0` success, `1` processing error (with several inputs: at least one
+failed), `2` bad arguments, a missing tool for a requested feature, or the GUI
+with no display/tkinter, `130` interrupted.
 
 ## Output
 
@@ -204,6 +258,10 @@ is overwritten) containing:
 - **`sampler_map.json`**: the same zones and round-robin or velocity-layer
   groups as plain JSON, for other samplers or scripts.
 
+The `.sfz` and `sampler_map.json` use at most 100 round robins (SFZ's limit) or
+127 velocity layers per note, taking the best ones. Any further takes are still
+written as WAVs. A run that fails or is interrupted removes its partial folder.
+
 With `--raw`, the WAVs are identical to the script's original output.
 
 Input formats: WAV, AIFF and FLAC (plus MP3/OGG where libsndfile supports them)
@@ -213,5 +271,6 @@ are read directly. Anything else is decoded once by ffmpeg to a temporary
 Slices come from the original mixed waveform, so notes that overlap a slice's
 time window (other chord tones, etc.) remain audible in it.
 
-Not implemented yet: batch processing of multiple files from the command line
-(the GUI can), a noise gate, and key/scale detection.
+The key in the log is an estimate from the pitches found and how long they
+sound. When two keys fit about equally well, the log names both. It assumes
+music in one major or minor key.
