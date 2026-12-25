@@ -32,9 +32,10 @@ Getting Python 3.11:
 - **Windows:** the python.org 3.11.9 installer.
 - **Linux:** your distribution's `python3.11` and `python3.11-venv` packages.
 
-`numpy<2` and `setuptools<81` keep basic-pitch's TensorFlow 2.14 and its
-`resampy` dependency working. On macOS with Python 3.11, basic-pitch runs its
-model with Apple's CoreML instead of TensorFlow. `pyloudnorm` is used for loudness
+`numpy<2` and `setuptools<81` keep basic-pitch's TensorFlow 2.15 and its
+`resampy` dependency working. On macOS, basic-pitch runs its model with Apple's
+CoreML instead of TensorFlow, and with Python 3.10 it uses TensorFlow Lite
+(Linux) or ONNX Runtime (Windows). `pyloudnorm` is used for loudness
 normalization, and `librosa` is used for pitch-correction detuning analysis.
 
 Optional system tools:
@@ -66,9 +67,9 @@ Opens a window (needs a display and tkinter):
   overlap filter and merge gap, padding, fades and fade curve, snapping slice
   edges to note attacks, takes per pitch (0 = all, 1 = best only, 2+ = round
   robins/layers) and the ranking metric.
-- **Processing** tab: noise gate, loudness normalization (LUFS target, maximum gain),
-  compression (threshold, ratio, attack, release, makeup gain), Rubber Band
-  pitch correction after slicing (each slice) or before slicing (whole
+- **Processing** tab: noise gate, loudness normalization (LUFS target, maximum
+  gain), compression (threshold, ratio, attack, release, makeup gain), Rubber
+  Band pitch correction after slicing (each slice) or before slicing (whole
   recording) with its tolerance and bend limit, peak ceiling and true peak.
   A step's options are greyed out while it's off, and a step whose tool isn't
   installed can't be switched on.
@@ -85,8 +86,8 @@ Opens a window (needs a display and tkinter):
   while the window is open, so trying other filters takes no time.
 - **Run** processes in the background, so the window stays responsive. A bar and
   the log show progress, detected pitches and any ffmpeg or Rubber Band
-  warnings. **Stop** ends the run after the current step: files that are done keep
-  their slices, and the unfinished one leaves nothing behind. **Open output
+  warnings. **Stop** ends the run after the current step: files that are done
+  keep their slices, and the unfinished one leaves nothing behind. **Open output
   folder** opens the result when it's done.
 
 The GUI starts from the defaults at the top of the script. Fields marked
@@ -133,21 +134,22 @@ or without an `INPUT`, the preset is loaded into the window instead.
 | `--fade-ms` | | Set both fade-in and fade-out to the same length |
 | `--fade-curve` | `cosine` (`linear` with `--raw`) | `cosine` or `linear` fade shape |
 
-basic-pitch's note times are rough: a start is often 10–30 ms late, an end can come
-after the next note has begun, and a held note is sometimes split in two. Slices
-then miss their attack, end with a click of the next note, or start in the middle
-of a note. `--snap-edges` corrects the times from the audio itself:
+basic-pitch's note times are rough: a start is often 10–30 ms late, an end can
+come after the next note has begun, and a held note is sometimes split in two.
+Slices then miss their attack, end with a click of the next note, or start in
+the middle of a note. `--snap-edges` corrects the times from the audio itself:
 
-- A slice starts where its attack begins, which is searched for from 60 ms before to
-  35 ms after the detected start. If nothing stands out, as in slow swells, the start
-  moves 15 ms earlier.
-- A slice ends before the attack of a note that starts in its last 0.25 s (and in
-  its second half).
+- A slice starts where its attack begins, which is searched for from 60 ms
+  before to 35 ms after the detected start. If nothing stands out, as in slow
+  swells, the start moves 15 ms earlier.
+- A slice ends before the attack of a note that starts in its last 0.25 s (and
+  in its second half).
 - Detections of the same pitch that follow on from each other become one slice,
-  unless the note gets at least 6 dB louder where they meet: then it was played again.
+  unless the note gets at least 6 dB louder where they meet: then it was played
+  again.
 
-In fast strums, the strings are too close together to tell apart, so slices often
-start at the strum's first string.
+In fast strums, the strings are too close together to tell apart, so slices
+often start at the strum's first string.
 
 ### Take selection (per pitch, before any processing)
 
@@ -188,9 +190,9 @@ peak ceiling → fades.
 | `--true-peak` / `--no-true-peak` | off | Use 4×-oversampled inter-sample peak measurement for `--peak-ceiling-db` (needs `scipy`) |
 
 The noise gate cleans up the noise before a note and after it has died away, not
-the noise under it. It should sit between the noise and the quietest notes: with a
-gate on, the log says how loud the recording's quietest parts are, and about 10 dB
-above that is a good start. Try it with `--dry-run` or the GUI's Preview.
+the noise under it. It should sit between the noise and the quietest notes: with
+a gate on, the log says how loud the recording's quietest parts are, and about
+10 dB above that is a good start. Try it with `--dry-run` or the GUI's Preview.
 
 Pitch correction measures each slice's detuning with librosa's pYIN (trimming
 brief attack/release edges when possible), using only readings within ±50 cents
@@ -214,21 +216,22 @@ from a mix, overlapping notes can make the reading less precise.
 
 The JSON has `version`, `schema_version`, `dry_run`, `output_dir`, `decoder`,
 `metadata_csv`, `sfz`, `sampler_map`, `notes_detected`, `notes_passed_filters`,
-`notes_kept`, `estimated_key` (such as `"F# minor"`, or null when it isn't clear),
-`global_pitch_offset_cents`/`global_pitch_shift_cents` (set with
-`--pitch-correct-stage before`), `settings`, `warnings` (skipped steps, ignored flags, or
-empty-result notices) and a `slices` list. Its entries have the columns of
-`metadata.csv`, plus `gated_ms` (how much the noise gate silenced) when that's on.
-On failure (including exit code 2 argument/tool errors) it is `{"error": "..."}`.
+`notes_kept`, `estimated_key` (such as `"F# minor"`, or null when it isn't
+clear), `global_pitch_offset_cents`/`global_pitch_shift_cents` (set with
+`--pitch-correct-stage before`), `settings`, `warnings` (skipped steps, ignored
+flags, or empty-result notices) and a `slices` list. Its entries have the
+columns of `metadata.csv`, plus `gated_ms` (how much the noise gate silenced)
+when that's on. On failure (including exit code 2 argument/tool errors) it is
+`{"error": "..."}`.
 
 For a folder or several inputs, the JSON has `version`, `schema_version`,
-`succeeded`, `failed`, `settings`, `warnings` and `results`: a list with the object
-described above for each file, or `{"input_file": "...", "error": "..."}` for one
-that failed. If the run was interrupted, it also has an `error`.
+`succeeded`, `failed`, `settings`, `warnings` and `results`: a list with the
+object described above for each file, or `{"input_file": "...", "error": "..."}`
+for one that failed. If the run was interrupted, it also has an `error`.
 
 Exit codes: `0` success, `1` processing error (with several inputs: at least one
-failed), `2` bad arguments, a missing tool for a requested feature, or the GUI with
-no display/tkinter, `130` interrupted.
+failed), `2` bad arguments, a missing tool for a requested feature, or the GUI
+with no display/tkinter, `130` interrupted.
 
 ## Output
 
@@ -268,6 +271,6 @@ are read directly. Anything else is decoded once by ffmpeg to a temporary
 Slices come from the original mixed waveform, so notes that overlap a slice's
 time window (other chord tones, etc.) remain audible in it.
 
-The key in the log is an estimate from the pitches found and how long they sound.
-When two keys fit about equally well, the log names both. It assumes music in one
-major or minor key.
+The key in the log is an estimate from the pitches found and how long they
+sound. When two keys fit about equally well, the log names both. It assumes
+music in one major or minor key.

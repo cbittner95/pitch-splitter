@@ -12,9 +12,9 @@ NumPy, because basic-pitch's dependencies have no builds for it):
     source ~/pitch-splitter-env/bin/activate
     pip install basic-pitch soundfile librosa "numpy<2" "setuptools<81" pyloudnorm
 
-Why the pins: basic-pitch installs TensorFlow 2.14, which crashes on import
-with NumPy 2.x, and its `resampy` dependency still imports `pkg_resources`,
-which setuptools 81+ no longer provides.
+Why the pins: basic-pitch installs TensorFlow 2.15 (or TensorFlow Lite, with
+Python 3.10 on Linux), which fails with NumPy 2.x, and its `resampy` dependency
+still imports `pkg_resources`, which setuptools 81+ no longer provides.
 
 Optional system tools (if pyloudnorm, librosa, or Rubber Band is missing, the
 default normalization or pitch correction is skipped with a warning):

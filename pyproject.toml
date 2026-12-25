@@ -8,8 +8,9 @@ version = "0.1.0"
 description = "Detect polyphonic notes with basic-pitch and slice audio into Ableton-named WAV samples and SFZ maps."
 readme = "README.md"
 requires-python = ">=3.10"
-# basic-pitch installs TensorFlow 2.14 (Python 3.10/3.11), which crashes with
-# NumPy 2.x, and its resampy dependency requires pkg_resources (setuptools<81).
+# basic-pitch installs TensorFlow 2.15 (or TensorFlow Lite, with Python 3.10 on
+# Linux), which fails with NumPy 2.x, and its resampy dependency requires
+# pkg_resources (setuptools<81).
 dependencies = [
     "basic-pitch",
     "librosa",
