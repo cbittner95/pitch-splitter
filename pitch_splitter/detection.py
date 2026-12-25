@@ -1,0 +1,114 @@
+"""Finding notes with basic-pitch."""
+
+import copy
+import functools
+import hashlib
+import itertools
+import math
+import os
+from pathlib import Path
+
+import numpy as np
+import soundfile as sf
+
+from .settings import Settings
+
+# Quiet TensorFlow's startup chatter (set before basic-pitch imports it).
+os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
+
+DETECTOR_FRAME_S = 256 / 22050   # basic-pitch's time step (about 12 ms)
+DETECTOR_WINDOW = 36164          # how many samples (at 22050 Hz) it analyses at a time
+DETECTOR_MIN_NOTE_S = 0.1277     # it drops shorter notes unless told otherwise...
+DETECTOR_MIN_FRAMES = 2          # ... and below this it reports mostly noise
+MAX_CACHED_DETECTIONS = 100
+_DETECTIONS: dict[tuple, list] = {}  # recent results, so a run after a preview is quick
+MAX_CACHED_WINDOWS = 400         # about 10 minutes, which take 120 MB
+_ANSWERS: dict[str, list] = {}   # what the network said about each window of recent files
+
+
+@functools.lru_cache(maxsize=1)
+def _detector_model():
+    """basic-pitch's model, loaded only once (that takes longer than analysing a
+    short clip), or its path for versions that can't be given a loaded model."""
+    from basic_pitch import ICASSP_2022_MODEL_PATH
+    try:
+        from basic_pitch.inference import Model
+    except ImportError:
+        return ICASSP_2022_MODEL_PATH
+    return Model(ICASSP_2022_MODEL_PATH)
+
+
+@functools.lru_cache(maxsize=32)
+def _digest(path: Path, _size: int, _modified_ns: int) -> str:
+    """Tells a file's contents from others'. Remembered until the file changes."""
+    digest = hashlib.sha1()
+    with open(path, "rb") as f:
+        while chunk := f.read(1 << 20):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def detect_notes(audio_path: Path, s: Settings, progress=lambda _fraction: None) -> list:
+    """Run basic-pitch and return its note events.
+
+    Each event is (start_s, end_s, midi_pitch, amplitude, pitch_bends, onset), where
+    onset is how sure basic-pitch is that a note starts there (0-1, None if unknown).
+    `progress` is called with the fraction done as the detector moves along.
+
+    Results are remembered, and so is what the network said about the latest files: the
+    thresholds only matter after that, so trying others on them is quick.
+    """
+    options = {"onset_threshold": s.onset_threshold, "frame_threshold": s.frame_threshold}
+    if s.min_duration_s < DETECTOR_MIN_NOTE_S:
+        # One frame less than asked for, because note times are rounded to frames;
+        # process() then applies the exact minimum.
+        frames = max(DETECTOR_MIN_FRAMES, int(s.min_duration_s / DETECTOR_FRAME_S) - 1)
+        options["minimum_note_length"] = frames * DETECTOR_FRAME_S * 1000
+
+    about = os.stat(audio_path)
+    digest = _digest(audio_path, about.st_size, about.st_mtime_ns)
+    key = (digest, *options.items())
+    if key not in _DETECTIONS:
+        from basic_pitch.inference import predict  # imported late because it's slow
+
+        model = _detector_model()
+        if hasattr(model, "predict"):
+            # basic-pitch has no progress callback, but it calls model.predict once per
+            # window (of about 1.6 s). Count those on a copy that shares the weights.
+            windows = math.ceil(sf.info(str(audio_path)).duration * 22050 / DETECTOR_WINDOW)
+            started = itertools.count()
+            plain_predict = model.predict
+            answers = _ANSWERS.pop(digest, [])
+            while _ANSWERS and sum(map(len, _ANSWERS.values())) + windows > MAX_CACHED_WINDOWS:
+                del _ANSWERS[next(iter(_ANSWERS))]  # the file that was used the longest ago
+            _ANSWERS[digest] = answers
+
+            def counted_predict(window):
+                number = next(started)
+                progress(min(1.0, number / max(1, windows)))
+                if number < len(answers):
+                    return answers[number]
+                answer = plain_predict(window)
+                if number < MAX_CACHED_WINDOWS:
+                    answers.append(answer)
+                return answer
+
+            model = copy.copy(model)
+            model.predict = counted_predict
+        model_output, _midi_data, note_events = predict(str(audio_path), model, **options)
+        while len(_DETECTIONS) >= MAX_CACHED_DETECTIONS:
+            del _DETECTIONS[next(iter(_DETECTIONS))]
+        onsets = model_output.get("onset")  # per time step, for the 88 piano keys
+        _DETECTIONS[key] = [(*event[:5], onset_near(onsets, event[0], int(event[2])))
+                            for event in note_events]
+    return _DETECTIONS[key]
+
+
+def onset_near(onsets: np.ndarray | None, start: float, pitch: int) -> float | None:
+    """How sure basic-pitch is that `pitch` starts at about `start` (seconds)."""
+    key = pitch - 21
+    if onsets is None or not 0 <= key < onsets.shape[1]:
+        return None
+    step = int(round(start * 22050 / DETECTOR_WINDOW * 142))  # it takes 142 steps per window
+    nearby = onsets[max(0, step - 3):step + 4, key]
+    return float(nearby.max()) if nearby.size else None

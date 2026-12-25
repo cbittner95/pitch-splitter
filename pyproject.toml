@@ -33,7 +33,7 @@ dev = [
 pitch-splitter = "pitch_splitter:main"
 
 [tool.setuptools]
-py-modules = ["pitch_splitter"]
+packages = ["pitch_splitter", "pitch_splitter.gui"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -45,4 +45,3 @@ target-version = "py310"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "W"]
-ignore = ["E402"]  # os.environ.setdefault runs before some imports

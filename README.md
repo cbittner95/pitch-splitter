@@ -146,9 +146,9 @@ not its subfolders). They all use the same options, and one that fails doesn't
 stop the others.
 
 `--preset FILE` starts from the settings in a preset saved by the GUI, or in a
-saved `--json` result. The defaults (the constants at the top of the script) are
-overridden by the preset, then by `--raw`, then by any other flag. With `--gui`,
-or without an `INPUT`, the preset is loaded into the window instead.
+saved `--json` result. The defaults (the constants in `pitch_splitter/config.py`)
+are overridden by the preset, then by `--raw`, then by any other flag. With
+`--gui`, or without an `INPUT`, the preset is loaded into the window instead.
 
 ### Detection and slicing
 
@@ -231,7 +231,7 @@ often start at the strum's first string.
 Every take is ranked within its pitch even when all are kept (`take_rank` in
 the metadata). `score` is a weighted mix of confidence (0.30), isolation
 `1 - overlap_ratio` (0.30), RMS (0.20), duration (0.15, capped at 4 s) and peak
-(0.05). The weights are `SCORE_WEIGHTS` at the top of the script.
+(0.05). The weights are `SCORE_WEIGHTS` in `pitch_splitter/config.py`.
 
 ### Processing (on by default, conservative settings)
 
