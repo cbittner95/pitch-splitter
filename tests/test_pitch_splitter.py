@@ -719,7 +719,7 @@ def test_gui_form_and_batch_run(tmp_path: Path, monkeypatch):
 CUSTOM = ps.Settings(
     onset_threshold=0.45, frame_threshold=0.123456, min_duration_s=0.1234567891,
     min_confidence=0.123456789, min_note=0, max_note=66, max_overlap=0.25,
-    merge_gap_ms=0.0, pre_roll_ms=12345.678, tail_ms=0.0,
+    merge_gap_ms=0.0, snap_edges=True, pre_roll_ms=12345.678, tail_ms=0.0,
     fade_in_ms=1.5, fade_out_ms=33.0, fade_curve="linear", takes_per_pitch=3,
     rank_by="isolation", normalize_lufs=-23.5, max_gain_db=None, compress=False,
     comp_threshold_db=-20.25, comp_ratio=4.0, comp_attack_ms=3.0, comp_release_ms=250.0,
@@ -1227,6 +1227,66 @@ def test_dry_run_lists_the_slices(tmp_path: Path, monkeypatch):
     assert lines == [
         "  [  1/2] 060_C3_001.wav     1:00.00   1.01 s  conf 0.90  overlap   0%  take 1/2",
         "  [  2/2] 064_E3_002.wav     1:02.00   1.00 s  conf 0.50  overlap   0%  take 1/1"]
+
+
+def plucks(notes, sr: int = 44100, duration_s: float = 3.0) -> np.ndarray:
+    """Quiet noise plus decaying tones, given as (start in seconds, frequency)."""
+    t = np.arange(int(sr * duration_s)) / sr
+    mix = 1e-4 * np.random.default_rng(0).standard_normal(t.size)
+    for start, freq in notes:
+        since = np.maximum(t - start, 0)
+        mix += 0.2 * np.exp(-4 * since) * sum(
+            np.sin(2 * np.pi * freq * k * since) / k for k in (1, 2, 3))
+    return mix.astype(np.float32)[:, np.newaxis]
+
+
+@pytest.mark.parametrize("sr", [8000, 44100, 96000])
+def test_find_attacks(sr):
+    notes = [(0.0, 262), (0.5, 262), (1.0, 330), (1.5, 65), (2.0, 1047), (2.35, 392)]
+    audio = plucks(notes, sr)
+    for late in (-0.03, 0.01, 0.05):  # how far off the detector is
+        found = ps.find_attacks(audio, sr, [start + late for start, _freq in notes])
+        assert found == pytest.approx([start for start, _freq in notes], abs=0.0005)
+
+    # No attack to find: move 15 ms earlier, but not to before the recording.
+    t = np.arange(2 * sr) / sr
+    tone = np.sin(2 * np.pi * 262 * t)
+    for sound in (tone * 0.3, tone * t / 4, tone * 0):  # steady, swelling, silent
+        audio = sound.astype(np.float32)[:, np.newaxis]
+        assert ps.find_attacks(audio, sr, [0.5, 1.0]) == pytest.approx([0.485, 0.985])
+    for frames in (0, 1, 100, sr):
+        assert ps.find_attacks(audio[:frames], sr, [0.01, 1.0]) == pytest.approx([0, 0.985])
+
+
+def test_snap_edges(tmp_path: Path, monkeypatch):
+    clip = tmp_path / "clip.wav"
+    sf.write(str(clip), plucks([(0.5, 262), (1.0, 330), (1.1, 392), (2.0, 262)]), 44100)
+    monkeypatch.setattr(ps, "detect_notes", lambda *_: [
+        (0.52, 1.04, 60, 0.9, []),   # 20 ms late, and runs into the next note
+        (1.03, 1.6, 64, 0.9, []),    # the note 0.1 s in is too early to end this one at
+        (1.12, 1.7, 67, 0.9, []),
+        (1.8, 2.3, 71, 0.2, []),     # below the minimum confidence: neither kept nor avoided
+        (2.02, 2.5, 60, 0.9, [])])
+
+    def edges(**settings):
+        summary = ps.process(clip, tmp_path, ps.Settings(
+            dry_run=True, takes_per_pitch=0, **settings), log=lambda _m: None)
+        return np.array(sorted((e["start_time_s"], e["end_time_s"]) for e in summary["slices"]))
+
+    assert edges() == pytest.approx(np.array(
+        [(0.515, 1.045), (1.025, 1.605), (1.115, 1.705), (2.015, 2.505)]), abs=0.0001)
+    assert edges(snap_edges=True) == pytest.approx(np.array(
+        [(0.495, 0.996), (0.995, 1.605), (1.095, 1.705), (1.995, 2.505)]), abs=0.001)
+    # Padding still applies before the attack, and never brings the next one back.
+    assert edges(snap_edges=True, pre_roll_ms=20, tail_ms=30)[0] == pytest.approx(
+        (0.48, 0.996), abs=0.001)
+    # A slice keeps its minimum duration, even if that takes in the next attack.
+    assert edges(snap_edges=True, min_duration_s=0.51)[0] == pytest.approx(
+        (0.495, 1.045), abs=0.001)
+
+    assert cli_settings("--dry-run", "--snap-edges")[0].snap_edges is True
+    assert cli_settings("--dry-run", "--raw")[0].snap_edges is False
+    assert cli_settings("--dry-run", "--raw", "--snap-edges")[0].snap_edges is True
 
 
 @pytest.fixture

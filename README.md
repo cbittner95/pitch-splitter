@@ -63,8 +63,9 @@ Opens a window (needs a display and tkinter):
   input, or choose a folder. Each input gets its own `<name>_slices` folder.
 - **Detection & Slicing** tab: detector thresholds, minimum duration (ms) and
   confidence, optional note range (MIDI numbers or names like `C1`, `F#4`),
-  overlap filter and merge gap, padding, fades and fade curve, takes per pitch
-  (0 = all, 1 = best only, 2+ = round robins/layers) and the ranking metric.
+  overlap filter and merge gap, padding, fades and fade curve, snapping slice
+  edges to note attacks, takes per pitch (0 = all, 1 = best only, 2+ = round
+  robins/layers) and the ranking metric.
 - **Processing** tab: loudness normalization (LUFS target, maximum gain),
   compression (threshold, ratio, attack, release, makeup gain), Rubber Band
   pitch correction after slicing (each slice) or before slicing (whole
@@ -124,12 +125,22 @@ or without an `INPUT`, the preset is loaded into the window instead.
 | `--min-note` / `--max-note` | none | Drop notes outside this MIDI number or note name (e.g. `C1`, `96`). Octaves follow `--note-naming`. |
 | `--max-overlap` | none | Drop notes overlapped by other detected notes more than this fraction (0–1) |
 | `--merge-gap-ms` | none | Merge overlapping or closely spaced detections of the same pitch (ms) |
+| `--snap-edges` / `--no-snap-edges` | off | Start each slice where its attack becomes audible, and end it before the next note's attack (see below) |
 | `--pre-roll-ms` | 5 | Padding before each note onset |
 | `--tail-ms` | 5 | Padding after each note end |
 | `--fade-in-ms` | 2 (5 with `--raw`) | Fade-in length to prevent clicks while preserving transients |
 | `--fade-out-ms` | 10 (5 with `--raw`) | Fade-out length to smooth note endings |
 | `--fade-ms` | | Set both fade-in and fade-out to the same length |
 | `--fade-curve` | `cosine` (`linear` with `--raw`) | `cosine` or `linear` fade shape |
+
+basic-pitch often places a note's start 10–30 ms late and its end after the next
+note has begun, so slices can miss their attack or end with a click of the next
+note. `--snap-edges` looks for the attack in the audio itself, from 60 ms before to
+35 ms after the detected start. If none stands out, as in slow swells, the start
+moves 15 ms earlier. A slice's end only moves when another note starts in its last
+0.25 s (and second half), so some notes end a little sooner. In fast strums, the
+strings are too close together to tell apart, so slices often start at the strum's
+first string.
 
 ### Take selection (per pitch, before any processing)
 

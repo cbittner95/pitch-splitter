@@ -48,6 +48,7 @@ SCHEMA_VERSION = 1
 # ---------------------------------------------------------------------------
 MIN_NOTE_DURATION_S = 0.15  # drop notes shorter than this (seconds)
 MIN_CONFIDENCE = 0.3        # drop notes whose basic-pitch amplitude is below this (0-1)
+SNAP_EDGES = False          # start slices at the audible attack; end them before the next one
 PRE_ROLL_MS = 5.0           # padding kept before each detected onset (ms)
 TAIL_MS = 5.0               # padding kept after each detected offset (ms)
 FADE_MS = 5.0               # legacy symmetric fade length used by --raw / --fade-ms (ms)
@@ -176,6 +177,7 @@ class Settings:
     max_note: int | None = MAX_NOTE
     max_overlap: float | None = MAX_OVERLAP
     merge_gap_ms: float | None = MERGE_GAP_MS
+    snap_edges: bool = SNAP_EDGES
     pre_roll_ms: float = PRE_ROLL_MS
     tail_ms: float = TAIL_MS
     fade_in_ms: float = FADE_IN_MS
@@ -569,6 +571,51 @@ def merge_close_same_pitch(
         merged.append((cur_s, cur_e, pitch, cur_c, cur_b))
     merged.sort(key=lambda e: (e[0], e[2]))
     return merged
+
+
+SNAP_BEFORE_MS, SNAP_AFTER_MS = 60, 35  # where to look for the attack around a detected start
+SNAP_TRIM_S = 0.25                      # how much of a slice's end may go to avoid the next attack
+
+
+def find_attacks(audio: np.ndarray, sr: int, starts: list[float]) -> list[float]:
+    """Where the attack near each detected note start begins (both in seconds).
+
+    basic-pitch works in 12 ms steps and is often 10-30 ms late, which cuts into a
+    note's attack. This looks for the moment around each start when the most
+    energy appears, over 16 frequency bands and in 1 ms steps, and then goes back to
+    where that rise begins. If nothing stands out (slow swells, dense mixes), it
+    moves the start 15 ms earlier, about as much as such starts are late.
+    """
+    hop, win, lag = max(1, round(sr / 1000)), max(8, round(sr * 0.006)), 12
+    window = np.hanning(win)
+    edges = np.searchsorted(np.fft.rfftfreq(win, 1 / sr),
+                            np.geomspace(150, min(16000, 0.475 * sr), 17))
+    edges[0] = 1
+    before = win + hop * (SNAP_BEFORE_MS + lag)
+    attacks = []
+    for start in starts:
+        begin = min(int(round(start * sr)), audio.shape[0]) - before
+        nearby = np.zeros(before + hop * SNAP_AFTER_MS)  # silent beyond the recording's ends
+        part = audio[max(0, begin):begin + nearby.size].mean(axis=1)
+        nearby[max(0, -begin):][:part.size] = part
+        frames = np.lib.stride_tricks.sliding_window_view(nearby, win)[::hop]
+        # Differencing brings out the highs, where attacks show best.
+        frames = np.diff(frames, axis=1, prepend=frames[:, :1]) * window
+        power = np.abs(np.fft.rfft(frames, axis=1)) ** 2
+        bands = np.sqrt(np.add.reduceat(power, np.unique(edges[:-1]), axis=1))
+        level = np.log1p(300 * bands / max(float(bands.max()), 1e-12))
+        rise = np.maximum(level[lag:] - level[:-lag], 0).sum(axis=1)
+        usual = float(np.median(rise))
+        rise = np.maximum(rise - usual, 0)
+        first = peak = int(rise.argmax())
+        if rise[peak] > max(5, 4 * usual):  # real attacks reach about 5-50
+            while first > max(0, peak - 25) and rise[first - 1] > 0.1 * rise[peak]:
+                first -= 1
+            attack = (begin + win + hop * (lag + first)) / sr - 0.001  # just before it's heard
+        else:
+            attack = start - 0.015
+        attacks.append(max(0.0, attack))
+    return attacks
 
 
 def rank_and_select(
@@ -1114,6 +1161,12 @@ def process(input_path: Path, parent_dir: Path, settings: Settings | None = None
             midi_to_note_name(p, s.note_naming) + (f" x{n}" if n > 1 else "")
             for p, n in sorted(counts.items())))
 
+    snapped: dict[float, float] = {}  # detected start -> attack
+    if s.snap_edges:
+        starts = sorted({start for start, _, _, amp, _ in valid_events if amp >= s.min_confidence})
+        snapped = dict(zip(starts, find_attacks(audio, sr, starts)))
+    attacks = sorted(snapped.values())
+
     global_offset, global_shift = None, None
     slicing = stage(0.4, 1.0)
     if s.pitch_correct and s.pitch_correct_stage == "before" and candidates and not s.dry_run:
@@ -1129,8 +1182,16 @@ def process(input_path: Path, parent_dir: Path, settings: Settings | None = None
         # *when* each note sounds, but it does not separate sources, so any
         # other notes overlapping this time window (chords, bass, drums, reverb
         # tails, ...) will still be audible in the slice.
-        start_frame = max(0, int(round(start_s * sr)) - pre)
         end_frame = min(total_frames, int(round(end_s * sr)) + tail)
+        if s.snap_edges:
+            start_s = snapped[start_s]
+            # End just before the attack of a note that starts as this one ends, but
+            # keep the minimum duration and at least half of the note.
+            earliest = max(start_s + s.min_duration_s, (start_s + end_s) / 2, end_s - SNAP_TRIM_S)
+            following = bisect_left(attacks, earliest)
+            if following < len(attacks):
+                end_frame = min(end_frame, int(round((attacks[following] - 0.004) * sr)))
+        start_frame = max(0, int(round(start_s * sr)) - pre)
         if end_frame <= start_frame:
             continue
         seg = audio[start_frame:end_frame]
@@ -1480,6 +1541,10 @@ def build_parser(json_mode: bool = False) -> argparse.ArgumentParser:
                    help="drop notes overlapped by other notes more than this fraction (0-1)")
     g.add_argument("--merge-gap-ms", type=float, default=None, metavar="MS",
                    help="merge overlapping or close same-pitch detections within this gap (ms)")
+    g.add_argument("--snap-edges", action=argparse.BooleanOptionalAction, default=None,
+                   help="start each slice where its attack becomes audible, instead of where "
+                        "the detector puts it (often 10-30 ms late), and end it before the "
+                        f"next note's attack (default: {'on' if SNAP_EDGES else 'off'})")
     g.add_argument("--pre-roll-ms", type=float, default=None, metavar="MS",
                    help=f"padding before each onset (default: {PRE_ROLL_MS})")
     g.add_argument("--tail-ms", type=float, default=None, metavar="MS",
@@ -1584,9 +1649,9 @@ def build_parser(json_mode: bool = False) -> argparse.ArgumentParser:
     return parser
 
 
-# What --raw changes: every take, the original fades, and no processing.
+# What --raw changes: every take, the original edges and fades, and no processing.
 RAW_SETTINGS = {
-    "fade_in_ms": FADE_MS, "fade_out_ms": FADE_MS, "fade_curve": "linear",
+    "snap_edges": False, "fade_in_ms": FADE_MS, "fade_out_ms": FADE_MS, "fade_curve": "linear",
     "takes_per_pitch": 0, "normalize_lufs": None, "compress": False, "pitch_correct": False,
 }
 
@@ -1897,7 +1962,7 @@ class PitchSplitterGUI:
         self.v_min_dur, self.v_min_conf = text(), text()
         self.v_min_note, self.v_max_note = text(), text()
         self.v_max_overlap, self.v_merge_gap = text(), text()
-        self.v_pre, self.v_tail = text(), text()
+        self.v_snap, self.v_pre, self.v_tail = flag(), text(), text()
         self.v_fade_in, self.v_fade_out, self.v_fade_curve = text(), text(), text()
         self.v_takes, self.v_rank = text(), text()
         self.v_norm, self.v_lufs, self.v_max_gain = flag(), text(), text()
@@ -1938,6 +2003,7 @@ class PitchSplitterGUI:
         # Used as-is. normalize_lufs (v_norm + v_lufs) and note_naming (v_ableton)
         # are the two fields handled separately.
         self.plain_vars = {
+            "snap_edges": self.v_snap,
             "fade_curve": self.v_fade_curve,
             "rank_by": self.v_rank,
             "compress": self.v_comp,
@@ -1992,6 +2058,8 @@ class PitchSplitterGUI:
         self._spin(tab, 2, "Fade in", self.v_fade_in, 0, 1000, 1, "ms", column=3)
         self._spin(tab, 3, "Fade out", self.v_fade_out, 0, 1000, 1, "ms", column=3)
         self._combo(tab, 4, "Fade curve", self.v_fade_curve, FADE_CURVES, column=3)
+        ttk.Checkbutton(tab, text="Snap slice edges to note attacks", variable=self.v_snap).grid(
+            row=5, column=3, columnspan=3, sticky="w")
         self._spin(tab, 6, "Takes per pitch", self.v_takes, 0, 128, 1,
                    "0 = all, 1 = best only", column=3)
         self._combo(tab, 7, "Rank takes by", self.v_rank, RANK_METRICS, column=3)
