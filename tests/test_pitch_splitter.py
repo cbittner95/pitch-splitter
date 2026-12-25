@@ -2251,7 +2251,7 @@ def test_lists_can_be_sorted(live_gui):
     assert gui.selected == (67, 1.6)
 
 
-def test_files(live_gui, tmp_path: Path):
+def test_files(live_gui, tmp_path: Path, monkeypatch):
     gui = live_gui
     gui.toggle(gui.takes[72, 2.1])
     settle(gui)
@@ -2285,6 +2285,7 @@ def test_files(live_gui, tmp_path: Path):
         assert message in gui.map.message
         assert not gui.takes and gui.root.title() == "Pitch Splitter"
         assert gui.run_btn["text"] == "Export" and gui.play_btn.instate(["disabled"])
+    monkeypatch.setattr(ps.shutil, "which", lambda _name: None)  # ffmpeg may not be there
     (tmp_path / "broken.wav").write_bytes(b"RIFF")
     gui.v_inputs.set(str(tmp_path / "broken.wav"))
     settle(gui)
