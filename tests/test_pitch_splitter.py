@@ -1,4 +1,5 @@
 import csv
+import gc
 import importlib.util
 import itertools
 import json
@@ -697,30 +698,57 @@ def tk_root():
         pytest.skip("no display")
 
 
-def test_gui_form_and_batch_run(tmp_path: Path, monkeypatch):
+@pytest.fixture
+def make_gui(monkeypatch):
+    """Factory for a GUI with the given optional tools missing (all others found)."""
+    gc.collect()  # Tk crashes if another thread happens to clean up after an earlier window
     root = tk_root()
-    try:
-        for name in ("one.wav", "two.wav"):
-            sf.write(str(tmp_path / name), sine(261.63), 44100)
-        monkeypatch.setattr(ps, "detect_notes", lambda *_: [(0.0, 0.4, 60, 0.9, [])])
-        gui = ps.PitchSplitterGUI(root, tmp_path)
-        gui.v_norm.set(False)
-        gui.v_pitch.set(False)
-        gui.v_ableton.set(False)
-        gui.v_min_dur.set("nan")
-        with pytest.raises(ValueError, match="finite"):
-            gui.settings_from_form()
-        gui.v_min_dur.set("100")
-        assert gui.settings_from_form().min_duration_s == 0.1
+    guis = []
 
-        gui.run()
-        pump(gui, until=lambda: not gui.running)
-        assert len(gui.outputs) == 2
-        for stem in ("one", "two"):
-            assert (tmp_path / f"{stem}_slices" / "060_C4_001.wav").is_file()
-        assert "2 folder(s) written" in gui.v_status.get()
-    finally:
-        root.destroy()
+    def make(*missing, prefill=None):
+        monkeypatch.setattr(ps.importlib.util, "find_spec",
+                            lambda name: None if name in missing else object())
+        monkeypatch.setattr(ps.shutil, "which",
+                            lambda name: None if name in missing else f"/bin/{name}")
+        gui = ps.PitchSplitterGUI(root, prefill)
+        gui.errors = []
+        monkeypatch.setattr(gui.filedialog, "askopenfilenames", lambda **_kw: ())
+        monkeypatch.setattr(gui.messagebox, "showerror",
+                            lambda _title, message, **_kw: gui.errors.append(message))
+        guis.append(gui)
+        return gui
+
+    yield make
+    for gui in guis:
+        gui.v_live.set(False)  # so that nothing new starts
+        gui._stop_looking()
+        gui.stopping.set()
+        pump(gui, until=lambda: not gui.busy)
+    for timer in root.tk.splitlist(root.tk.call("after", "info")):
+        root.tk.call("after", "cancel", timer)
+    root.destroy()
+
+
+def test_gui_form_and_batch_run(make_gui, tmp_path: Path, monkeypatch):
+    for name in ("one.wav", "two.wav"):
+        sf.write(str(tmp_path / name), sine(261.63), 44100)
+    monkeypatch.setattr(ps, "detect_notes", lambda *_: [(0.0, 0.4, 60, 0.9, [])])
+    gui = make_gui(prefill=tmp_path)
+    gui.v_norm.set(False)
+    gui.v_pitch.set(False)
+    gui.v_ableton.set(False)
+    gui.v_min_dur.set("nan")
+    with pytest.raises(ValueError, match="finite"):
+        gui.settings_from_form()
+    gui.v_min_dur.set("100")
+    assert gui.settings_from_form().min_duration_s == 0.1
+
+    gui.run()
+    pump(gui, until=lambda: not gui.running)
+    assert len(gui.outputs) == 2
+    for stem in ("one", "two"):
+        assert (tmp_path / f"{stem}_slices" / "060_C4_001.wav").is_file()
+    assert "2 folder(s) written" in gui.v_status.get()
 
 
 # Every field differs from its default, with values that %g or ms/s conversion would lose.
@@ -766,26 +794,6 @@ def test_settings_from_dict():
 def test_settings_from_dict_rejects_bad_values(data, message):
     with pytest.raises(ValueError, match=message):
         ps.settings_from_dict(data)
-
-
-@pytest.fixture
-def make_gui(monkeypatch):
-    """Factory for a GUI with the given optional tools missing (all others found)."""
-    root = tk_root()
-
-    def make(*missing):
-        monkeypatch.setattr(ps.importlib.util, "find_spec",
-                            lambda name: None if name in missing else object())
-        monkeypatch.setattr(ps.shutil, "which",
-                            lambda name: None if name in missing else f"/bin/{name}")
-        gui = ps.PitchSplitterGUI(root)
-        gui.errors = []
-        monkeypatch.setattr(gui.messagebox, "showerror",
-                            lambda _title, message, **_kw: gui.errors.append(message))
-        return gui
-
-    yield make
-    root.destroy()
 
 
 def choose(monkeypatch, gui, path: Path):
@@ -1146,6 +1154,7 @@ def fake_basic_pitch(monkeypatch):
     monkeypatch.setitem(sys.modules, "basic_pitch", package)
     monkeypatch.setitem(sys.modules, "basic_pitch.inference", inference)
     monkeypatch.setattr(ps, "_DETECTIONS", {})
+    monkeypatch.setattr(ps, "_ANSWERS", {})
     ps._detector_model.cache_clear()
     yield calls
     ps._detector_model.cache_clear()
@@ -1220,6 +1229,97 @@ def test_progress_and_cancelling(fake_basic_pitch, tmp_path: Path, monkeypatch):
     with pytest.raises(ps.Cancelled):
         ps.detect_notes(clip, s, lambda _f: (_ for _ in ()).throw(ps.Cancelled()))
     assert not ps._DETECTIONS
+
+
+def test_other_thresholds_need_no_new_answers_from_the_network(
+        fake_basic_pitch, tmp_path: Path, monkeypatch):
+    clip, other = tmp_path / "clip.wav", tmp_path / "other.wav"
+    sf.write(str(clip), sine(261.63, duration_s=4.0), 44100)  # three detector windows
+    sf.write(str(other), sine(440, duration_s=4.0), 44100)
+    s, windows = ps.Settings(), fake_basic_pitch["windows"]
+
+    def cancel(fraction):
+        if fraction > 0.5:
+            raise ps.Cancelled
+
+    with pytest.raises(ps.Cancelled):
+        ps.detect_notes(clip, s, cancel)
+    assert windows == [0, 1]
+    ps.detect_notes(clip, s)  # goes on where it was cancelled
+    assert windows == [0, 1, 2]
+    seen = []
+    ps.detect_notes(clip, replace(s, onset_threshold=0.4), seen.append)
+    assert windows == [0, 1, 2] and len(seen) == 3
+    assert [name for name, _ in fake_basic_pitch["predict"]] == ["clip.wav"] * 3
+
+    # Several files are remembered, as long as there's room.
+    def listens_to(path, threshold):
+        windows.clear()
+        ps.detect_notes(path, replace(s, onset_threshold=threshold))
+        return windows
+
+    assert listens_to(other, 0.3) == [0, 1, 2] and listens_to(clip, 0.3) == []
+    monkeypatch.setattr(ps, "MAX_CACHED_WINDOWS", 5)
+    assert listens_to(other, 0.2) == [] and listens_to(clip, 0.2) == [0, 1, 2]
+    monkeypatch.setattr(ps, "MAX_CACHED_WINDOWS", 1)  # not even enough for one file
+    ps._ANSWERS.clear()
+    assert listens_to(clip, 0.6) == [0, 1, 2] and listens_to(clip, 0.7) == [1, 2]
+
+
+def test_every_left_out_note_has_a_reason(tmp_path: Path):
+    sr = 44100
+    audio = plucks([(0.1, hz(60)), (0.6, hz(64)), (1.1, hz(60), 0.1), (1.6, hz(67)),
+                    (2.1, hz(72)), (2.4, hz(48)), (2.7, hz(84))])
+    notes = [(0.1, 0.5, 60, 0.9), (0.6, 1.0, 64, 0.8), (1.1, 1.5, 60, 0.7), (1.6, 2.0, 67, 0.2),
+             (2.1, 2.2, 72, 0.9), (2.4, 2.65, 48, 0.9), (2.7, 2.95, 84, 0.9)]
+
+    def plan(picks=None, notes=notes, audio=audio, **settings):
+        s = replace(ps.Settings(audible_only=False, pre_roll_ms=0, tail_ms=0), **settings)
+        choice = ps.choose_notes(notes, ps.Listener(audio, sr), s, no_log, no_log, picks)
+        slices, others = ps.cut_takes(choice, audio, sr, s, no_log)
+        assert not any(take.left_out for take in slices) and all(take.why for take in others)
+        assert sorted(take.source for take in slices + others) == sorted(
+            (note[2], note[0]) for note in notes)  # every note is in one of the lists
+        return [take.source for take in slices], {take.source: take.left_out for take in others}
+
+    def no_log(_message):
+        pass
+
+    slices, others = plan(min_note=50, max_note=80)
+    assert slices == [(60, 0.1), (64, 0.6)]
+    assert others == {(60, 1.1): "takes_per_pitch", (67, 1.6): "min_confidence",
+                      (72, 2.1): "min_duration_s", (48, 2.4): "min_note", (84, 2.7): "max_note"}
+    assert plan(gate_threshold_db=-12)[1][60, 1.1] == "gate_threshold_db"
+    assert plan(one_per_chord=True, notes=[(0.1, 0.5, 60, 0.9), (0.11, 0.5, 64, 0.8)])[1] == {
+        (64, 0.11): "one_per_chord"}
+    assert set(plan(max_overlap=0.1, notes=[(0.1, 0.5, 60, 0.9), (0.3, 0.9, 64, 0.8)])[1]) == {
+        (60, 0.1), (64, 0.3)}
+    overtone = [(0.1, 0.5, 60, 0.9), (0.1, 0.5, 72, 0.4)]
+    assert plan(audible_only=True, notes=overtone)[1] == {(72, 0.1): "audible_only"}
+
+    # The user's own choices beat every setting. They still hold if the detector now finds
+    # the note a little earlier or later, but not for other notes.
+    by_hand = {(60, 0.1): False, (67, 1.63): True, (72, 2.1): True, (48, 2.4): True,
+               (84, 2.0): True, (50, 0.1): False}
+    slices, others = plan(by_hand, min_note=50, max_note=80)
+    assert slices == [(48, 2.4), (60, 1.1), (64, 0.6), (67, 1.6), (72, 2.1)]
+    assert others == {(60, 0.1): "picks", (84, 2.7): "max_note"}
+    assert plan({(60, 1.1): True})[0][1:3] == [(60, 0.1), (60, 1.1)]  # beyond Takes per pitch
+    assert plan({(72, 0.1): True}, notes=overtone, audible_only=True)[0] == [(60, 0.1), (72, 0.1)]
+
+
+def test_run_with_notes_picked_by_hand(tmp_path: Path, monkeypatch):
+    clip = tmp_path / "clip.wav"
+    sf.write(str(clip), plucks([(0.1, hz(60)), (0.6, hz(60), 0.1), (1.1, hz(64))]), 44100)
+    monkeypatch.setattr(ps, "detect_notes", lambda *_: [
+        (0.1, 0.5, 60, 0.9, []), (0.6, 1.0, 60, 0.8, []), (1.1, 1.5, 64, 0.9, [])])
+    log: list[str] = []
+    s = ps.Settings(normalize_lufs=None, compress=False, pitch_correct=False)
+    summary = ps.process(clip, tmp_path, s, log=log.append,
+                         picks={(60, 0.6): True, (64, 1.1): False})
+    assert [entry["filename"] for entry in summary["slices"]] == [
+        "060_C3_001.wav", "060_C3_002.wav"]
+    assert "Your choices:  1 note(s) added, 1 left out" in log
 
 
 def test_dry_run_lists_the_slices(tmp_path: Path, monkeypatch):
@@ -1581,6 +1681,721 @@ def test_gui_asks_before_closing_during_a_run(working_gui, monkeypatch, tmp_path
     gui.close()  # nothing running: closes without asking
     assert len(destroyed) == 2 and not answers
     monkeypatch.setattr(gui.root, "destroy", destroy)
+
+
+class FakePlayer:
+    """Instead of the speakers: remembers what was played."""
+    available, sounding, broken = True, False, ""
+
+    def __init__(self):
+        self.played: list[np.ndarray] = []
+
+    def play(self, path):
+        if self.broken:
+            raise OSError(self.broken)
+        self.played.append(sf.read(str(path), always_2d=True)[0])
+
+    def stop(self):
+        self.sounding = False
+
+    @property
+    def busy(self):
+        return self.sounding
+
+    def fault(self):
+        return ""
+
+
+def settle(gui):
+    """Wait until the window shows what a run would do now."""
+    pump(gui, until=lambda: not (gui.typing or gui.refresh_due or gui.waiting_look or gui.busy))
+    gui.root.update()
+
+
+FOUND = {  # what the detector finds in clip.wav: (pitch, start) -> (end, confidence)
+    (60, 0.1): (0.5, 0.9), (64, 0.6): (1.0, 0.8), (60, 1.1): (1.5, 0.7), (67, 1.6): (2.0, 0.2),
+    (72, 2.1): (2.2, 0.9),
+}
+
+
+@pytest.fixture
+def live_gui(make_gui, monkeypatch, tmp_path: Path):
+    """A GUI that shows clip.wav. With the default settings, its first two notes become
+    slices, and the others are left out for different reasons."""
+    audio = plucks([(0.1, hz(60)), (0.6, hz(64)), (1.1, hz(60), 0.1), (1.6, hz(67)),
+                    (2.1, hz(72))])
+    sf.write(str(tmp_path / "clip.wav"), audio, 44100, subtype="FLOAT")
+    monkeypatch.setattr(ps, "detect_notes", lambda _path, s, _progress: [
+        (start, end, pitch, confidence, []) for (pitch, start), (end, confidence) in FOUND.items()
+        if confidence >= s.frame_threshold - 0.1])
+    gui = make_gui()
+    gui.player = FakePlayer()
+    gui.v_pitch.set(False)
+    gui.v_inputs.set(str(tmp_path / "clip.wav"))
+    settle(gui)
+    return gui
+
+
+def slices_of(gui):
+    return [take.source for take in gui.plan.slices]
+
+
+def rows_of(table):
+    """The rows of a list: whether each is ticked, and its texts."""
+    tree = table.tree
+    return [(tree.item(row, "image")[0] == str(table.boxes[True]), *tree.item(row, "values"))
+            for row in tree.get_children()]
+
+
+def at(gui, source):
+    """Where a note is in the picture."""
+    left, upper, right, lower = next(
+        box for take, box in zip(gui.map.drawn, gui.map.boxes) if take.source == source)
+    return {"x": round((left + right) / 2), "y": round((upper + lower) / 2)}
+
+
+def click(widget, x, y, times=1):
+    for _ in range(times):
+        widget.event_generate("<Button-1>", x=x, y=y)
+        widget.event_generate("<ButtonRelease-1>", x=x, y=y)
+
+
+def test_window_shows_what_a_run_would_do(live_gui, tmp_path: Path):
+    gui = live_gui
+    assert slices_of(gui) == [(60, 0.1), (64, 0.6)]
+    assert [take.source for take in gui.map.drawn if not take.left_out] == slices_of(gui)
+    assert gui.tables.tab(0, "text") == "Slices (2)" and gui.tables.tab(1, "text") == "Left out (3)"
+    assert [row[:4] for row in rows_of(gui.slice_table)] == [
+        (True, "060_C3_001.wav", "C3", "0:00.10"), (True, "064_E3_002.wav", "E3", "0:00.60")]
+    assert [(row[1], row[-1]) for row in rows_of(gui.other_table)] == [
+        ("C3", "ranked 2 of 2 takes of C3, and Takes per pitch keeps 1"),
+        ("G3", "confidence 0.20 is below Min confidence (0.3)"),
+        ("C4", "shorter than Min duration (150 ms)")]
+    texts = [gui.map.canvas.itemcget(item, "text") for item in gui.map.canvas.find_all()
+             if gui.map.canvas.type(item) == "text"]
+    assert "2 slices" in texts
+    assert "3 left out: 1 unsure, 1 too short, 1 lower-ranked" in texts
+    assert gui.v_about.get().startswith("5 notes") and gui.v_about.get().endswith("44.1 kHz mono")
+    assert gui.run_btn["text"] == "Export 2 slices" and not gui.preview_btn.winfo_ismapped()
+    assert gui.v_destination.get() == f"Slices go to {tmp_path / 'clip_slices'}"
+
+    # Every change of the settings shows at once...
+    gui.v_takes.set("0")
+    gui.v_min_dur.set("50")
+    settle(gui)
+    assert slices_of(gui) == [(60, 0.1), (60, 1.1), (64, 0.6), (72, 2.1)]
+    assert gui.run_btn["text"] == "Export 4 slices"
+    # ... except those that only matter to the sound,
+    plan = gui.plan
+    gui.v_lufs.set("-20")
+    gui.v_fade_out.set("20")
+    settle(gui)
+    assert gui.plan is plan
+    # ... and a run does what the window said.
+    gui.run()
+    pump(gui, until=lambda: not gui.running)
+    settle(gui)
+    assert sorted(path.name for path in (tmp_path / "clip_slices").glob("*.wav")) == [
+        take.filename for take in plan.slices]
+    assert gui.v_destination.get() == f"Slices go to {tmp_path / 'clip_slices_2'}"
+
+
+def test_notes_added_and_left_out_by_hand(live_gui, tmp_path: Path):
+    gui = live_gui
+    canvas, slices, others = gui.map.canvas, gui.slice_table, gui.other_table
+    gui.v_play.set(False)
+    assert gui.undo_btn.instate(["disabled"]) and gui.toggle_btn.instate(["disabled"])
+
+    click(canvas, **at(gui, (67, 1.6)), times=2)  # in the picture
+    settle(gui)
+    assert slices_of(gui) == [(60, 0.1), (64, 0.6), (67, 1.6)] and gui.selected == (67, 1.6)
+    assert gui.v_details.get().splitlines()[0].endswith("the only take of G3, added by you")
+    assert gui.toggle_btn["text"] == "Leave out" and gui.undo_btn.instate(["!disabled"])
+    # It stays where it was, ticked. So does one that's left out, in the list of slices.
+    assert [(row[0], row[1], row[-1]) for row in rows_of(others)][1] == (True, "G3", "added by you")
+    gui.root.focus_force()
+    row = slices.tree.get_children()[1]
+    click(slices.tree, 10, slices.tree.bbox(row)[1] + 5)  # its tick box
+    settle(gui)
+    assert slices_of(gui) == [(60, 0.1), (67, 1.6)]
+    assert [row[:3] for row in rows_of(slices)] == [
+        (True, "060_C3_001.wav", "C3"), (False, "left out by you", "E3"),
+        (True, "067_G3_002.wav", "G3")]
+    assert gui.tables.tab(0, "text") == "Slices (2)" and gui.tables.tab(1, "text") == "Left out (3)"
+
+    # When the best take is left out, the next best takes its place.
+    gui.select(gui.takes[60, 0.1])
+    gui.toggle_btn.invoke()
+    settle(gui)
+    assert slices_of(gui) == [(60, 1.1), (67, 1.6)] and gui.toggle_btn["text"] == "Add"
+    # Changing back leaves no trace, unless it takes a choice of its own by now.
+    picks = gui.picks[tmp_path / "clip.wav"]
+    gui.toggle_btn.invoke()
+    settle(gui)
+    assert slices_of(gui) == [(60, 0.1), (67, 1.6)] and (60, 0.1) not in picks
+    gui.v_min_conf.set("0.1")
+    settle(gui)
+    gui.toggle(gui.takes[67, 1.6])  # was added, but now the settings would do that too
+    settle(gui)
+    assert slices_of(gui) == [(60, 0.1)] and picks == {(64, 0.6): False, (67, 1.6): False}
+    # Twice in a row is the same as not at all, however fast that is.
+    click(canvas, **at(gui, (72, 2.1)), times=4)
+    settle(gui)
+    assert slices_of(gui) == [(60, 0.1)] and gui.selected == (72, 2.1) and (72, 2.1) not in picks
+    row = others.tree.selection()[0]
+    column = others.tree.bbox(row, "start")
+    click(others.tree, column[0] + 5, column[1] + 5, times=4)
+    settle(gui)
+    assert slices_of(gui) == [(60, 0.1)] and gui.selected == (72, 2.1) and (72, 2.1) not in picks
+
+    # Three times is the same as once, also for a note that was changed before.
+    for number, source in itertools.product((1, 2, 3, 4), ((60, 0.1), (67, 1.6), (72, 2.1))):
+        before = source in slices_of(gui)
+        for _ in range(number):
+            gui.toggle(gui.takes[source])  # before the picture has caught up
+        settle(gui)
+        assert (source in slices_of(gui)) == (before != bool(number % 2)), (number, source)
+    gui.toggle(gui.takes[60, 1.1])
+    gui.undo_btn.invoke()  # right after it
+    settle(gui)
+    assert not gui.picks and slices_of(gui) == [(60, 0.1), (64, 0.6), (67, 1.6)]
+    for source in ((64, 0.6), (67, 1.6)):
+        gui.toggle(gui.takes[source])
+    settle(gui)
+
+    gui.run()
+    pump(gui, until=lambda: not gui.running)
+    assert [path.name for path in (tmp_path / "clip_slices").glob("*.wav")] == ["060_C3_001.wav"]
+    gui.undo_btn.invoke()
+    settle(gui)
+    assert slices_of(gui) == [(60, 0.1), (64, 0.6), (67, 1.6)] and not gui.picks
+
+
+def test_picture_answers_to_mouse_and_keyboard(live_gui):
+    gui = live_gui
+    picture, canvas = gui.map, gui.map.canvas
+    gui.v_play.set(False)
+    heard = []
+    picture.listen = heard.append
+
+    canvas.event_generate("<Motion>", **at(gui, (72, 2.1)))
+    shown = canvas.itemcget(max(canvas.find_withtag("pointed"), key=lambda item:
+                                canvas.type(item) == "text"), "text")
+    assert shown.splitlines() == ["C4 at 0:02.10, 0.11 s long", "confidence 0.90, 0% overlapped",
+                                  "No slice: shorter than Min duration (150 ms)"]
+    canvas.event_generate("<Motion>", x=picture.keys + 5, y=picture.ruler + 5)
+    assert not canvas.find_withtag("pointed")
+
+    click(canvas, **at(gui, (64, 0.6)))
+    assert gui.selected == (64, 0.6) and gui.slice_table.tree.selection() == ("64 0.6",)
+    gui.root.update()
+    assert picture.selected_take() is gui.takes[64, 0.6]
+    click(canvas, **at(gui, (67, 1.6)))  # is in the other list
+    assert gui.tables.index("current") == 1 and gui.other_table.tree.selection() == ("67 1.6",)
+    assert not gui.slice_table.tree.selection()
+    click(canvas, x=round(picture.x_of(1.5)), y=picture.ruler + 10)
+    assert heard == [pytest.approx(1.5, abs=0.01)]
+    click(canvas, x=round(picture.x_of(0.05)), y=round(picture.bottom) - 2)  # beside the notes
+    assert gui.selected is None and len(heard) == 1
+
+    canvas.focus_force()
+    gui.root.update()
+    chosen = []
+    for key in ("Right", "Right", "Right", "Left", "Up", "Up", "Down"):
+        canvas.event_generate(f"<{key}>")
+        chosen.append(gui.selected)
+    assert chosen == [(60, 0.1), (64, 0.6), (60, 1.1), (64, 0.6), (67, 1.6), (72, 2.1), (67, 1.6)]
+    canvas.event_generate("<Return>")
+    settle(gui)
+    assert (67, 1.6) in slices_of(gui)
+    canvas.event_generate("<Delete>")
+    settle(gui)
+    assert (67, 1.6) not in slices_of(gui)
+
+    # The wheel zooms around the pointer, and dragging moves the picture.
+    x = round(picture.x_of(2.0))
+    for _ in range(4):
+        canvas.event_generate("<Button-4>", x=x, y=200)
+    span = picture.right - picture.left
+    assert span == pytest.approx(3 * 0.85 ** 4) and picture.time_at(x) != 2.0
+    gui.root.update()
+    assert picture.x_of(2.0) == pytest.approx(x, abs=1)
+    before, second = picture.left, picture.scale
+    canvas.event_generate("<Button-1>", x=500, y=round(picture.bottom) - 2)
+    canvas.event_generate("<B1-Motion>", x=600, y=200)
+    canvas.event_generate("<ButtonRelease-1>", x=600, y=200)
+    assert picture.left == pytest.approx(before - 100 / second)
+    canvas.event_generate("<Button-5>", x=x, y=200, state=1)  # with Shift: sideways
+    assert picture.right - picture.left == pytest.approx(span) and picture.left > before - 0.9
+    gui.root.update()
+    # A note that's selected elsewhere comes into view.
+    picture.look_at(0, 0.5)
+    gui.root.update()
+    gui.select(gui.takes[67, 1.6])
+    assert picture.left < 1.6 < picture.right and picture.right - picture.left == 0.5
+    picture.zoom(math.inf)
+    assert (picture.left, picture.right) == (0, 3)
+    picture.zoom(1e-9)
+    assert picture.right - picture.left == 0.25  # close enough
+    for position in (-1, 99):
+        picture.look_at(position, 1)
+        assert 0 <= picture.left and picture.right <= 3
+    picture._scroll("moveto", "0.5")
+    assert picture.left == 1.5
+    picture._scroll("scroll", "-1", "units")
+    assert picture.left == pytest.approx(1.4)
+
+
+def test_hearing_notes(live_gui, tmp_path: Path, monkeypatch):
+    gui = live_gui
+    player, recording = gui.player, sf.read(str(tmp_path / "clip.wav"), always_2d=True)[0]
+    gui.v_lufs.set("-30")
+
+    def hear(source):
+        gui.select(gui.takes[source])
+        pump(gui, until=lambda: gui.playing)
+        return player.played[-1]
+
+    processed = hear((60, 0.1))
+    assert ps.measure_lufs(processed.astype(np.float32), 44100) == pytest.approx(-30, abs=0.2)
+    assert gui.play_btn["text"] == "Stop"
+    assert re.fullmatch(r"Processing: -\d+\.\d dB of gain, compressed by up to .*",
+                        gui.v_details.get().splitlines()[1])
+    prepared = list(gui.sounds)
+    hear((60, 0.1))  # needn't be prepared again,
+    assert list(gui.sounds) == prepared and len(player.played) == 2
+    gui.v_comp.set(False)
+    hear((60, 0.1))  # but has to be with other settings.
+    assert len(gui.sounds) == 2
+
+    gui.v_processed.set(False)
+    take = gui.takes[67, 1.6]
+    untouched = hear((67, 1.6))  # one that isn't a slice can be heard too
+    middle = slice(500, -500)  # away from the fades
+    assert untouched.shape == take.audio.shape
+    assert np.allclose(untouched[middle], take.audio[middle], atol=1e-4)
+    assert gui.v_details.get().splitlines()[1] == "Without processing"
+
+    # The playhead follows the sound.
+    start, end = take.start_frame / 44100, take.end_frame / 44100
+    assert gui.playing[:2] == (start, end)
+    pump(gui, until=lambda: gui.map.playhead and gui.map.playhead > start + 0.05)
+    assert gui.map.canvas.find_withtag("playhead")
+    pump(gui, until=lambda: not gui.playing)
+    assert gui.map.playhead is None and gui.play_btn["text"] == "Play"
+    assert not gui.map.canvas.find_withtag("playhead")
+
+    gui.select(None)
+    gui.listen(2.0)
+    pump(gui, until=lambda: gui.playing)
+    assert np.allclose(player.played[-1], recording[88200:], atol=1e-4)
+    gui.play_or_stop()
+    assert not gui.playing
+    gui.map.look_at(1.0, 1.0)
+    gui.play_or_stop()  # with nothing selected: from the left edge of the picture
+    pump(gui, until=lambda: gui.playing)
+    assert len(player.played[-1]) == 88200
+
+    gui.v_play.set(False)
+    count = len(player.played)
+    gui.select(gui.takes[64, 0.6])
+    settle(gui)
+    assert len(player.played) == count
+    player.broken = "no speakers"
+    gui.play_or_stop()  # stops the recording
+    gui.play_or_stop()
+    pump(gui, until=lambda: "Preparing" not in gui.v_details.get())
+    assert gui.v_details.get().endswith("Couldn't play it: no speakers") and not gui.playing
+    player.broken = ""
+
+    # When one can't be prepared, that doesn't matter to another that's wanted by then.
+    process = ps.process_take
+
+    def fail_for_c3(take, *args):
+        if take.note_name == "C3":
+            time.sleep(0.1)
+            raise RuntimeError("a riddle")
+        return process(take, *args)
+
+    monkeypatch.setattr(ps, "process_take", fail_for_c3)
+    gui.sounds.clear()
+    gui.v_play.set(True)
+    gui.select(gui.takes[60, 0.1])
+    pump(gui, until=lambda: "Preparing" not in gui.v_details.get())
+    assert gui.v_details.get().endswith("Couldn't prepare the sound: a riddle")
+    gui.select(gui.takes[60, 1.1])
+    gui.select(gui.takes[64, 0.6])
+    pump(gui, until=lambda: gui.playing)
+    assert gui.playing[0] == gui.takes[64, 0.6].start_frame / 44100
+
+    player.available = False
+    gui.play_or_stop()
+    gui.play_or_stop()
+    assert "ffplay" in gui.v_details.get()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="uses a shell script as the player")
+def test_player(tmp_path: Path, monkeypatch):
+    script, sound = tmp_path / "paplay", tmp_path / "sound.wav"
+    monkeypatch.setattr(ps.shutil, "which", lambda name: str(script) if name == "paplay" else None)
+    player = ps.Player()
+    assert player.available and player.command == [str(script)]
+    script.write_text('#!/bin/sh\necho "$1" > "$0.played"\nexec sleep 30\n')
+    script.chmod(0o755)
+    player.play(sound)
+    deadline = time.monotonic() + 10
+    while not (tmp_path / "paplay.played").exists():
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    assert player.busy and player.fault() == ""
+    process = player.process
+    player.stop()
+    assert process.returncode is not None and not player.busy  # and no zombie is left
+
+    script.write_text('#!/bin/sh\necho "first line" >&2\necho "no speakers" >&2\nexit 1\n')
+    player.play(sound)
+    player.process.wait(10)
+    assert player.fault() == "no speakers" and player.fault() == ""
+    monkeypatch.setattr(ps.shutil, "which", lambda _name: None)
+    assert os.name == "nt" or not ps.Player().available
+
+
+def test_sliders(live_gui):
+    gui = live_gui
+    row = gui.controls["min_confidence"][1]
+    row.slider.set(0.5)
+    assert gui.v_min_conf.get() == "0.5" and row.field.get() == "0.5"
+    gui.v_min_conf.set("0.75")  # typing moves the slider
+    assert row.position.get() == 0.75
+    row.slider.set(0.123)
+    assert gui.v_min_conf.get() == "0.12"
+    gui.root.update()
+    row._reset(None)
+    assert gui.v_min_conf.get() == "0.3"
+    row._nudge("<<Increment>>", None)
+    assert gui.v_min_conf.get() == "0.35"
+
+    # Nothing happens to one that's switched off.
+    row = gui.controls["comp_ratio"][1]
+    gui.notebook.select(2)
+    gui.root.update()
+    gui.v_comp.set(False)
+    click(row.slider, row.slider.winfo_width() // 2, 8)
+    assert gui.v_ratio.get() == "2"
+    gui.v_comp.set(True)
+    click(row.slider, row.slider.winfo_width() - 2, 8)
+    assert gui.v_ratio.get() == "20"
+    gui.v_comp.set(False)
+    row._reset(None)
+    assert gui.v_ratio.get() == "20"
+    gui.v_comp.set(True)
+    row._reset(None)
+    assert gui.v_ratio.get() == "2"
+
+    # All of them reach both ends, and stay within what's allowed.
+    gui.v_pitch.set(True)
+    for name, (_tab, row) in gui.controls.items():
+        if isinstance(row, ps.SliderRow):
+            for position in (0, 0.37, 1):
+                row.slider.state(["!disabled"])
+                row.slider.set(position)
+                settings, problems = gui._read_form()
+                assert not problems.get(name), name
+                assert row.position.get() == pytest.approx(position, abs=0.08)
+            assert row.show(row.high) == row.var.get()
+            row._reset(None)
+    assert gui.settings_from_form() == ps.Settings()
+
+    # Settings that can be off have a tick box, which remembers the value.
+    row = gui.controls["min_note"][1]
+    settle(gui)
+    assert not row.ticked.get() and row.slider.instate(["disabled"]) and row.note["text"] == "any"
+    row.label.invoke()
+    assert gui.v_min_note.get() == "C3"  # the lowest slice's note, so nothing changes yet
+    row.slider.set(row.position.get() + 4 / 87)
+    assert gui.v_min_note.get() == "E3"
+    settle(gui)
+    assert slices_of(gui) == [(64, 0.6)]
+    row.label.invoke()
+    assert gui.v_min_note.get() == "" and gui.settings_from_form().min_note is None
+    row.label.invoke()
+    assert gui.v_min_note.get() == "E3"
+    # The noise gate starts out above the noise of this recording.
+    gui.controls["gate_threshold_db"][1].label.invoke()
+    noise = gui.recording.quietest_db
+    assert float(gui.v_gate.get()) == pytest.approx(noise + 10, abs=1)
+
+
+def test_problems_in_the_form(live_gui):
+    gui = live_gui
+    gui.v_min_note.set("H2")
+    gui.v_tail.set("-1")
+    pump(gui, until=lambda: gui.problems)
+    assert gui.v_info_title.get() == "Please check"
+    assert gui.v_info.get().splitlines() == [
+        "Min note: invalid note 'H2' (use MIDI 0-127 or e.g. C3, F#2, Bb4)",
+        "Padding after must be >= 0"]
+    fields = {name: gui.controls[name][1].field for name in ("min_note", "tail_ms", "fade_in_ms")}
+    assert [field.instate(["invalid"]) for field in fields.values()] == [True, True, False]
+    assert slices_of(gui) == [(60, 0.1), (64, 0.6)]  # the picture waits
+    gui.run()  # leads to the first one
+    assert gui.notebook.index("current") == 0 and len(gui.errors) == 1
+    gui.v_tail.set("5")
+    gui.v_min_note.set("D3")
+    settle(gui)
+    assert not gui.problems and gui.v_info.get() == gui.TIPS
+    assert not any(field.instate(["invalid"]) for field in fields.values())
+    assert slices_of(gui) == [(64, 0.6)]
+
+
+def test_show_setting_goes_to_the_reason(live_gui):
+    gui = live_gui
+    gui.v_play.set(False)
+    for source, tab, name in (((60, 1.1), "Slice", "takes_per_pitch"),
+                              ((67, 1.6), "Detect", "min_confidence")):
+        gui.select(gui.takes[source])
+        gui.root.focus_force()
+        gui.why_btn.invoke()
+        gui.root.update()
+        assert gui.notebook.tab("current", "text") == tab
+        assert gui.root.focus_get() is gui.controls[name][1].field
+        assert gui.v_info.get() == ps.HELP[name]
+    gui.select(gui.takes[60, 0.1])
+    assert gui.why_btn.instate(["disabled"])
+
+
+def test_every_setting_has_a_control_and_an_explanation(make_gui, monkeypatch):
+    texts = []
+    explain = ps.PitchSplitterGUI._explain
+    monkeypatch.setattr(ps.PitchSplitterGUI, "_explain", lambda self, widgets, title, text: (
+        texts.append(text), explain(self, widgets, title, text)))
+    gui = make_gui()
+    names = {field.name for field in fields(ps.Settings)} - {"dry_run"}
+    assert set(ps.HELP) == names == set(gui.controls) and set(ps.HELP.values()) < set(texts)
+    assert ps.SOUND_SETTINGS < names | {"dry_run"} and set(ps.LEFT_OUT_AS) < names
+    # The window keeps its layout, whichever of them the Info box shows.
+    gui.root.update()
+    height = gui.notebook.winfo_height()
+    for text in texts:
+        gui._info("Title", text)
+        gui.root.update_idletasks()
+        assert gui.notebook.winfo_height() == height, text
+
+
+def test_presets(live_gui, tmp_path: Path, monkeypatch):
+    gui = live_gui
+    for name, changes in ps.STARTING_POINTS.items():
+        gui._start_from(name)
+        settle(gui)
+        assert gui.settings_from_form() == ps.Settings(**changes)
+        assert gui.v_preset.get() == f"Preset: {name}"
+    gui.v_takes.set("7")
+    settle(gui)
+    assert gui.v_preset.get() == "Preset: Every take, untouched (changed)"
+    choose(monkeypatch, gui, tmp_path / "seven.json")
+    gui.save_preset()
+    settle(gui)
+    assert gui.v_preset.get() == "Preset: seven"
+    gui.reset_defaults()
+    gui.load_preset()
+    settle(gui)
+    assert gui.v_preset.get() == "Preset: seven" and gui.v_takes.get() == "7"
+
+
+def test_note_names_change_everywhere(live_gui):
+    gui = live_gui
+    gui.v_min_note.set("C3")
+    gui.v_max_note.set("72")
+    settle(gui)
+    tab, ableton = gui.controls["note_naming"]
+    standard = tab.winfo_children()[1]
+    for button, low in ((standard, "C4"), (ableton, "C3")):
+        button.invoke()
+        settle(gui)
+        assert (gui.v_min_note.get(), gui.v_max_note.get()) == (low, "72")
+        assert gui.settings_from_form().min_note == 60
+        assert rows_of(gui.slice_table)[0][2] == low
+    # A preset brings its own names.
+    gui._fill_form(ps.Settings(min_note=60, note_naming="standard"))
+    assert gui.v_min_note.get() == "C4" and gui.settings_from_form().min_note == 60
+
+
+def test_lists_can_be_sorted(live_gui):
+    gui = live_gui
+    tree = gui.other_table.tree
+    gui.select(gui.takes[72, 2.1])
+    gui.v_play.set(False)
+
+    def order(column):
+        tree.tk.call(tree.heading(column, "command"))
+        return [gui.other_table.takes[row].source for row in tree.get_children()]
+
+    assert order("confidence") == [(67, 1.6), (60, 1.1), (72, 2.1)]
+    assert order("confidence") == [(72, 2.1), (60, 1.1), (67, 1.6)]
+    assert tree.heading("confidence", "text") == "Confidence ↓"
+    gui.v_min_dur.set("50")  # and stay like that
+    settle(gui)
+    assert [row[1] for row in rows_of(gui.other_table)] == ["C3", "G3"]
+    tree.selection_set("60 1.1")
+    gui.root.update()
+    assert gui.selected == (60, 1.1)
+
+    # The arrow keys go on from the same place after a change by keyboard.
+    tree.focus_force()
+    gui.root.update()
+    tree.event_generate("<Return>")
+    settle(gui)
+    assert (60, 1.1) in slices_of(gui)
+    tree.event_generate("<Down>")
+    gui.root.update()
+    assert gui.selected == (67, 1.6)
+
+
+def test_files(live_gui, tmp_path: Path):
+    gui = live_gui
+    gui.toggle(gui.takes[72, 2.1])
+    settle(gui)
+    sf.write(str(tmp_path / "second.wav"), sine(440, duration_s=2.5), 48000)
+    (tmp_path / "notes.txt").write_text("not audio")
+    gui._choose_inputs([str(tmp_path)])
+    settle(gui)
+    assert gui.file_box["values"] == ("clip.wav", "second.wav") and gui.file_box.winfo_ismapped()
+    assert gui.shown.name == gui.file_box.get() == "clip.wav"  # stays with the shown file
+    assert gui.run_btn["text"] == "Export from 2 files" and gui.preview_btn.winfo_ismapped()
+
+    gui.file_box.current(1)
+    gui.file_box.event_generate("<<ComboboxSelected>>")
+    assert gui.root.title() == "Pitch Splitter – second.wav" and gui.map.recording is None
+    settle(gui)
+    assert gui.recording.path.name == "second.wav" and "48 kHz stereo" in gui.v_about.get()
+    assert (72, 2.1) not in slices_of(gui) and gui.undo_btn.instate(["disabled"])
+    gui._show_file(gui.files[0])
+    settle(gui)
+    assert (72, 2.1) in slices_of(gui)  # remembers the choices for each file
+
+    # A file that's saved again while another window is in use
+    sf.write(str(tmp_path / "clip.wav"), sine(440, duration_s=2.5), 44100)
+    gui.root.event_generate("<FocusIn>")
+    settle(gui)
+    assert gui.recording.duration == 2.5 and "stereo" in gui.v_about.get()
+
+    for text, message in ((tmp_path / "missing.wav", "Not found: "), ("", "choose")):
+        gui.v_inputs.set(str(text))
+        settle(gui)
+        assert message in gui.map.message
+        assert not gui.takes and gui.root.title() == "Pitch Splitter"
+        assert gui.run_btn["text"] == "Export" and gui.play_btn.instate(["disabled"])
+    (tmp_path / "broken.wav").write_bytes(b"RIFF")
+    gui.v_inputs.set(str(tmp_path / "broken.wav"))
+    settle(gui)
+    assert "broken.wav" in gui.map.message and not gui.plan
+
+
+def test_live_preview_can_be_turned_off(live_gui):
+    gui = live_gui
+    gui.v_live.set(False)
+    gui._switch_live()
+    settle(gui)
+    assert not gui.takes and gui.map.message.startswith("Live preview is off")
+    assert gui.run_btn["text"] == "Export" and gui.preview_btn.winfo_ismapped()
+    gui.v_takes.set("0")
+    settle(gui)
+    assert gui.plan is None
+    canvas = gui.map.canvas
+    assert str(canvas["cursor"]) == "hand2"
+    click(canvas, canvas.winfo_width() // 2, round(gui.map.bottom) - 20)  # on the message
+    settle(gui)
+    assert gui.v_live.get() and len(slices_of(gui)) == 3 and not str(canvas["cursor"])
+
+
+def test_empty_window_asks_for_files(make_gui, monkeypatch, tmp_path: Path):
+    sf.write(str(tmp_path / "clip.wav"), sine(261.63), 44100)
+    monkeypatch.setattr(ps, "detect_notes", lambda *_: [(0.0, 0.4, 60, 0.9, [])])
+    gui = make_gui()
+    settle(gui)
+    assert "choose" in gui.map.message and gui.v_details.get().strip() == ""
+    click(gui.map.canvas, 200, 100)  # the user changes their mind in the dialog
+    monkeypatch.setattr(gui.filedialog, "askopenfilenames",
+                        lambda **_kw: (str(tmp_path / "clip.wav"),))
+    click(gui.map.canvas, 400, 100)
+    settle(gui)
+    assert gui.v_inputs.get() == str(tmp_path / "clip.wav") and slices_of(gui) == [(60, 0.0)]
+
+
+def test_a_run_comes_before_a_look(working_gui, monkeypatch, tmp_path: Path):
+    """Only one of them works at a time, because they share what the detector has found."""
+    gui = working_gui
+    at_work, most = [], []
+    detect = ps.detect_notes
+
+    def counted(path, *args):
+        at_work.append(path)
+        most.append(len(at_work))
+        try:
+            return detect(path, *args)
+        finally:
+            at_work.remove(path)
+
+    monkeypatch.setattr(ps, "detect_notes", counted)
+    settle(gui)
+    gui._show_file(gui.files[1])  # two.wav, which waits to be released
+    pump(gui, until=gui.waiting.is_set)
+    gui.waiting.clear()
+    gui.run()
+    assert gui.running and gui.waiting_run  # it has to wait for the look to stop
+    gui.release.set()
+    pump(gui, until=lambda: not gui.running)
+    assert gui.v_status.get() == "Done: 2 folder(s) written"
+    settle(gui)
+    assert gui.plan and gui.shown.name == "two.wav"  # and the look was made up for
+    assert max(most) == 1
+
+
+def test_closing_waits_for_a_look(working_gui, monkeypatch):
+    gui = working_gui
+    destroyed = []
+    destroy = gui.root.destroy
+    monkeypatch.setattr(gui.root, "destroy", lambda: destroyed.append(1))
+    settle(gui)
+    gui._show_file(gui.files[1])
+    pump(gui, until=gui.waiting.is_set)
+    gui.close()  # without asking, as nothing gets lost
+    assert not gui.root.winfo_viewable() and not destroyed
+    gui.release.set()
+    pump(gui, until=lambda: destroyed)
+    assert not gui.busy
+    monkeypatch.setattr(gui.root, "destroy", destroy)
+
+
+def test_window_cleans_up_after_itself(live_gui):
+    gui = live_gui
+    folder = Path(gui.temp.name)
+    gui.select(gui.takes[60, 0.1])
+    pump(gui, until=lambda: gui.playing)
+    assert list(folder.glob("*.wav"))
+    stopped = []
+    gui.player.stop = lambda: stopped.append(1)
+    gui._clean_up(types.SimpleNamespace(widget=gui.root))
+    assert stopped and not folder.exists()
+
+
+def test_descriptions():
+    assert [ps.clock(*args) for args in ((0,), (62.5,), (59.996,), (3600, 0), (0.25, 1))] == [
+        "0:00.00", "1:02.50", "1:00.00", "60:00", "0:00.2"]
+    assert (ps.count_of(0, "slice"), ps.count_of(1, "slice")) == ("0 slices", "1 slice")
+    take = make_take(60, 44100, np.zeros((22050, 1)), confidence=0.876)
+    take.takes_at_pitch, take.take_rank, take.overlap_ratio = 3, 2, 0.5
+    assert ps.describe_take(take, 44100, "; ") == (
+        "C3 at 0:01.00, 0.50 s long; confidence 0.88, 50% overlapped; ranked 2 of 3 takes of C3")
+    assert ps.describe_processing({}) == "Without processing"
+    assert ps.describe_processing({
+        "gain_db": 3.21, "comp_max_gr_db": 2.0, "pitch_shift_cents": -12.4,
+        "pitch_offset_cents": 12.4, "peak_limit_db": -1.5, "gated_ms": 40}) == (
+        "Processing: +3.2 dB of gain, compressed by up to 2.0 dB, pitch moved by -12 cents, "
+        "-1.5 dB for the peak ceiling, 40 ms silenced by the gate")
+    for offset, text in ((None, "left alone"), (1.0, "already in tune")):
+        info = {"pitch_shift_cents": 0, "pitch_offset_cents": offset}
+        assert text in ps.describe_processing(info)
 
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs ffmpeg")

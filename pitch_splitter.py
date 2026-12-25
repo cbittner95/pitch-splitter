@@ -24,11 +24,14 @@ default normalization or pitch correction is skipped with a warning):
   - Rubber Band CLI: needed for --pitch-correct (alongside librosa).
       macOS: brew install rubberband   Debian/Ubuntu: sudo apt install rubberband-cli
   - tkinter: needed only for the GUI (Debian/Ubuntu: sudo apt install python3-tk).
+      To drop files on its window, also: pip install tkinterdnd2
 
 Usage:
     GUI (needs a display):
         python pitch_splitter.py            (or: python pitch_splitter.py --gui)
-    Choose input files or a folder, set options, press Run.
+    Choose audio files or a folder. The window shows every note found in them,
+    and which of them become slices with the current settings. Click one to hear
+    it, and press Export when you like what you see.
 
     Command-line mode (no dialogs, no display, no tkinter needed):
         python pitch_splitter.py INPUT... [-o OUTPUT_PARENT_DIR] [options]
@@ -135,6 +138,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import traceback
 from bisect import bisect_left
 from collections import Counter
@@ -245,6 +249,9 @@ class Take:
     takes_at_pitch: int = 0   # candidates of this pitch before selection
     filename: str = ""
     processing: dict = field(default_factory=dict)
+    source: tuple[int, float] | None = None  # the detected note it comes from: (pitch, start)
+    left_out: str = ""        # the setting that leaves it out ("picks": the user), if any
+    why: str = ""             # the reason for that in words, or that the user added it
 
 
 # ---------------------------------------------------------------------------
@@ -449,6 +456,8 @@ DETECTOR_MIN_NOTE_S = 0.1277     # it drops shorter notes unless told otherwise.
 DETECTOR_MIN_FRAMES = 2          # ... and below this it reports mostly noise
 MAX_CACHED_DETECTIONS = 100
 _DETECTIONS: dict[tuple, list] = {}  # recent results, so a run after a preview is quick
+MAX_CACHED_WINDOWS = 400         # about 10 minutes, which take 120 MB
+_ANSWERS: dict[str, list] = {}   # what the network said about each window of recent files
 
 
 @functools.lru_cache(maxsize=1)
@@ -463,12 +472,25 @@ def _detector_model():
     return Model(ICASSP_2022_MODEL_PATH)
 
 
+@functools.lru_cache(maxsize=32)
+def _digest(path: Path, _size: int, _modified_ns: int) -> str:
+    """Tells a file's contents from others'. Remembered until the file changes."""
+    digest = hashlib.sha1()
+    with open(path, "rb") as f:
+        while chunk := f.read(1 << 20):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def detect_notes(audio_path: Path, s: Settings, progress=lambda _fraction: None) -> list:
     """Run basic-pitch and return its note events.
 
     Each event is (start_s, end_s, midi_pitch, amplitude, pitch_bends, onset), where
     onset is how sure basic-pitch is that a note starts there (0-1, None if unknown).
     `progress` is called with the fraction done as the detector moves along.
+
+    Results are remembered, and so is what the network said about the latest files: the
+    thresholds only matter after that, so trying others on them is quick.
     """
     options = {"onset_threshold": s.onset_threshold, "frame_threshold": s.frame_threshold}
     if s.min_duration_s < DETECTOR_MIN_NOTE_S:
@@ -477,11 +499,9 @@ def detect_notes(audio_path: Path, s: Settings, progress=lambda _fraction: None)
         frames = max(DETECTOR_MIN_FRAMES, int(s.min_duration_s / DETECTOR_FRAME_S) - 1)
         options["minimum_note_length"] = frames * DETECTOR_FRAME_S * 1000
 
-    digest = hashlib.sha1()
-    with open(audio_path, "rb") as f:
-        while chunk := f.read(1 << 20):
-            digest.update(chunk)
-    key = (digest.hexdigest(), *options.items())
+    about = os.stat(audio_path)
+    digest = _digest(audio_path, about.st_size, about.st_mtime_ns)
+    key = (digest, *options.items())
     if key not in _DETECTIONS:
         from basic_pitch.inference import predict  # imported late because it's slow
 
@@ -492,10 +512,20 @@ def detect_notes(audio_path: Path, s: Settings, progress=lambda _fraction: None)
             windows = math.ceil(sf.info(str(audio_path)).duration * 22050 / DETECTOR_WINDOW)
             started = itertools.count()
             plain_predict = model.predict
+            answers = _ANSWERS.pop(digest, [])
+            while _ANSWERS and sum(map(len, _ANSWERS.values())) + windows > MAX_CACHED_WINDOWS:
+                del _ANSWERS[next(iter(_ANSWERS))]  # the file that was used the longest ago
+            _ANSWERS[digest] = answers
 
             def counted_predict(window):
-                progress(min(1.0, next(started) / max(1, windows)))
-                return plain_predict(window)
+                number = next(started)
+                progress(min(1.0, number / max(1, windows)))
+                if number < len(answers):
+                    return answers[number]
+                answer = plain_predict(window)
+                if number < MAX_CACHED_WINDOWS:
+                    answers.append(answer)
+                return answer
 
             model = copy.copy(model)
             model.predict = counted_predict
@@ -590,7 +620,8 @@ def explained_by(power: dict[int, np.ndarray], pitch: int, other: int) -> np.nda
 class Listener:
     """Judges detected notes by the recording itself, roughly the way an ear does.
 
-    `onsets` holds how sure basic-pitch is that a note starts, by (pitch, start)."""
+    `onsets` holds how sure basic-pitch is that a note starts, by (pitch, start). What it
+    has measured it remembers, so trying other settings on the same recording is quick."""
 
     def __init__(self, audio: np.ndarray, sr: int, onset_threshold: float = ONSET_THRESHOLD,
                  onsets: dict[tuple[int, float], float] | None = None):
@@ -599,6 +630,8 @@ class Listener:
         self.hz = PITCH_HZ[:, np.newaxis] * np.arange(1, PARTIALS + 1)
         self.gain = 10 ** (ear_gain_db(self.hz) / 10) * (self.hz < 0.475 * sr)
         self.rises: dict[tuple[int, float], float] = {}
+        self.heard: dict[tuple[float, float], dict[int, np.ndarray]] = {}
+        self.attacks: dict[float, float] = {}
 
     def sound(self, first: int, count: int) -> np.ndarray:
         """`count` samples from `first` on, in mono, and silent beyond the recording's ends."""
@@ -616,16 +649,20 @@ class Listener:
 
     def partials(self, start: float, end: float, pitches) -> dict[int, np.ndarray]:
         """The power of the partials of each of these pitches as a note begins."""
-        first = int(round((start + 0.01) * self.sr))
-        last = int(round(min(end, start + LISTEN_S) * self.sr))
-        window = hann(max(8, last - first))
-        spectrum = np.fft.rfft(self.sound(first, window.size) * window,
-                               fft_size(2 * LISTEN_S * self.sr))
-        power = np.abs(spectrum * 2 / window.sum()) ** 2
-        # Only peaks count, not the slopes of a loud neighbor.
-        inner = power[1:-1]
-        power[1:-1] = np.where((inner >= power[:-2]) & (inner >= power[2:]), inner, 0)
-        return {pitch: self.near(power, self.hz[pitch]) for pitch in pitches}
+        heard = self.heard.setdefault((start, end), {})
+        new = [pitch for pitch in pitches if pitch not in heard]
+        if new:
+            first = int(round((start + 0.01) * self.sr))
+            last = int(round(min(end, start + LISTEN_S) * self.sr))
+            window = hann(max(8, last - first))
+            spectrum = np.fft.rfft(self.sound(first, window.size) * window,
+                                   fft_size(2 * LISTEN_S * self.sr))
+            power = np.abs(spectrum * 2 / window.sum()) ** 2
+            # Only peaks count, not the slopes of a loud neighbor.
+            inner = power[1:-1]
+            power[1:-1] = np.where((inner >= power[:-2]) & (inner >= power[2:]), inner, 0)
+            heard.update((pitch, self.near(power, self.hz[pitch])) for pitch in new)
+        return {pitch: heard[pitch] for pitch in pitches}
 
     def loudness(self, power: dict[int, np.ndarray], pitch: int) -> tuple[float, float]:
         """How loud a note's partials are to the ear: (the part of them that the other
@@ -655,6 +692,12 @@ class Listener:
         onset = self.onsets.get((pitch, start), self.onset_threshold)
         return (onset + ATTACK_PER_DB * min(20, self.rise_db(pitch, start))
                 >= self.onset_threshold + ATTACK_MARGIN)
+
+    def attacks_near(self, starts: list[float]) -> dict[float, float]:
+        """Where the attack near each detected note start begins: see find_attacks()."""
+        new = [start for start in starts if start not in self.attacks]
+        self.attacks.update(zip(new, find_attacks(self.audio, self.sr, new)))
+        return {start: self.attacks[start] for start in starts}
 
 
 def join_split_notes(events: list[tuple], listener: Listener) -> list[tuple]:
@@ -896,8 +939,10 @@ def find_attacks(audio: np.ndarray, sr: int, starts: list[float]) -> list[float]
 
 def rank_and_select(
     takes: list[Take], rank_by: str, takes_per_pitch: int, sr: int = 44100,
+    always: frozenset | set = frozenset(),
 ) -> list[Take]:
-    """Score takes within each pitch, set take_rank, and keep the best N per pitch."""
+    """Score takes within each pitch, set take_rank, and keep the best N per pitch as well
+    as those whose source is in `always`."""
     groups: dict[int, list[Take]] = {}
     for t in takes:
         groups.setdefault(t.pitch, []).append(t)
@@ -927,7 +972,8 @@ def rank_and_select(
         for rank, t in enumerate(group, start=1):
             t.take_rank = rank
             t.takes_at_pitch = len(group)
-        kept.extend(group if takes_per_pitch <= 0 else group[:takes_per_pitch])
+        kept.extend(t for t in group if takes_per_pitch <= 0
+                    or t.take_rank <= takes_per_pitch or t.source in always)
     return kept
 
 
@@ -1182,7 +1228,7 @@ def correct_whole_recording(
     (audio, offset, shift) in cents.
     """
     offsets = []
-    for n, (start_s, end_s, pitch, _conf, _overlap, bend_cents) in enumerate(notes):
+    for n, (start_s, end_s, pitch, _conf, _overlap, bend_cents, *_source) in enumerate(notes):
         progress(n / len(notes))
         if _bends_too_much(bend_cents, s):
             continue
@@ -1360,6 +1406,239 @@ def write_sampler_map(
 # ---------------------------------------------------------------------------
 # Pipeline
 # ---------------------------------------------------------------------------
+@dataclass
+class Choice:
+    """Which detected notes get a slice: see choose_notes(). A note here is a tuple of
+    (start, end, pitch, confidence, overlap, bend, source)."""
+    notes: list[tuple]
+    left_out: list[tuple[tuple, str, str]]  # (note, the setting that leaves it out, why)
+    picked: set[tuple[int, float]]          # sources that get a slice whatever the settings say
+    attacks: dict[float, float]             # detected start -> attack, when snapping to those
+    keys: list[str]                         # the two musical keys that fit the notes best
+    key_is_clear: bool
+
+
+PICK_SLACK_S = 0.05  # how far other detector settings may move a note that was picked by hand
+
+
+def source_of(event: tuple) -> tuple[int, float]:
+    """What tells a detected note (start, end, pitch, ...) from all others."""
+    return event[2], event[0]
+
+
+def find_picks(picks: dict[tuple[int, float], bool],
+               events: list[tuple]) -> dict[tuple[int, float], bool]:
+    """The user's choices for these detected notes, by each note's own (pitch, start)."""
+    found = {}
+    for (pitch, start), wanted in picks.items():
+        nearest = min((event[0] for event in events if event[2] == pitch),
+                      key=lambda other: abs(other - start), default=math.inf)
+        if abs(nearest - start) <= PICK_SLACK_S:
+            found[pitch, nearest] = wanted
+    return found
+
+
+def choose_notes(note_events: list, listener: Listener, s: Settings, log=print, warn=print,
+                 picks: dict[tuple[int, float], bool] | None = None) -> Choice:
+    """Decide which detected notes get a slice, as far as that can be told before they're
+    cut out and compared (see cut_takes).
+
+    `picks` holds the user's own choices, by a note's (pitch, start): True gives it a
+    slice whatever the settings say, and False leaves it out."""
+    events: list[tuple[float, float, int, float, float | None]] = []
+    onsets: dict[tuple[int, float], float] = {}
+    out_of_range = 0
+    for start, end, pitch, amp, *extra in note_events:
+        pitch_int = int(pitch)
+        if not 0 <= pitch_int <= 127:
+            out_of_range += 1
+            continue
+        bends, onset = (*extra, None, None)[:2]
+        events.append((
+            float(start), float(end), pitch_int, float(amp), bend_range_cents_of(bends),
+        ))
+        if onset is not None:
+            onsets[pitch_int, float(start)] = onset
+    if out_of_range:
+        warn(f"Skipped {out_of_range} detected note(s) outside MIDI range 0-127.")
+
+    if s.merge_gap_ms is not None:
+        before_merge = len(events)
+        events = merge_close_same_pitch(events, s.merge_gap_ms)
+        if len(events) < before_merge:
+            log(f"Merged notes:  {before_merge - len(events)} same-pitch duplicate(s) "
+                f"(gap <= {s.merge_gap_ms} ms)")
+    listener.onset_threshold, listener.onsets = s.onset_threshold, onsets
+    if s.audible_only or s.snap_edges:
+        before_merge = len(events)
+        events = join_split_notes(events, listener)
+        if len(events) < before_merge:
+            log(f"Joined notes:  {before_merge - len(events)} continued without a new attack")
+
+    found = events
+    reasons: dict[tuple[int, float], tuple[str, str]] = {}  # source -> (setting, why)
+    confident = [event for event in events if event[3] >= s.min_confidence]
+    if s.audible_only:
+        events = leave_out_overtones(confident, listener, s.min_confidence)
+        if len(events) < len(confident):
+            log(f"Left out:      {len(confident) - len(events)} that a listener would hardly "
+                "hear as notes, such as overtones")
+        reasons.update((source_of(event), (
+            "audible_only", "hardly heard as a note of its own, such as an overtone"))
+            for event in set(confident) - set(events))
+        confident = events
+    reasons.update((source_of(event), ("min_confidence", f"confidence {event[3]:.2f} is below "
+                                   f"Min confidence ({s.min_confidence:g})"))
+                   for event in found if event[3] < s.min_confidence)
+
+    overlaps = {source_of(event): overlap
+                for event, overlap in zip(events, compute_overlap_ratios(events))}
+
+    def note_from(event: tuple) -> tuple:
+        return (*event[:4], overlaps.get(source_of(event)), event[4], source_of(event))
+
+    picked = find_picks(picks or {}, found)
+    unwanted = {source for source, wanted in picked.items() if not wanted}
+    reasons.update(dict.fromkeys(unwanted, ("picks", "left out by you")))
+    notes = [note_from(event) for event in confident if source_of(event) not in unwanted]
+    if s.one_per_chord:
+        strongest = strongest_of_chords(notes, listener)
+        log(f"Chords:        {len(notes) - len(strongest)} note(s) left out, as each chord gets "
+            "one slice, for its strongest note")
+        reasons.update(dict.fromkeys(
+            {note[-1] for note in notes} - {note[-1] for note in strongest},
+            ("one_per_chord", "another note of its chord is stronger")))
+        notes = strongest
+
+    def flaw(note: tuple) -> tuple[str, str] | None:
+        """The first of the other filters that a note doesn't pass, and why."""
+        start, end, pitch, _amp, overlap, *_rest = note
+        if (end - start) < s.min_duration_s:
+            return "min_duration_s", f"shorter than Min duration ({s.min_duration_s * 1000:g} ms)"
+        if s.min_note is not None and pitch < s.min_note:
+            return "min_note", f"below Min note ({midi_to_note_name(s.min_note, s.note_naming)})"
+        if s.max_note is not None and pitch > s.max_note:
+            return "max_note", f"above Max note ({midi_to_note_name(s.max_note, s.note_naming)})"
+        if s.max_overlap is not None and overlap > s.max_overlap:
+            return "max_overlap", (f"other notes overlap {overlap:.0%} of it, and Max overlap "
+                                   f"is {s.max_overlap:g}")
+        return None
+
+    candidates = []
+    for note in notes:
+        if reason := flaw(note):
+            reasons[note[-1]] = reason
+        else:
+            candidates.append(note)
+
+    if picked:
+        chosen = {note[-1] for note in candidates}
+        for event in found:
+            source = source_of(event)
+            if picked.get(source) and source not in chosen:
+                others = [other for other in events if source_of(other) != source]
+                overlaps[source] = compute_overlap_ratios([*others, event])[-1]
+                candidates.append(note_from(event))
+                reasons.pop(source, None)
+        log(f"Your choices:  {len(picked) - len(unwanted)} note(s) added, "
+            f"{len(unwanted)} left out")
+    log(f"Notes kept:    {len(candidates)} "
+        f"(min duration {s.min_duration_s}s, min confidence {s.min_confidence})")
+
+    counts = Counter(c[2] for c in candidates)
+    if counts:
+        log("Pitches:       " + ", ".join(
+            midi_to_note_name(p, s.note_naming) + (f" x{n}" if n > 1 else "")
+            for p, n in sorted(counts.items())))
+
+    keys, key_is_clear = estimate_key(confident)
+    if keys:
+        log("Key:           " + (f"{keys[0]} (estimate)" if key_is_clear
+                                 else f"unclear, perhaps {keys[0]} or {keys[1]}"))
+
+    starts = {event[0] for event in confident} | {note[0] for note in candidates}
+    return Choice(
+        notes=candidates,
+        left_out=[(note_from(event), *reasons[source_of(event)])
+                  for event in found if source_of(event) in reasons],
+        picked=set(picked) - unwanted,
+        attacks=listener.attacks_near(sorted(starts)) if s.snap_edges else {},
+        keys=keys, key_is_clear=key_is_clear,
+    )
+
+
+def cut_takes(choice: Choice, audio: np.ndarray, sr: int, s: Settings,
+              log=print) -> tuple[list[Take], list[Take]]:
+    """Cut the chosen notes out of the recording, and keep the best takes of each pitch.
+
+    Returns the takes that get a slice, in the order and with the names of their files,
+    and a take for every other note, which says why that is left out."""
+    pre = int(round(s.pre_roll_ms / 1000.0 * sr))
+    tail = int(round(s.tail_ms / 1000.0 * sr))
+    attacks = sorted(choice.attacks.values())
+
+    def cut(note: tuple, left_out: str = "", why: str = "") -> Take:
+        # NOTE: this slices the ORIGINAL mixed waveform. basic-pitch tells us
+        # *when* each note sounds, but it does not separate sources, so any
+        # other notes overlapping this time window (chords, bass, drums, reverb
+        # tails, ...) will still be audible in the slice.
+        start_s, end_s, pitch, conf, overlap, bend_cents, source = note
+        end_frame = min(audio.shape[0], int(round(end_s * sr)) + tail)
+        if start_s in choice.attacks:
+            start_s = choice.attacks[start_s]
+            # End just before the attack of a note that starts as this one ends, but
+            # keep the minimum duration and at least half of the note.
+            earliest = max(start_s + s.min_duration_s, (start_s + end_s) / 2, end_s - SNAP_TRIM_S)
+            following = bisect_left(attacks, earliest)
+            if following < len(attacks):
+                end_frame = min(end_frame, int(round((attacks[following] - 0.004) * sr)))
+        start_frame = max(0, int(round(start_s * sr)) - pre)
+        return Take(
+            pitch, midi_to_note_name(pitch, s.note_naming), conf, start_frame, end_frame,
+            audio[start_frame:end_frame], overlap_ratio=overlap, bend_range_cents=bend_cents,
+            source=source, left_out=left_out, why=why,
+        )
+
+    takes, others = [], []
+    for note, left_out, why in (*((note, "", "") for note in choice.notes), *choice.left_out):
+        take = cut(note, left_out, why)
+        if take.end_frame <= take.start_frame:
+            continue
+        if left_out:
+            others.append(take)
+            continue
+        take.peak_db = to_db(peak_of(take.audio))
+        if s.gate_threshold_db is not None and take.peak_db < s.gate_threshold_db:
+            take.left_out = "gate_threshold_db"  # the gate would silence all of it
+            take.why = f"never gets as loud as the noise gate ({s.gate_threshold_db:g} dBFS)"
+            others.append(take)
+            continue
+        take.rms_db = to_db(rms_of(take.audio))
+        takes.append(take)
+    if s.gate_threshold_db is not None:
+        too_quiet = sum(take.left_out == "gate_threshold_db" for take in others)
+        log(f"Noise gate:    {s.gate_threshold_db:g} dBFS (the recording's quietest parts reach "
+            f"about {quietest_level(audio, sr):.0f}); {too_quiet} note(s) dropped as too quiet")
+
+    kept = rank_and_select(takes, s.rank_by, s.takes_per_pitch, sr=sr, always=choice.picked)
+    if s.takes_per_pitch > 0:
+        log(f"Takes kept:    {len(kept)} (best {s.takes_per_pitch} per pitch, "
+            f"ranked by {s.rank_by})")
+    # Sort by pitch, then by time, so slice indices follow the browser order.
+    kept.sort(key=lambda t: (t.pitch, t.start_frame))
+    for idx, t in enumerate(kept, start=1):
+        t.filename = f"{t.pitch:03d}_{t.note_name}_{idx:03d}.wav"
+        if t.source in choice.picked:
+            t.why = "added by you"
+    for t in takes:
+        if not t.filename:
+            t.left_out = "takes_per_pitch"
+            t.why = (f"ranked {t.take_rank} of {t.takes_at_pitch} takes of {t.note_name}, and "
+                     f"Takes per pitch keeps {s.takes_per_pitch}")
+            others.append(t)
+    return kept, others
+
+
 def _slice_entry(t: Take, sr: int) -> dict:
     slice_start, slice_end = t.start_frame / sr, t.end_frame / sr
     return {
@@ -1384,12 +1663,14 @@ def _slice_entry(t: Take, sr: int) -> dict:
 
 
 def process(input_path: Path, parent_dir: Path, settings: Settings | None = None,
-            log=print, progress=None) -> dict:
+            log=print, progress=None,
+            picks: dict[tuple[int, float], bool] | None = None) -> dict:
     """Detect notes in input_path and write slices to a new folder in parent_dir.
 
     `log` receives every progress message (the GUI passes a thread-safe one).
     `progress` is called often with the fraction done so far. It may raise an
     exception (such as Cancelled) to stop the run, which then leaves no output.
+    `picks` adds or leaves out single notes: see choose_notes().
     Returns a summary dict (output folder, counts, settings, and one entry per slice).
     """
     s = settings or Settings()
@@ -1418,129 +1699,14 @@ def process(input_path: Path, parent_dir: Path, settings: Settings | None = None
         note_events = detect_notes(analysis_path, s, stage(0.0, 1.0 if s.dry_run else 0.4))
     log(f"Notes detected: {len(note_events)}")
 
-    valid_events: list[tuple[float, float, int, float, float | None]] = []
-    onsets: dict[tuple[int, float], float] = {}
-    out_of_range = 0
-    for start, end, pitch, amp, *extra in note_events:
-        pitch_int = int(pitch)
-        if not 0 <= pitch_int <= 127:
-            out_of_range += 1
-            continue
-        bends, onset = (*extra, None, None)[:2]
-        valid_events.append((
-            float(start), float(end), pitch_int, float(amp), bend_range_cents_of(bends),
-        ))
-        if onset is not None:
-            onsets[pitch_int, float(start)] = onset
-    if out_of_range:
-        msg = f"Skipped {out_of_range} detected note(s) outside MIDI range 0-127."
-        warn(msg)
-
-    if s.merge_gap_ms is not None:
-        before_merge = len(valid_events)
-        valid_events = merge_close_same_pitch(valid_events, s.merge_gap_ms)
-        if len(valid_events) < before_merge:
-            log(f"Merged notes:  {before_merge - len(valid_events)} same-pitch duplicate(s) "
-                f"(gap <= {s.merge_gap_ms} ms)")
-    listener = Listener(audio, sr, s.onset_threshold, onsets)
-    if s.audible_only or s.snap_edges:
-        before_merge = len(valid_events)
-        valid_events = join_split_notes(valid_events, listener)
-        if len(valid_events) < before_merge:
-            log(f"Joined notes:  {before_merge - len(valid_events)} continued without a new attack")
-    if s.audible_only:
-        confident = [event for event in valid_events if event[3] >= s.min_confidence]
-        valid_events = leave_out_overtones(confident, listener, s.min_confidence)
-        if len(valid_events) < len(confident):
-            log(f"Left out:      {len(confident) - len(valid_events)} that a listener would hardly "
-                "hear as notes, such as overtones")
-
-    overlaps = compute_overlap_ratios(valid_events)
-    notes = [(*event[:4], overlap, event[4]) for event, overlap in zip(valid_events, overlaps)
-             if event[3] >= s.min_confidence]
-    if s.one_per_chord:
-        before_choice = len(notes)
-        notes = strongest_of_chords(notes, listener)
-        log(f"Chords:        {before_choice - len(notes)} note(s) left out, as each chord gets "
-            "one slice, for its strongest note")
-    candidates = []
-    for note in notes:
-        start, end, pitch_int, _amp, overlap, _bend_cents = note
-        if (end - start) < s.min_duration_s:
-            continue
-        if s.min_note is not None and pitch_int < s.min_note:
-            continue
-        if s.max_note is not None and pitch_int > s.max_note:
-            continue
-        if s.max_overlap is not None and overlap > s.max_overlap:
-            continue
-        candidates.append(note)
-    log(f"Notes kept:    {len(candidates)} "
-        f"(min duration {s.min_duration_s}s, min confidence {s.min_confidence})")
-
-    counts = Counter(c[2] for c in candidates)
-    if counts:
-        log("Pitches:       " + ", ".join(
-            midi_to_note_name(p, s.note_naming) + (f" x{n}" if n > 1 else "")
-            for p, n in sorted(counts.items())))
-
-    confident = [event for event in valid_events if event[3] >= s.min_confidence]
-    keys, key_is_clear = estimate_key(confident)
-    if keys:
-        log("Key:           " + (f"{keys[0]} (estimate)" if key_is_clear
-                                 else f"unclear, perhaps {keys[0]} or {keys[1]}"))
-
-    snapped: dict[float, float] = {}  # detected start -> attack
-    if s.snap_edges:
-        starts = sorted({event[0] for event in confident})
-        snapped = dict(zip(starts, find_attacks(audio, sr, starts)))
-    attacks = sorted(snapped.values())
-
+    choice = choose_notes(note_events, Listener(audio, sr), s, log, warn, picks)
     global_offset, global_shift = None, None
     slicing = stage(0.4, 1.0)
-    if s.pitch_correct and s.pitch_correct_stage == "before" and candidates and not s.dry_run:
+    if s.pitch_correct and s.pitch_correct_stage == "before" and choice.notes and not s.dry_run:
         audio, global_offset, global_shift = correct_whole_recording(
-            audio, sr, candidates, s, log, stage(0.4, 0.8))
+            audio, sr, choice.notes, s, log, stage(0.4, 0.8))
         slicing = stage(0.8, 1.0)
-
-    pre = int(round(s.pre_roll_ms / 1000.0 * sr))
-    tail = int(round(s.tail_ms / 1000.0 * sr))
-    takes, too_quiet = [], 0
-    for start_s, end_s, pitch, conf, overlap, bend_cents in candidates:
-        # NOTE: this slices the ORIGINAL mixed waveform. basic-pitch tells us
-        # *when* each note sounds, but it does not separate sources, so any
-        # other notes overlapping this time window (chords, bass, drums, reverb
-        # tails, ...) will still be audible in the slice.
-        end_frame = min(total_frames, int(round(end_s * sr)) + tail)
-        if s.snap_edges:
-            start_s = snapped[start_s]
-            # End just before the attack of a note that starts as this one ends, but
-            # keep the minimum duration and at least half of the note.
-            earliest = max(start_s + s.min_duration_s, (start_s + end_s) / 2, end_s - SNAP_TRIM_S)
-            following = bisect_left(attacks, earliest)
-            if following < len(attacks):
-                end_frame = min(end_frame, int(round((attacks[following] - 0.004) * sr)))
-        start_frame = max(0, int(round(start_s * sr)) - pre)
-        if end_frame <= start_frame:
-            continue
-        seg = audio[start_frame:end_frame]
-        peak_db = to_db(peak_of(seg))
-        if s.gate_threshold_db is not None and peak_db < s.gate_threshold_db:
-            too_quiet += 1  # the gate would silence all of it
-            continue
-        takes.append(Take(
-            pitch, midi_to_note_name(pitch, s.note_naming), conf, start_frame, end_frame, seg,
-            rms_db=to_db(rms_of(seg)), peak_db=peak_db,
-            overlap_ratio=overlap, bend_range_cents=bend_cents,
-        ))
-    if s.gate_threshold_db is not None:
-        log(f"Noise gate:    {s.gate_threshold_db:g} dBFS (the recording's quietest parts reach "
-            f"about {quietest_level(audio, sr):.0f}); {too_quiet} note(s) dropped as too quiet")
-
-    takes = rank_and_select(takes, s.rank_by, s.takes_per_pitch, sr=sr)
-    if s.takes_per_pitch > 0:
-        log(f"Takes kept:    {len(takes)} (best {s.takes_per_pitch} per pitch, "
-            f"ranked by {s.rank_by})")
+    takes, others = cut_takes(choice, audio, sr, s, log)
     if not takes:
         msg = (
             "No notes passed the filters."
@@ -1548,11 +1714,6 @@ def process(input_path: Path, parent_dir: Path, settings: Settings | None = None
             else "No notes passed the filters; no slices were written."
         )
         warn(msg)
-    # Sort by pitch, then by time, so slice indices follow the browser order.
-    takes.sort(key=lambda t: (t.pitch, t.start_frame))
-
-    for idx, t in enumerate(takes, start=1):
-        t.filename = f"{t.pitch:03d}_{t.note_name}_{idx:03d}.wav"
 
     slices: list[dict] = []
     summary = {
@@ -1568,9 +1729,10 @@ def process(input_path: Path, parent_dir: Path, settings: Settings | None = None
         "sample_rate": sr,
         "channels": channels,
         "notes_detected": len(note_events),
-        "notes_passed_filters": len(candidates) - too_quiet,
+        "notes_passed_filters": len(choice.notes) - sum(
+            take.left_out == "gate_threshold_db" for take in others),
         "notes_kept": len(takes),
-        "estimated_key": keys[0] if key_is_clear else None,
+        "estimated_key": choice.keys[0] if choice.key_is_clear else None,
         "global_pitch_offset_cents": None if global_offset is None else round(global_offset, 1),
         "global_pitch_shift_cents": None if global_shift is None else round(global_shift, 1),
         "settings": asdict(s),
@@ -2208,20 +2370,913 @@ def format_number(value: float | None) -> str:
     return short if float(short) == value else repr(value)
 
 
+def clock(seconds: float, digits: int = 2) -> str:
+    """Minutes and seconds, such as 1:02.50."""
+    minutes, seconds = divmod(round(seconds, digits), 60)
+    return f"{minutes:.0f}:{seconds:0{digits + 3 if digits else 2}.{digits}f}"
+
+
+def count_of(number: int, thing: str) -> str:
+    return f"{number} {thing}{'' if number == 1 else 's'}"
+
+
+def no_log(_message) -> None:
+    """For functions that report what they do, when nobody needs to know."""
+
+
+def version_of(path: Path) -> tuple[int, int] | None:
+    """Changes when the file does. None if it isn't there."""
+    try:
+        about = os.stat(path)
+    except OSError:
+        return None
+    return about.st_size, about.st_mtime_ns
+
+
+class Recording:
+    """An input file, decoded, and what has been measured in it so far."""
+
+    def __init__(self, path: Path, folder: Path):
+        self.path, self.version = path, version_of(path)
+        self.audio, self.sr, self.analysis_path, _decoder = load_audio(path, folder, no_log)
+        self.duration = self.audio.shape[0] / self.sr
+        self.quietest_db = quietest_level(self.audio, self.sr)
+        self.listener = Listener(self.audio, self.sr)
+        # The peak level of each millisecond or so, to draw the waveform from
+        hop = max(1, round(self.sr / 1000))
+        self.peak_s = hop / self.sr
+        self.peaks = (np.maximum.reduceat(np.abs(self.audio).max(axis=1),
+                                          np.arange(0, self.audio.shape[0], hop))
+                      if self.audio.size else np.zeros(1))
+
+    def __str__(self) -> str:
+        channels = self.audio.shape[1]
+        return (f"{clock(self.duration)}  ·  {self.sr / 1000:g} kHz "
+                + {1: "mono", 2: "stereo"}.get(channels, f"{channels} channels"))
+
+
+@dataclass
+class Plan:
+    """What a run would make of a recording."""
+    recording: Recording
+    picks: dict[tuple[int, float], bool]
+    choice: Choice
+    slices: list[Take]
+    others: list[Take]  # the notes that don't become slices
+
+
+def describe_take(take: Take, sr: int, separator: str = "  ·  ") -> str:
+    """What there is to say about a take."""
+    parts = [f"{take.note_name} at {clock(take.start_frame / sr)}, "
+             f"{(take.end_frame - take.start_frame) / sr:.2f} s long",
+             f"confidence {take.confidence:.2f}" + (
+                 "" if take.overlap_ratio is None else f", {take.overlap_ratio:.0%} overlapped")]
+    if take.left_out:
+        parts.append(f"No slice: {take.why}")
+    elif take.takes_at_pitch > 1:
+        parts.append(f"ranked {take.take_rank} of {take.takes_at_pitch} takes of {take.note_name}")
+    else:
+        parts.append(f"the only take of {take.note_name}")
+    if take.why and not take.left_out:
+        parts[-1] += f", {take.why}"
+    return separator.join(parts)
+
+
+def describe_processing(info: dict) -> str:
+    """What processing did to a slice."""
+    parts = []
+    if "gain_db" in info:
+        parts.append(f"{info['gain_db']:+.1f} dB of gain")
+    if "comp_max_gr_db" in info:
+        parts.append(f"compressed by up to {info['comp_max_gr_db']:.1f} dB")
+    if "pitch_shift_cents" in info:
+        shift, offset = info["pitch_shift_cents"], info["pitch_offset_cents"]
+        parts.append(f"pitch moved by {shift:+.0f} cents" if shift
+                     else "pitch left alone" if offset is None else "pitch already in tune")
+    if info.get("peak_limit_db"):
+        parts.append(f"{info['peak_limit_db']:.1f} dB for the peak ceiling")
+    if info.get("gated_ms"):
+        parts.append(f"{info['gated_ms']} ms silenced by the gate")
+    return "Processing: " + ", ".join(parts) if parts else "Without processing"
+
+
+class Player:
+    """Plays one sound at a time, with a player that the system already has."""
+    COMMANDS = (("afplay",), ("pw-play",), ("paplay",), ("aplay", "-q"),
+                ("ffplay", "-nodisp", "-autoexit", "-loglevel", "error"), ("play", "-q"))
+
+    def __init__(self):
+        found = ([shutil.which(name), *options] for name, *options in self.COMMANDS)
+        self.command = next((command for command in found if command[0]), None)
+        self.process: subprocess.Popen | None = None
+
+    @property
+    def available(self) -> bool:
+        return os.name == "nt" or self.command is not None
+
+    def play(self, path: Path) -> None:
+        self.stop()
+        if os.name == "nt":
+            import winsound
+            winsound.PlaySound(str(path), winsound.SND_FILENAME | winsound.SND_ASYNC)
+        else:
+            self.process = subprocess.Popen(
+                [*self.command, str(path)], stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+
+    def stop(self) -> None:
+        if os.name == "nt":
+            import winsound
+            winsound.PlaySound(None, 0)
+        elif self.process:
+            self.process.kill()
+            self.process.communicate()
+            self.process = None
+
+    @property
+    def busy(self) -> bool:
+        """Whether the sound is still going, as far as can be told."""
+        return self.process is not None and self.process.poll() is None
+
+    def fault(self) -> str:
+        """What went wrong, if the player gave up."""
+        if self.process is None or not self.process.poll():
+            return ""
+        process, self.process = self.process, None
+        message = process.communicate()[1].strip() or f"{self.command[0]} failed"
+        return message.splitlines()[-1]
+
+
+# Colors of the note map, for light and dark windows. Blue is for slices only.
+LIGHT = {"surface": "#ffffff", "shade": "#f5f5f5", "grid": "#e7e7e7", "axis": "#c2c2c2",
+         "dim": "#666666", "ink": "#191919", "slice": "#257de0", "rest": "#a8a8a8",
+         "glow": "#dcebfb"}
+DARK = {"surface": "#191919", "shade": "#212121", "grid": "#303030", "axis": "#474747",
+        "dim": "#9c9c9c", "ink": "#efefef", "slice": "#338ced", "rest": "#666666",
+        "glow": "#1d3450"}
+# How its legend sums up the notes that a setting leaves out
+LEFT_OUT_AS = {
+    "takes_per_pitch": "lower-ranked", "audible_only": "overtones", "min_confidence": "unsure",
+    "min_duration_s": "too short", "one_per_chord": "other chord notes", "min_note": "too low",
+    "max_note": "too high", "max_overlap": "overlapped", "gate_threshold_db": "too quiet",
+}
+
+
+class NoteMap:
+    """A picture of a recording: its waveform, and below that every note found in it, by
+    time and pitch. Notes that become slices are blue, the others gray, and those that the
+    user left out are hollow.
+
+    It shows the seconds from `left` to `right`. Its callbacks are select(take) for a click
+    on a note (or beside them: None), toggle(take) for a double click, and listen(seconds)
+    for a click on the waveform."""
+    TICKS = (0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 30, 60, 120, 300, 600, 1800, 3600)
+
+    def __init__(self, parent, select, toggle, listen):
+        import tkinter as tk
+        from tkinter import font, ttk
+        self.select, self.toggle, self.listen = select, toggle, listen
+        self.frame = ttk.Frame(parent)
+        self.frame.columnconfigure(0, weight=1)
+        self.frame.rowconfigure(0, weight=1)
+        self.canvas = tk.Canvas(self.frame, width=400, height=170, highlightthickness=1,
+                                takefocus=True)
+        self.canvas.grid(sticky="nsew")
+        self.scrollbar = ttk.Scrollbar(self.frame, orient="horizontal", command=self._scroll)
+        self.scrollbar.grid(sticky="ew")
+        # The sizes of what's around the notes: ruler, waveform, keyboard and legend
+        small = font.nametofont("TkSmallCaptionFont", parent)
+        line = small.metrics("linespace")
+        self.ruler, self.wave, self.legend = line + 4, 4 * line, line + 10
+        self.keys = small.measure("C#-2") + 14
+        self.on_a_mac = self.canvas.tk.call("tk", "windowingsystem") == "aqua"
+        self.notch = 1 if self.on_a_mac and tk.TkVersion < 8.7 else 120  # of the mouse wheel
+        self.redrawing = None  # the redraw that is due, if any
+        self.grabbed = None    # where the picture was grabbed to move it
+        self.playhead: float | None = None
+        # What draw() has drawn: how big the picture is, where the notes end, the takes and
+        # their boxes, and the take that the pointer is at
+        self.width, self.bottom = 600, 0.0
+        self.drawn: list[Take] = []
+        self.boxes = np.zeros((0, 4))
+        self.pointed: Take | None = None
+        self.takes: list[Take] = []
+        self.naming = NOTE_NAMING
+        self.selected: tuple[int, float] | None = None  # a take's source
+        self.message, self.progress, self.action = "", None, None
+        self.show_recording(None)
+        for event, action in (
+                ("<Configure>", lambda _event: self.redraw()),
+                ("<<LightAqua>>", lambda _event: self.redraw()),  # when a Mac's colors change
+                ("<<DarkAqua>>", lambda _event: self.redraw()), ("<Motion>", self._point),
+                ("<Leave>", lambda _event: self._point_at(None)), ("<Button-1>", self._press),
+                ("<B1-Motion>", self._drag), ("<ButtonRelease-1>", self._release),
+                ("<Double-Button-1>", self._double_click), ("<Triple-Button-1>", self._press),
+                ("<Quadruple-Button-1>", self._double_click), ("<MouseWheel>", self._wheel),
+                ("<Button-4>", self._wheel), ("<Button-5>", self._wheel),
+                ("<Left>", lambda _event: self._step(later=-1)),
+                ("<Right>", lambda _event: self._step(later=1)),
+                ("<Down>", lambda _event: self._step(higher=-1)),
+                ("<Up>", lambda _event: self._step(higher=1))):
+            self.canvas.bind(event, action)
+
+    # -- what it shows
+    def show_recording(self, recording: Recording | None) -> None:
+        self.recording = recording
+        self.duration = recording.duration if recording else 0.0
+        self.takes = []
+        self.left, self.right = 0.0, self.duration
+        self.redraw()
+
+    def show_notes(self, takes: list[Take], naming: str, selected) -> None:
+        self.takes, self.naming, self.selected = takes, naming, selected
+        self.redraw()
+
+    def say(self, message: str, progress: float | None = None, action=None) -> None:
+        """Show a message while there are no notes, and how far finding them is. `action` is
+        what a click on it does, if anything."""
+        self.message, self.progress, self.action = message, progress, action
+        self.redraw()
+
+    def highlight(self, source: tuple[int, float] | None) -> None:
+        """Mark a take as selected, and move there if it's out of sight."""
+        self.selected = source
+        take = self.selected_take()
+        if take:
+            start, _y, end, _y = self._sides_of(take, 0, 0)
+            if end < self.keys or start > self.width:
+                span = self.right - self.left
+                self.look_at(take.start_frame / self.recording.sr - span / 4, span)
+        self.redraw()
+
+    def selected_take(self) -> Take | None:
+        return next((take for take in self.takes if take.source == self.selected), None)
+
+    def look_at(self, left: float, span: float) -> None:
+        span = min(self.duration, max(0.25, span))
+        self.left = min(max(0.0, left), self.duration - span)
+        self.right = self.left + span
+        self.redraw()
+
+    def zoom(self, factor: float, around: float | None = None) -> None:
+        """Show `factor` times as much time, without moving the moment `around`."""
+        span = self.right - self.left
+        if span > 0:
+            around = (self.left + self.right) / 2 if around is None else around
+            wanted = min(self.duration, max(0.25, span * factor))
+            self.look_at(around - (around - self.left) * wanted / span, wanted)
+
+    def move_playhead(self, seconds: float | None) -> None:
+        """Show where the sound is. Follow it when it leaves the picture."""
+        before, self.playhead = self.playhead, seconds
+        self.canvas.delete("playhead")
+        if seconds is not None and self.left <= seconds <= self.right:
+            x = self.x_of(seconds)
+            self.canvas.create_line(x, self.ruler, x, self.bottom, width=2, tags="playhead",
+                                    fill=self.colors["ink"])
+        elif None not in (before, seconds) and self.left <= before <= self.right < seconds:
+            self.look_at(seconds, self.right - self.left)
+
+    # -- drawing
+    @property
+    def colors(self) -> dict[str, str]:
+        from tkinter import ttk
+        background = ttk.Style(self.canvas).lookup("TFrame", "background") or "white"
+        return DARK if sum(self.canvas.winfo_rgb(background)) < 3 * 0x8000 else LIGHT
+
+    @property
+    def scale(self) -> float:
+        """How many pixels a second takes."""
+        return max(1, self.width - self.keys) / max(1e-9, self.right - self.left)
+
+    def x_of(self, seconds: float) -> float:
+        return self.keys + (seconds - self.left) * self.scale
+
+    def time_at(self, x: float) -> float:
+        return self.left + (x - self.keys) / self.scale
+
+    def redraw(self) -> None:
+        """Draw it anew as soon as everything else is done."""
+        if not self.redrawing:
+            self.redrawing = self.canvas.after_idle(self.draw)
+
+    def draw(self) -> None:
+        self.redrawing = None
+        canvas, colors = self.canvas, self.colors
+        self.width = width = canvas.winfo_width()
+        height = canvas.winfo_height()
+        top, self.bottom = self.ruler + self.wave, height - self.legend
+        self.pointed, self.drawn, self.boxes = None, [], np.zeros((0, 4))
+        canvas.delete("all")
+        canvas.configure(background=colors["surface"], highlightbackground=colors["axis"],
+                         highlightcolor=colors["slice"],
+                         cursor="hand2" if self.action and not self.takes else "")
+        if not self.duration:
+            self.scrollbar.set(0, 1)
+            canvas.create_text(width / 2, height / 2, text=self.message, fill=colors["dim"],
+                               width=max(100, width - 60), justify="center")
+            return
+        self.scrollbar.set(self.left / self.duration, self.right / self.duration)
+
+        # The rows: from just below the lowest note to just above the highest, but at
+        # least two octaves.
+        pitches = [take.pitch for take in self.takes] or [60]
+        low, high = min(pitches) - 2, max(pitches) + 2
+        more = max(0, 24 - (high - low))
+        low, high = low - more // 2, high + more - more // 2
+        row = (self.bottom - top) / (high - low + 1)
+        black_keys = [pitch for pitch in range(low, high + 1)
+                      if NOTE_NAMES[pitch % 12].endswith("#")]
+        for pitch in black_keys:
+            y = top + (high - pitch) * row
+            canvas.create_rectangle(self.keys, y, width, y + row, fill=colors["shade"], width=0)
+        selected = self.selected_take()
+        if selected:
+            canvas.create_rectangle(*self._sides_of(selected, self.ruler, self.bottom),
+                                    fill=colors["glow"], width=0)
+        self._draw_times(colors)
+        self._draw_waveform(colors)
+
+        thickness = min(14.0, max(3.0, row * 0.8))
+        boxes = []
+        for take in sorted(self.takes, key=lambda take: not take.left_out):  # slices on top
+            y = top + (high - take.pitch + 0.5) * row - thickness / 2
+            start, _y, end, _y = self._sides_of(take, y, y)
+            if end < self.keys or start > width:
+                continue
+            box = max(self.keys, start), y, max(start + 3, end - 2), y + thickness
+            if take.left_out == "picks":
+                canvas.create_rectangle(box, outline=colors["slice"], fill=colors["surface"])
+            else:
+                canvas.create_rectangle(box, fill=colors["rest" if take.left_out else "slice"],
+                                        width=0)
+            self.drawn.append(take)
+            boxes.append(box)
+        self.boxes = np.array(boxes).reshape(-1, 4)
+        for take, box in zip(self.drawn, boxes):
+            if take is selected:
+                self._draw_ring(box, 2)
+
+        # The keyboard covers what sticks out of the picture on the left.
+        canvas.create_rectangle(0, 0, self.keys, height, fill=colors["surface"], width=0)
+        for pitch in black_keys:
+            y = top + (high - pitch) * row
+            canvas.create_rectangle(self.keys - 9, y, self.keys, y + row, fill=colors["axis"],
+                                    width=0)
+        canvas.create_line(self.keys, self.ruler, self.keys, self.bottom, fill=colors["axis"])
+        for pitch in range(math.ceil(low / 12) * 12, high + 1, 12):
+            canvas.create_text(self.keys - 12, top + (high - pitch + 0.5) * row, anchor="e",
+                               text=midi_to_note_name(pitch, self.naming), fill=colors["dim"],
+                               font="TkSmallCaptionFont")
+        if self.progress is not None:
+            canvas.create_rectangle(
+                self.keys, top - 1, self.keys + self.progress * (width - self.keys), top + 1,
+                fill=colors["slice"], width=0)
+        if self.takes:
+            self._draw_legend(height - self.legend / 2, colors)
+        else:
+            canvas.create_text((self.keys + width) / 2, (top + self.bottom) / 2, justify="center",
+                               text=self.message, fill=colors["dim"], width=max(100, width - 120))
+        self.move_playhead(self.playhead)
+
+    def _sides_of(self, take: Take, upper: float, lower: float) -> tuple[float, ...]:
+        """The box that a take fills between two heights."""
+        return (self.x_of(take.start_frame / self.recording.sr), upper,
+                self.x_of(take.end_frame / self.recording.sr), lower)
+
+    def _draw_times(self, colors: dict) -> None:
+        step = next((step for step in self.TICKS if step * self.scale >= 60), self.TICKS[-1])
+        for number in range(math.ceil(self.left / step), int(self.right / step) + 1):
+            x = self.x_of(number * step)
+            self.canvas.create_line(x, self.ruler, x, self.bottom, fill=colors["grid"])
+            if x < self.width - 30:
+                self.canvas.create_text(x + 3, self.ruler / 2, anchor="w", fill=colors["dim"],
+                                        text=clock(number * step, 0 if step >= 1 else 1),
+                                        font="TkSmallCaptionFont")
+
+    def _draw_waveform(self, colors: dict) -> None:
+        peaks, peak_s = self.recording.peaks, self.recording.peak_s
+        shown = peaks[int(self.left / peak_s):math.ceil(self.right / peak_s)]
+        columns = min(self.width - self.keys, shown.size)
+        if columns < 2:
+            return
+        levels = np.maximum.reduceat(shown, np.arange(columns) * shown.size // columns)
+        reach = 0.5 + levels / max(1e-9, float(peaks.max())) * (self.wave / 2 - 5)
+        x, middle = np.linspace(self.keys, self.width, columns), self.ruler + self.wave / 2
+        above, below = np.stack([x, middle - reach], axis=1), np.stack([x, middle + reach], axis=1)
+        self.canvas.create_polygon(np.concatenate([above, below[::-1]]).ravel().tolist(),
+                                   fill=colors["rest"])
+
+    def _draw_legend(self, y: float, colors: dict) -> None:
+        """How many notes become slices, and why the others don't."""
+        reasons = Counter(take.left_out for take in self.takes if take.left_out)
+        by_hand, rest = reasons.pop("picks", 0), sum(reasons.values())
+        entries = [("slice", "slice", count_of(len(self.takes) - by_hand - rest, "slice"))]
+        if by_hand:
+            entries.append(("surface", "slice", f"{by_hand} left out by you"))
+        if rest:
+            entries.append(("rest", "rest", f"{rest} left out: " + ", ".join(
+                f"{number} {LEFT_OUT_AS[setting]}" for setting, number in reasons.most_common())))
+        x = self.keys
+        for fill, outline, text in entries:
+            self.canvas.create_rectangle(x, y - 4, x + 8, y + 4, fill=colors[fill],
+                                         outline=colors[outline])
+            label = self.canvas.create_text(x + 13, y, anchor="w", text=text, fill=colors["dim"],
+                                            font="TkSmallCaptionFont")
+            x = self.canvas.bbox(label)[2] + 16
+
+    def _draw_ring(self, box, thickness: int, tags: str = "") -> None:
+        left, upper, right, lower = box
+        self.canvas.create_rectangle(left - 2, upper - 2, right + 2, lower + 2, width=thickness,
+                                     outline=self.colors["ink"], tags=tags)
+
+    # -- the mouse and the keyboard
+    def take_at(self, x: float, y: float) -> Take | None:
+        """The take at or near this point. Slices come before notes that were left out."""
+        gaps = np.maximum(self.boxes[:, :2] - (x, y), (x, y) - self.boxes[:, 2:])
+        gaps = np.maximum(gaps, 0).sum(axis=1)
+        near = np.flatnonzero(gaps <= 8)
+        if not near.size:
+            return None
+        return self.drawn[min(near, key=lambda i: (
+            gaps[i], bool(self.drawn[i].left_out), self.boxes[i, 2] - self.boxes[i, 0]))]
+
+    def _point(self, event) -> None:
+        self._point_at(self.take_at(event.x, event.y), event.x)
+
+    def _point_at(self, take: Take | None, x: float = 0) -> None:
+        """Show what there is to say about the take at the pointer, next to it."""
+        if take is self.pointed:
+            return
+        self.pointed = take
+        self.canvas.delete("pointed")
+        self.canvas.configure(cursor="hand2" if take else "")
+        if take is None:
+            return
+        box = next(box for other, box in zip(self.drawn, self.boxes) if other is take)
+        self._draw_ring(box, 1, "pointed")
+        label = self.canvas.create_text(
+            0, 0, anchor="nw", text=describe_take(take, self.recording.sr, "\n"), width=400,
+            fill=self.colors["surface"], font="TkSmallCaptionFont", tags="pointed")
+        _left, _upper, wide, tall = self.canvas.bbox(label)
+        left = min(max(self.keys + 6, x - wide / 2), self.width - wide - 8)
+        upper = box[3] + 12
+        if upper + tall > self.canvas.winfo_height():
+            upper = box[1] - tall - 12
+        self.canvas.coords(label, left, upper)
+        self.canvas.tag_raise(label, self.canvas.create_rectangle(
+            left - 6, upper - 4, left + wide + 6, upper + tall + 4, fill=self.colors["ink"],
+            width=0, tags="pointed"))
+
+    def _press(self, event) -> None:
+        self.canvas.focus_set()
+        take = self.take_at(event.x, event.y)
+        if take:
+            self.select(take)
+        else:
+            self.grabbed = event.x, self.left, False
+
+    def _drag(self, event) -> None:
+        if self.grabbed:
+            x, left, moved = self.grabbed
+            if moved or abs(event.x - x) > 3:
+                self.grabbed = x, left, True
+                self.look_at(left - (event.x - x) / self.scale, self.right - self.left)
+
+    def _release(self, event) -> None:
+        grabbed, self.grabbed = self.grabbed, None
+        if not grabbed or grabbed[2]:  # it wasn't a click, or it was on a note
+            return
+        if self.duration and event.y < self.ruler + self.wave and event.x >= self.keys:
+            self.listen(self.time_at(event.x))
+        elif self.action and not self.takes:
+            self.action()
+        else:
+            self.select(None)
+
+    def _double_click(self, event) -> None:
+        take = self.take_at(event.x, event.y)
+        if take:
+            self.toggle(take)
+
+    def _wheel(self, event) -> None:
+        """Zoom in or out at the pointer, or move sideways with Shift."""
+        if not self.duration:
+            return
+        steps = {4: 1, 5: -1}.get(event.num) or event.delta / self.notch
+        steps, span = max(-4.0, min(4.0, steps)), self.right - self.left
+        if event.state & 1:
+            self.look_at(self.left - steps * span / 12, span)
+        else:
+            self.zoom(0.85 ** steps, self.time_at(max(self.keys, event.x)))
+
+    def _scroll(self, action: str, amount: str, what: str = "") -> None:
+        """Do what the scrollbar asks for."""
+        span = self.right - self.left
+        if action == "moveto":
+            self.look_at(float(amount) * self.duration, span)
+        else:
+            self.look_at(self.left + int(amount) * span * (0.9 if what == "pages" else 0.1), span)
+
+    def _step(self, later: int = 0, higher: int = 0) -> None:
+        """Select the note before or after the selected one, or the nearest of those that
+        are higher or lower."""
+        now = self.selected_take()
+        if not self.takes:
+            return
+        in_order = sorted(self.takes, key=lambda take: (take.start_frame, take.pitch))
+        if now is None:
+            take = next((take for take in in_order
+                         if take.start_frame / self.recording.sr >= self.left), in_order[-1])
+        elif later:
+            place = next(i for i, take in enumerate(in_order) if take is now) + later
+            take = in_order[min(max(place, 0), len(in_order) - 1)]
+        else:
+            def far(take: Take) -> tuple:
+                apart = abs(take.start_frame - now.start_frame) / self.recording.sr
+                return apart > 0.5, abs(take.pitch - now.pitch), apart
+            take = min((take for take in self.takes if (take.pitch - now.pitch) * higher > 0),
+                       key=far, default=now)
+        self.select(take)
+
+
+class TakeTable:
+    """A list of takes that can be sorted by any column. Each has a tick box that says
+    whether it becomes a slice.
+
+    Its callbacks are select(take), for choosing a row, and toggle(take), for its tick box
+    or a double click."""
+
+    # Heading, width, what a take shows there, and what to sort by
+    COLUMNS = {
+        "file": ("File", 130, lambda take, _sr: take.filename or "left out by you",
+                 lambda take: take.filename),
+        "note": ("Note", 55, lambda take, _sr: take.note_name, lambda take: take.pitch),
+        "start": ("Start", 65, lambda take, sr: clock(take.start_frame / sr),
+                  lambda take: take.start_frame),
+        "length": ("Length", 65,
+                   lambda take, sr: f"{(take.end_frame - take.start_frame) / sr:.2f} s",
+                   lambda take: take.end_frame - take.start_frame),
+        "level": ("Level", 65, lambda take, _sr: f"{take.rms_db:.0f} dB"
+                  if take.takes_at_pitch else "", lambda take: take.rms_db),
+        "confidence": ("Confidence", 85, lambda take, _sr: f"{take.confidence:.2f}",
+                       lambda take: take.confidence),
+        "overlap": ("Overlap", 65, lambda take, _sr: "" if take.overlap_ratio is None
+                    else f"{take.overlap_ratio:.0%}", lambda take: take.overlap_ratio or 0.0),
+        "rank": ("Take", 65, lambda take, _sr: f"{take.take_rank} of {take.takes_at_pitch}"
+                 if take.takes_at_pitch else "", lambda take: take.take_rank),
+        "why": ("Why", 330, lambda take, _sr: take.why, lambda take: take.why),
+    }
+
+    def __init__(self, parent, columns: tuple[str, ...], boxes: dict, select, toggle):
+        from tkinter import ttk
+        self.boxes, self.select, self.toggle = boxes, select, toggle
+        self.takes: dict[str, Take] = {}  # by the name of their row
+        self.rows: list[tuple] = []
+        self.sr = 1
+        self.sort_by, self.descending = "", False
+        self.selected = ""
+        self.frame = ttk.Frame(parent)
+        self.frame.columnconfigure(0, weight=1)
+        self.frame.rowconfigure(0, weight=1)
+        self.tree = ttk.Treeview(self.frame, columns=columns, style="Takes.Treeview",
+                                 selectmode="browse", height=4)
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        scrollbar = ttk.Scrollbar(self.frame, command=self.tree.yview)
+        scrollbar.grid(row=0, column=1, sticky="ns")
+        self.tree.configure(yscrollcommand=scrollbar.set)
+        self.tree.column("#0", width=30, minwidth=30, stretch=False)
+        for name in columns:
+            heading, width, *_ = self.COLUMNS[name]
+            self.tree.heading(name, text=heading, anchor="w",
+                              command=functools.partial(self._sort, name))
+            self.tree.column(name, width=width, minwidth=40, stretch=name in ("file", "why"))
+        self.tree.tag_configure("off", foreground="gray")
+        for clicks, action in (("", self._click), ("Double-", self._double_click),
+                               ("Triple-", self._click), ("Quadruple-", self._double_click)):
+            self.tree.bind(f"<{clicks}Button-1>", action)
+        self.tree.bind("<<TreeviewSelect>>", self._choose)
+
+    @staticmethod
+    def name_of(source: tuple[int, float] | None) -> str:
+        return f"{source[0]} {source[1]!r}" if source else ""
+
+    def show(self, takes: list[Take], sr: int, selected: tuple[int, float] | None) -> None:
+        """List these takes, without moving away from the ones that can be seen."""
+        if self.sort_by:
+            takes = sorted(takes, key=self.COLUMNS[self.sort_by][-1], reverse=self.descending)
+        self.sr, self.takes = sr, {self.name_of(take.source): take for take in takes}
+        self.selected = self.name_of(selected) if self.name_of(selected) in self.takes else ""
+        rows = [(name, not take.left_out,
+                 [self.COLUMNS[column][2](take, sr) for column in self.tree["columns"]])
+                for name, take in self.takes.items()]
+        if rows != self.rows:
+            place = self.tree.yview()[0]
+            self.tree.delete(*self.tree.get_children())
+            for name, on, values in rows:
+                self.tree.insert("", "end", iid=name, image=self.boxes[on], values=values,
+                                 tags=() if on else ("off",))
+            self.tree.yview_moveto(place)
+            self.rows = rows
+        self.tree.selection_set(self.selected or ())
+        self.tree.focus(self.selected)  # where the arrow keys go on from
+
+    def highlight(self, source: tuple[int, float] | None) -> bool:
+        """Select this take's row. Returns whether it's in this table."""
+        name = self.name_of(source)
+        self.selected = name if name in self.takes else ""
+        self.tree.selection_set(self.selected or ())
+        self.tree.focus(self.selected)
+        if self.selected:
+            self.tree.see(self.selected)
+        return bool(self.selected)
+
+    def _sort(self, column: str) -> None:
+        self.descending = self.sort_by == column and not self.descending
+        self.sort_by = column
+        for name in self.tree["columns"]:
+            arrow = (" ↓" if self.descending else " ↑") if name == column else ""
+            self.tree.heading(name, text=self.COLUMNS[name][0] + arrow)
+        chosen = self.takes.get(self.selected)
+        self.show(list(self.takes.values()), self.sr, chosen.source if chosen else None)
+
+    def _choose(self, _event) -> None:
+        name = next(iter(self.tree.selection()), "")
+        if name != self.selected and name in self.takes:  # so it's the user who selected it
+            self.selected = name
+            self.select(self.takes[name])
+
+    def _click(self, event) -> str | None:
+        name = self.tree.identify_row(event.y)
+        if name and self.tree.identify_column(event.x) == "#0":
+            self.toggle(self.takes[name])
+            return "break"
+        if name and name == self.selected:
+            self.select(self.takes[name])  # to hear it again
+        return None
+
+    def _double_click(self, event) -> str | None:
+        name = self.tree.identify_row(event.y)
+        if not name:
+            return None
+        self.toggle(self.takes[name])
+        return "break"
+
+
+def tick_boxes(parent, outline: str = "#8a8a8a", fill: str = LIGHT["slice"]) -> dict:
+    """Pictures of a tick box, by whether it's ticked."""
+    import tkinter as tk
+    boxes = {ticked: tk.PhotoImage(master=parent, width=13, height=13) for ticked in (False, True)}
+    for side in ((0, 0, 13, 1), (0, 12, 13, 13), (0, 0, 1, 13), (12, 0, 13, 13)):
+        boxes[False].put(outline, to=side)
+    boxes[True].put(fill, to=(0, 0, 13, 13))
+    for x, y in ((3, 6), (4, 7), (5, 8), (6, 7), (7, 6), (8, 5), (9, 4)):
+        boxes[True].put("#ffffff", to=(x, y - 1, x + 1, y + 1))
+    return boxes
+
+
+class SliderRow:
+    """One setting of the form: a slider, and a field for typing an exact value. A `bend`
+    over 1 gives small values more room on the slider, and `grain` is what it rounds to.
+
+    A setting that can be off (`off` is the word for that) has a tick box for its label.
+    While it's off, its field is blank. For whoever switches the whole step on and off,
+    a row works like a ttk widget: see state()."""
+
+    def __init__(self, parent, label: str, var, low: float, high: float, step: float,
+                 unit="", *, grain: float | None = None, bend: float = 1.0, off: str = "",
+                 suggest=str, notes=None, default: str = "", indent: int = 0):
+        import tkinter as tk
+        from tkinter import ttk
+        self.var, self.low, self.high, self.bend = var, low, high, bend
+        self.grain = grain or step
+        self.unit = unit if callable(unit) else lambda _text: unit
+        self.off, self.suggest, self.default = off, suggest, default
+        # Notes are shown by name, everything else as a number
+        self.read, self.show = notes or (float, format_number)
+        self.allowed = True  # whether the step that it belongs to is on
+        self.before = ""     # its value before it was switched off
+        self.ticked = tk.BooleanVar(parent)
+        self.position = tk.DoubleVar(parent)
+        self.label = (ttk.Checkbutton(parent, text=label, variable=self.ticked, command=self._tick)
+                      if off else ttk.Label(parent, text=label))
+        self.slider = ttk.Scale(parent, variable=self.position, command=self._slide, length=110)
+        self.field = ttk.Spinbox(parent, textvariable=var, width=7, increment=step,
+                                 from_=low, to=high * 10 if high > 1 else high)
+        if notes:
+            self.field.configure(values=[self.show(pitch) for pitch in range(low, high + 1)])
+        self.note = ttk.Label(parent, width=6, style="Dim.TLabel")
+        self.widgets = (self.label, self.slider, self.field, self.note)
+        row = parent.grid_size()[1]
+        for column, widget in enumerate(self.widgets):
+            widget.grid(row=row, column=column, sticky="w" if column in (0, 3) else "ew",
+                        padx=(0 if column else indent, 8 if column < 2 else 4), pady=1)
+        self.slider.bind("<Button-1>", self._press)
+        self.slider.bind("<Double-Button-1>", self._reset)
+        for keys, change in ((("<Left>", "<Down>"), "<<Decrement>>"),
+                             (("<Right>", "<Up>"), "<<Increment>>")):
+            for key in keys:
+                self.slider.bind(key, functools.partial(self._nudge, change))
+        self.field.bind("<FocusOut>", self.sync, add="+")
+        var.trace_add("write", self.sync)
+
+    def sync(self, *_) -> None:
+        """Show what the setting is, whoever changed it."""
+        text = self.var.get().strip()
+        # A blank field stays open to someone who is typing in it.
+        on = bool(text) or not self.off or self.field.instate(["focus"])
+        self.ticked.set(on)
+        self.label.state(["!disabled" if self.allowed else "disabled"])
+        for widget in (self.slider, self.field):
+            widget.state(["!disabled" if on and self.allowed else "disabled"])
+        self.note.configure(text=self.unit(text) if on else self.off)
+        with contextlib.suppress(ValueError, OverflowError):
+            part = (self.read(text) - self.low) / (self.high - self.low)
+            self.position.set(min(1.0, max(0.0, part)) ** (1 / self.bend))
+
+    def mark(self, bad: bool) -> None:
+        self.field.state(["invalid" if bad else "!invalid"])
+        self.note.configure(style="Bad.TLabel" if bad else "Dim.TLabel")
+
+    def state(self, flags: list[str]) -> None:
+        self.allowed = "disabled" not in flags
+        self.sync()
+
+    def instate(self, flags: list[str]) -> bool:
+        return self.label.instate(flags)
+
+    def _slide(self, position: str) -> None:
+        value = self.low + (self.high - self.low) * float(position) ** self.bend
+        value = round(round(value / self.grain) * self.grain, 6)
+        self.var.set(self.show(int(value) if value == int(value) else value))
+
+    def _press(self, event) -> None:
+        """Move the slider to where it's clicked. (Tk would only take a step towards it.)"""
+        if self.slider.instate(["disabled"]):
+            return
+        self.slider.focus_set()
+        if "slider" not in self.slider.identify(event.x, event.y):
+            self.slider.set(self.slider.get(event.x, event.y))
+            self.slider.update_idletasks()  # so that Tk finds it there, and drags it from now on
+
+    def _nudge(self, change: str, _event) -> str:
+        self.field.event_generate(change)
+        return "break"
+
+    def _reset(self, _event) -> str:
+        if self.slider.instate(["!disabled"]):
+            self.var.set(self.default)
+        return "break"
+
+    def _tick(self) -> None:
+        if self.ticked.get():
+            self.var.set(self.before or self.suggest())
+        else:
+            self.before = self.var.get().strip()
+            self.var.set("")
+
+
+# Starting points for the settings: what they change from the defaults
+STARTING_POINTS = {
+    "Best take of each note": {},
+    "3 takes as round robins": {"takes_per_pitch": 3},
+    "4 takes as velocity layers": {"takes_per_pitch": 4, "export_mode": "velocity"},
+    "One slice per chord": {"one_per_chord": True, "takes_per_pitch": 0},
+    "Every take, untouched": RAW_SETTINGS,
+}
+# Settings that make no difference to which slices there are, or where they start and end
+SOUND_SETTINGS = {
+    "fade_in_ms", "fade_out_ms", "fade_curve", "normalize_lufs", "max_gain_db", "compress",
+    "comp_threshold_db", "comp_ratio", "comp_attack_ms", "comp_release_ms", "comp_makeup_db",
+    "pitch_correct", "pitch_correct_stage", "pitch_tolerance_cents", "skip_bend_cents",
+    "peak_ceiling_db", "true_peak", "zone_mode", "export_mode", "ampeg_release_s",
+    "write_metadata", "write_sampler_map", "write_sfz", "dry_run",
+}
+# What the Info box says about each setting
+HELP = {
+    "min_confidence": "Leaves out notes that basic-pitch is less sure of. To get notes below "
+                      "0.3, lower the frame threshold too.",
+    "onset_threshold": "How sure basic-pitch must be that a note starts. Lower splits notes "
+                       "more: try it when repeated notes come out as one. Higher merges them.",
+    "frame_threshold": "How sure basic-pitch must be that a note is sounding. Lower finds more "
+                       "and longer notes, but well below 0.2 mostly noise.",
+    "min_duration_s": "Leaves out shorter notes. Those under about 35 ms are never found.",
+    "audible_only": "Leaves out what you wouldn't hear as a note of its own, such as "
+                    "overtones, and joins notes that basic-pitch split. If real notes are "
+                    "missing, turn this off.",
+    "one_per_chord": "Makes one slice of each chord, named after the note that is heard most "
+                     "strongly, instead of one for each of its notes.",
+    "min_note": "Leaves out lower notes. Type a name such as C1 or F#4, or a MIDI number.",
+    "max_note": "Leaves out higher notes. Type a name such as C1 or F#4, or a MIDI number.",
+    "max_overlap": "Leaves out notes when others sound during more than this part of them. "
+                   "At 0, only notes that sound alone are left.",
+    "merge_gap_ms": "Makes one note of two at the same pitch, if the gap between them is no "
+                    "longer than this.",
+    "takes_per_pitch": "How many slices to keep of each note, best first. Several become round "
+                       "robins or velocity layers: see Export. 0 keeps all of them.",
+    "rank_by": "What makes a take better than others. The score weighs up confidence, how "
+               "much it sounds alone (isolation), loudness (RMS), length and peak.",
+    "snap_edges": "Starts each slice where you begin to hear it, and ends it before the next "
+                  "note's attack. basic-pitch's own times are often 10 to 30 ms late.",
+    "pre_roll_ms": "How much of the recording to keep before each note.",
+    "tail_ms": "How much of the recording to keep after each note.",
+    "fade_in_ms": "Prevents a click at the start. A long one softens the attack.",
+    "fade_out_ms": "Prevents a click at the end.",
+    "fade_curve": "Cosine starts and ends gently. Linear changes at the same rate throughout.",
+    "gate_threshold_db": "Silences what stays below this level, and leaves out notes that never "
+                         "reach it. It belongs between the noise and the quietest notes, so it "
+                         "starts out 10 dB above the quietest parts of the recording.",
+    "normalize_lufs": "Brings all slices to the same loudness.",
+    "max_gain_db": "The most that a quiet slice gets turned up, because its noise comes up too.",
+    "compress": "Turns the loudest moments of each slice down.",
+    "comp_threshold_db": "Compression turns down what is louder than this.",
+    "comp_ratio": "How much it does that: at 4, what is 4 dB over the threshold ends up "
+                  "1 dB over it.",
+    "comp_attack_ms": "How fast it responds. A slow attack lets the start of a note through.",
+    "comp_release_ms": "How fast it lets go again.",
+    "comp_makeup_db": "Gain after compression. Automatic makes a slice as loud as it was before.",
+    "peak_ceiling_db": "Turns a processed slice down if its peak is higher than this.",
+    "true_peak": "Also finds the peaks between samples, which a converter would play. Slower.",
+    "pitch_correct": "Moves each slice to the nearest semitone with Rubber Band, and keeps its "
+                     "timbre (formants).",
+    "pitch_correct_stage": "After slicing, each slice is measured and corrected. Before slicing, "
+                           "the whole recording is, by its overall tuning. That's too slow to "
+                           "do here, so what you hear in this window isn't corrected then.",
+    "pitch_tolerance_cents": "Leaves alone what is no further out of tune than this.",
+    "skip_bend_cents": "Leaves notes alone whose pitch bends this much or more, such as slides.",
+    "note_naming": "What the files and notes are called: Ableton calls MIDI note 60 C3, "
+                   "and most others call it C4.",
+    "zone_mode": "Spread also plays each slice on the keys around it, up to the next slice's. "
+                 "Root plays it only on its own key.",
+    "export_mode": "What a sampler does with several takes of a note: play them in turn "
+                   "(round-robin), or by how hard you play, softest to loudest (velocity).",
+    "ampeg_release_s": "How long a note takes to fade out in the .sfz instrument after you let "
+                       "go of its key.",
+    "write_metadata": "Where to write the details of every slice, as a table.",
+    "write_sampler_map": "A list of the zones for other samplers and scripts.",
+    "write_sfz": "An instrument for samplers such as sforzando.",
+}
+
+
 class PitchSplitterGUI:
-    """Tkinter front end. Processing runs on a worker thread; it talks to the
-    window only through a queue that the Tk main loop polls."""
+    """The window: which files to split, the settings, and a picture of one recording with
+    the notes found in it, which always shows what a run would make of them.
+
+    Whatever takes time happens on other threads (see _start). They talk to the window only
+    through a queue that the Tk main loop polls: _poll hands each message to the method
+    named _on_ and what it's about."""
+
+    TIPS = ("Click a note to hear it. Double-click it to add it or leave it out. Click the "
+            "waveform to hear the recording from there. The mouse wheel zooms, and dragging "
+            "moves the picture.")
+    LISTEN_LIMIT_S = 300  # how much of the recording to play at most
+    INDENT = 20           # for the options of a step, below its tick box
 
     def __init__(self, root, prefill: Path | str | None = None):
         import tkinter as tk
-        from tkinter import filedialog, messagebox, scrolledtext, ttk
-        self.tk, self.filedialog, self.messagebox = tk, filedialog, messagebox
+        from tkinter import filedialog, messagebox, ttk
+        self.tk, self.ttk, self.filedialog, self.messagebox = tk, ttk, filedialog, messagebox
         self.root = root
         self.queue: queue.Queue = queue.Queue()
-        self.outputs: list[str] = []
+        self.busy: set[str] = set()          # the threads at work: see _start
+        self.closing = False                 # close the window once they're done
+        self.refresh_due = False
+        self.typing: str | None = None       # looks for the files once someone stops typing
+        self.problems: dict[str, str] = {}   # what's wrong with which settings
+        self.settings = Settings()           # the latest ones without problems
+
+        # A run through all files, for real or as a preview
         self.running = False
-        self.stopping = threading.Event()  # tells the worker thread to stop
-        self.closing = False               # close the window once the worker has stopped
+        self.waiting_run: tuple | None = None
+        self.stopping = threading.Event()    # tells it to stop
+        self.outputs: list[str] = []
+
+        # The file in the picture, and what a run would make of it
+        self.files: list[Path] = []
+        self.no_files = ""                   # why there are none, if that's not obvious
+        self.shown: Path | None = None
+        self.recording: Recording | None = None
+        self.plan: Plan | None = None
+        self.trouble = ""                    # why there's no plan
+        self.waiting_look: tuple | None = None
+        self.latest_look: tuple | None = None
+        self.look_started = 0.0
+        self.leaving = threading.Event()     # tells the look at it to stop
+        self.takes: dict[tuple[int, float], Take] = {}  # by source
+        self.selected: tuple[int, float] | None = None  # the source of the selected one
+        self.picks: dict[Path, dict[tuple[int, float], bool]] = {}  # see choose_notes()
+        self.wishes: dict[tuple[int, float], bool] = {}  # see toggle()
+
+        # Sounds
+        self.temp = tempfile.TemporaryDirectory(prefix="pitch-splitter-",
+                                                ignore_cleanup_errors=True)
+        self.player = Player()
+        self.sounds: dict[tuple, tuple[Path, dict]] = {}        # what has been prepared
+        self.sound_numbers = itertools.count()
+        self.wanted_sound: tuple | None = None                  # what is being prepared
+        self.playing: tuple[float, float, float] | None = None  # from, to, and since when
+        self.sound_note = None, ""           # what to say about the sound of which take
+
         self.pitch_missing = [
             name for name, found in (
                 ("Rubber Band CLI", shutil.which("rubberband")),
@@ -2231,22 +3286,107 @@ class PitchSplitterGUI:
         self.have_ln = importlib.util.find_spec("pyloudnorm") is not None
         self.have_scipy = importlib.util.find_spec("scipy") is not None
 
+        root.withdraw()  # until it's complete and has its size
         root.title("Pitch Splitter")
-        root.minsize(720, 720)
-        root.protocol("WM_DELETE_WINDOW", self.close)
-        self.v_inputs = tk.StringVar(value=str(prefill) if prefill else "")
-        self.v_output = tk.StringVar()
-        self.v_status = tk.StringVar(value="Ready")
+        self._style()
+        text = functools.partial(tk.StringVar, root)
+        flag = functools.partial(tk.BooleanVar, root)
+        self.v_inputs = text(value=str(prefill) if prefill else "")
+        self.v_output, self.v_destination = text(), text()
+        self.v_status = text(value="Ready")
+        self.v_preset, self.v_info_title, self.v_info = text(), text(), text()
+        self.v_about, self.v_details = text(), text()
+        self.v_live, self.v_play, self.v_processed = (flag(value=True) for _ in range(3))
         self._create_setting_vars()
+        self.controls: dict[str, tuple] = {}  # setting -> (its tab, its widget or SliderRow)
 
         frm = ttk.Frame(root, padding=10)
         frm.pack(fill="both", expand=True)
-        frm.columnconfigure(0, weight=1)
-        frm.rowconfigure(5, weight=1)
+        frm.columnconfigure(1, weight=1)
+        frm.rowconfigure(1, weight=1)
+        self._build_files(frm).grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+        self._build_settings(frm).grid(row=1, column=0, sticky="ns", padx=(0, 10))
+        self._build_picture(frm).grid(row=1, column=1, sticky="nsew")
+        self._build_run_controls(frm).grid(row=2, column=0, columnspan=2, sticky="ew",
+                                           pady=(8, 0))
+        self._bind_keys()
+        self.can_drop = self._accept_drops(frm)
 
-        # Files
-        io = ttk.LabelFrame(frm, text="Files", padding=8)
-        io.grid(row=0, column=0, sticky="ew")
+        self._info()
+        self.reset_defaults()
+        for toggle in (self.v_norm, self.v_comp, self.v_pitch):
+            toggle.trace_add("write", self._sync_states)
+        self._sync_states()
+        for var in (*self.number_vars.values(), *self.plain_vars.values(), self.v_norm,
+                    self.v_lufs, self.v_ableton, self.v_output):
+            var.trace_add("write", self._changed)
+        self.v_inputs.trace_add("write", self._inputs_changed)
+        self._find_files()
+
+        root.update_idletasks()  # which works out how much space everything needs
+        width, height = root.winfo_screenwidth() - 40, root.winfo_screenheight() - 80
+        needed = root.winfo_reqwidth(), root.winfo_reqheight()
+        root.minsize(min(needed[0], width), min(needed[1], height))
+        root.geometry(f"{min(max(1180, needed[0]), width)}x{min(max(800, needed[1]), height)}")
+        root.protocol("WM_DELETE_WINDOW", self.close)
+        root.bind("<Destroy>", self._clean_up, add="+")
+        root.deiconify()
+        root.after(100, self._poll)
+
+    # -- building the window
+    def _style(self) -> None:
+        """Windows and macOS have a look of their own. On Linux, replace Tk's gray one."""
+        from tkinter import font
+        style = self.ttk.Style(self.root)
+        self.tick_boxes = tick_boxes(self.root)
+        if style.theme_use() == "default":
+            style.theme_use("clam")
+            plain, edge, ink, blue = "#f4f4f4", "#c9c9c9", LIGHT["ink"], LIGHT["slice"]
+            self.root.configure(background=plain)
+            style.configure(".", background=plain, foreground=ink, bordercolor=edge,
+                            lightcolor=plain, darkcolor=plain, troughcolor="#dedede",
+                            selectbackground=blue, selectforeground="#ffffff",
+                            insertcolor=ink, arrowcolor="#555555", gripcount=0)
+            style.map(".", background=[("disabled", plain), ("active", "#ffffff")])
+            style.configure("TButton", padding=(8, 4))
+            style.map("TButton", bordercolor=[("alternate", blue)], background=[
+                ("disabled", plain), ("pressed", "#dedede"), ("active", "#ffffff")])
+            for kind in ("TEntry", "TSpinbox", "TCombobox"):
+                style.map(kind, fieldbackground=[("disabled", plain), ("", "#ffffff")])
+            style.configure("TScale", sliderlength=16)
+            style.configure("TProgressbar", background=blue)
+            style.map("TNotebook.Tab", background=[("!selected", "#e4e4e4")])
+            style.map("Treeview", background=[("selected", LIGHT["glow"])],
+                      foreground=[("selected", ink)])
+            for option, value in (
+                    ("*Menu.background", "#ffffff"), ("*Menu.activeBackground", LIGHT["glow"]),
+                    ("*Menu.activeForeground", ink), ("*Menu.activeBorderWidth", 0),
+                    ("*Menu.relief", "solid"), ("*Listbox.selectBackground", LIGHT["glow"]),
+                    ("*Listbox.selectForeground", ink), ("*Listbox.background", "#ffffff")):
+                self.root.option_add(option, value)
+            self.dim_boxes = tick_boxes(self.root, edge, edge)
+            style.element_create("tick", "image", self.tick_boxes[False],
+                                 ("disabled", "selected", self.dim_boxes[True]),
+                                 ("disabled", self.dim_boxes[False]),
+                                 ("selected", self.tick_boxes[True]), width=20, sticky="w")
+            style.layout("TCheckbutton", [("Checkbutton.padding", {"sticky": "nswe", "children": [
+                ("tick", {"side": "left", "sticky": ""}),
+                ("Checkbutton.focus", {"side": "left", "sticky": "w", "children": [
+                    ("Checkbutton.label", {"sticky": "nswe"})]})]})])
+        line = font.nametofont("TkDefaultFont", self.root).metrics("linespace")
+        style.configure("Takes.Treeview", rowheight=line + 6)
+        # Its rows have no branches to open, so leave out the space for the arrow.
+        style.layout("Takes.Treeview.Item", [("Treeitem.padding", {"sticky": "nswe", "children": [
+            ("Treeitem.image", {"side": "left", "sticky": ""}),
+            ("Treeitem.text", {"sticky": "nswe"})]})])
+        style.configure("Dim.TLabel", foreground="gray")
+        style.configure("Bad.TLabel", foreground="#d03b3b")
+        gray = style.lookup("TSpinbox", "foreground", ["disabled"]) or "gray"
+        style.map("TSpinbox", foreground=[("disabled", gray), ("invalid", "#d03b3b")])
+
+    def _build_files(self, parent):
+        ttk = self.ttk
+        io = ttk.Frame(parent)
         io.columnconfigure(1, weight=1)
         ttk.Label(io, text="Input").grid(row=0, column=0, sticky="w")
         ttk.Entry(io, textvariable=self.v_inputs).grid(row=0, column=1, sticky="ew", padx=6)
@@ -2258,61 +3398,352 @@ class PitchSplitterGUI:
             row=1, column=1, sticky="ew", padx=6, pady=(6, 0))
         ttk.Button(io, text="Choose…", command=self.pick_output).grid(
             row=1, column=2, pady=(6, 0))
-        ttk.Label(io, foreground="gray",
-                  text="Leave Output blank to save next to each input file. Each input "
-                       "gets its own <name>_slices folder.").grid(
+        ttk.Label(io, textvariable=self.v_destination, style="Dim.TLabel").grid(
             row=2, column=1, columnspan=3, sticky="w", padx=6, pady=(2, 0))
+        return io
 
-        # Presets
-        presets = ttk.Frame(frm)
-        presets.grid(row=1, column=0, sticky="ew", pady=(8, 4))
-        ttk.Button(presets, text="Load preset…", command=self.load_preset).pack(side="left")
-        ttk.Button(presets, text="Save preset…", command=self.save_preset).pack(
-            side="left", padx=4)
-        ttk.Button(presets, text="Reset defaults", command=self.reset_defaults).pack(side="left")
+    def _build_settings(self, parent):
+        ttk = self.ttk
+        panel = ttk.Frame(parent)
+        panel.rowconfigure(1, weight=1)
+        presets = ttk.Menubutton(panel, textvariable=self.v_preset)
+        presets.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        menu = self.tk.Menu(presets, tearoff=False)
+        for name in STARTING_POINTS:
+            menu.add_command(label=name, command=functools.partial(self._start_from, name))
+        menu.add_separator()
+        menu.add_command(label="Load preset…", command=self.load_preset)
+        menu.add_command(label="Save preset…", command=self.save_preset)
+        presets.configure(menu=menu)
+        self._explain((presets,), "Presets", "Starting points for all of the settings below. "
+                      "You can also save your own settings, and load them again later.")
 
-        # Settings tabs
-        self.notebook = ttk.Notebook(frm)
-        self.notebook.grid(row=2, column=0, sticky="ew")
-        for title, build in (("Detection & Slicing", self._build_detection_tab),
-                             ("Processing", self._build_processing_tab),
+        self.notebook = ttk.Notebook(panel)
+        self.notebook.grid(row=1, column=0, sticky="nsew")
+        for title, build in (("Detect", self._build_detect_tab), ("Slice", self._build_slice_tab),
+                             ("Level", self._build_level_tab), ("Pitch", self._build_pitch_tab),
                              ("Export", self._build_export_tab)):
-            tab = ttk.Frame(self.notebook, padding=8)
+            tab = ttk.Frame(self.notebook, padding=(8, 6))
+            tab.columnconfigure(1, weight=1)
             self.notebook.add(tab, text=title)
             build(tab)
 
-        # Run controls
-        bar = ttk.Frame(frm)
-        bar.grid(row=3, column=0, sticky="ew", pady=(8, 4))
+        info = ttk.LabelFrame(panel, text="Info", padding=(8, 2, 8, 6))
+        info.grid(row=2, column=0, sticky="ew", pady=(8, 0))
+        ttk.Label(info, textvariable=self.v_info_title, font="TkHeadingFont").grid(sticky="w")
+        # As wide as the settings, and always high enough for the longest text
+        self.root.update_idletasks()
+        about = ttk.Label(info, text=max((*HELP.values(), self.TIPS), key=len), justify="left",
+                          wraplength=self.notebook.winfo_reqwidth() - 24)
+        info.rowconfigure(1, minsize=about.winfo_reqheight())
+        about.configure(textvariable=self.v_info)
+        about.grid(sticky="nw")
+        return panel
+
+    def _slider(self, tab, name: str, low: float, high: float, step: float, unit="",
+                label: str = "", **options) -> SliderRow:
+        """Add a number setting to a tab."""
+        label = label or setting_label(name)
+        var = self.v_lufs if name == "normalize_lufs" else self.number_vars[name]
+        row = SliderRow(tab, label, var, low, high, step, unit,
+                        default=self._text_of(name, getattr(Settings(), name)), **options)
+        row.field.bind("<space>", self._space_key)  # a space is of no use in there
+        self.controls[name] = tab, row
+        self._explain(row.widgets, label, HELP[name])
+        return row
+
+    def _tick(self, tab, name: str, label: str, var=None):
+        """Add an on/off setting to a tab."""
+        box = self.ttk.Checkbutton(tab, text=label, variable=var or self.plain_vars[name])
+        box.grid(row=tab.grid_size()[1], column=0, columnspan=4, sticky="w", pady=1)
+        self.controls[name] = tab, box
+        self._explain((box,), label, HELP[name])
+        return box
+
+    def _choice(self, tab, name: str, choices: tuple[str, ...], label: str = ""):
+        """Add a setting with a few possible words to a tab."""
+        label, row = label or setting_label(name), tab.grid_size()[1]
+        text = self.ttk.Label(tab, text=label)
+        text.grid(row=row, column=0, sticky="w", pady=1)
+        box = self.ttk.Combobox(tab, values=choices, state="readonly", width=14,
+                                textvariable=self.plain_vars[name])
+        box.grid(row=row, column=1, columnspan=3, sticky="w", pady=1)
+        self.controls[name] = tab, box
+        self._explain((text, box), label, HELP[name])
+
+    def _radios(self, tab, name: str, var, choices: dict, indent: int = 0, **options) -> list:
+        """Add a setting with two possible values to a tab."""
+        buttons = []
+        for value, label in choices.items():
+            buttons.append(self.ttk.Radiobutton(tab, text=label, value=value, variable=var,
+                                                **options))
+            buttons[-1].grid(row=tab.grid_size()[1], column=0, columnspan=4, sticky="w",
+                             padx=(indent, 0), pady=1)
+        self.controls[name] = tab, buttons[0]
+        self._explain(buttons, setting_label(name), HELP[name])
+        return buttons
+
+    def _missing(self, tab, what: str) -> None:
+        self.ttk.Label(tab, text=what, style="Dim.TLabel").grid(
+            row=tab.grid_size()[1], column=0, columnspan=4, sticky="w")
+
+    def _build_detect_tab(self, tab):
+        slider, tick = functools.partial(self._slider, tab), functools.partial(self._tick, tab)
+        slider("min_confidence", 0, 1, 0.05, "0–1", grain=0.01)
+        slider("onset_threshold", 0.05, 0.95, 0.05, "0–1", grain=0.01)
+        slider("frame_threshold", 0.05, 0.95, 0.05, "0–1", grain=0.01)
+        slider("min_duration_s", 0, 1000, 10, "ms", bend=2)
+        tick("audible_only", "Leave out overtones, rejoin split notes")
+        tick("one_per_chord", "One slice per chord: its strongest note")
+        notes = (lambda text: parse_note_name(text, self._naming()),
+                 lambda pitch: midi_to_note_name(pitch, self._naming()))
+        slider("min_note", 21, 108, 1, off="any", notes=notes,
+               suggest=lambda: self._edge_note(min, 21))
+        slider("max_note", 21, 108, 1, off="any", notes=notes,
+               suggest=lambda: self._edge_note(max, 108))
+        slider("max_overlap", 0, 1, 0.05, "0–1", grain=0.01, off="off", suggest=lambda: "0.5")
+        slider("merge_gap_ms", 0, 500, 5, "ms", bend=2, off="off", suggest=lambda: "50")
+
+    def _build_slice_tab(self, tab):
+        slider = functools.partial(self._slider, tab)
+        slider("takes_per_pitch", 0, 12, 1, lambda text: "all" if text == "0" else "best")
+        self._choice(tab, "rank_by", RANK_METRICS, "Rank takes by")
+        self._tick(tab, "snap_edges", "Snap slice edges to note attacks")
+        slider("pre_roll_ms", 0, 500, 5, "ms", grain=1, bend=2)
+        slider("tail_ms", 0, 500, 5, "ms", grain=1, bend=2)
+        slider("fade_in_ms", 0, 500, 1, "ms", bend=2)
+        slider("fade_out_ms", 0, 500, 1, "ms", bend=2)
+        self._choice(tab, "fade_curve", FADE_CURVES)
+
+    def _build_level_tab(self, tab):
+        slider, tick = functools.partial(self._slider, tab), functools.partial(self._tick, tab)
+        slider("gate_threshold_db", -100, 0, 1, "dBFS", off="off", suggest=self._gate_to_try)
+        normalize = tick("normalize_lufs", "Loudness normalization", self.v_norm)
+        if not self.have_ln:
+            normalize.state(["disabled"])
+            self._missing(tab, "pyloudnorm not installed")
+        option = functools.partial(slider, indent=self.INDENT)
+        self.norm_widgets = [
+            option("normalize_lufs", -40, 0, 1, "LUFS", "Target", grain=0.5),
+            option("max_gain_db", 0, 60, 1, "dB", off="no cap", suggest=lambda: "24"),
+        ]
+        tick("compress", "Compression")
+        self.comp_widgets = [
+            option("comp_threshold_db", -60, 0, 1, "dB", "Threshold", grain=0.5),
+            option("comp_ratio", 1, 20, 0.5, ": 1", "Ratio", grain=0.1, bend=2),
+            option("comp_attack_ms", 0, 200, 1, "ms", "Attack", bend=2),
+            option("comp_release_ms", 0, 2000, 10, "ms", "Release", bend=2),
+            option("comp_makeup_db", -24, 24, 0.5, "dB", "Makeup", off="auto",
+                   suggest=lambda: "0"),
+        ]
+        slider("peak_ceiling_db", -24, 0, 0.5, "dBFS", grain=0.1)
+        self.true_peak_check = tick("true_peak", "True peak (4× oversampled)")
+        if not self.have_scipy:
+            self.true_peak_check.state(["disabled"])
+            self._missing(tab, "scipy not installed")
+
+    def _build_pitch_tab(self, tab):
+        correct = self._tick(tab, "pitch_correct", "Pitch correction (Rubber Band)")
+        if self.pitch_missing:
+            correct.state(["disabled"])
+            self._missing(tab, " and ".join(self.pitch_missing) + " not found")
+        self.pitch_widgets = [
+            *self._radios(tab, "pitch_correct_stage", self.v_stage, {
+                "after": "After slicing (each slice)",
+                "before": "Before slicing (whole recording)"}, indent=self.INDENT),
+            self._slider(tab, "pitch_tolerance_cents", 0, 50, 1, "cents", "Tolerance",
+                         indent=self.INDENT),
+            self._slider(tab, "skip_bend_cents", 0, 1200, 10, "cents", "Skip bends ≥", bend=2,
+                         off="off", suggest=lambda: "100", indent=self.INDENT),
+        ]
+
+    def _build_export_tab(self, tab):
+        self._radios(tab, "note_naming", self.v_ableton, {
+            1: "Ableton note names (MIDI 60 = C3)",
+            0: "Standard note names (MIDI 60 = C4)"}, command=self._rename_limits)
+        self._choice(tab, "zone_mode", ("spread", "root"))
+        self._choice(tab, "export_mode", EXPORT_MODES)
+        self._slider(tab, "ampeg_release_s", 0, 5, 0.05, "s", "SFZ release", bend=2)
+        for name, label in (("write_metadata", "Write metadata.csv"),
+                            ("write_sampler_map", "Write sampler_map.json"),
+                            ("write_sfz", "Write an .sfz instrument")):
+            self._tick(tab, name, label)
+
+    def _build_picture(self, parent):
+        """The recording and its notes, and lists of them."""
+        ttk = self.ttk
+        view = ttk.Frame(parent)
+        view.columnconfigure(0, weight=1)
+        view.rowconfigure(1, weight=1)
+        head = ttk.Frame(view)
+        head.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        head.columnconfigure(1, weight=1)
+        self.file_box = ttk.Combobox(head, state="readonly", width=26)
+        self.file_box.bind("<<ComboboxSelected>>", lambda _event: self._show_file(
+            self.files[self.file_box.current()]))
+        ttk.Label(head, textvariable=self.v_about).grid(row=0, column=1, sticky="w")
+        self.live_box = ttk.Checkbutton(head, text="Live preview", variable=self.v_live,
+                                        command=self._switch_live)
+        self.live_box.grid(row=0, column=2, padx=8)
+        self._explain((self.live_box,), "Live preview", "Looks for notes as soon as you choose "
+                      "a file, and shows what every change of the settings does. The first look "
+                      "takes a while with long recordings, but a run doesn't have to repeat it.")
+        panes = ttk.PanedWindow(view, orient="vertical")
+        panes.grid(row=1, column=0, sticky="nsew")
+        self.map = NoteMap(panes, self.select, self.toggle, self.listen)
+        for column, (text, factor) in enumerate((("−", 1.5), ("+", 1 / 1.5), ("Fit", math.inf)), 3):
+            button = ttk.Button(head, text=text, width=3,
+                                command=functools.partial(self.map.zoom, factor))
+            button.grid(row=0, column=column, padx=(2, 0))
+            self._explain((button,), "Zoom", "The mouse wheel zooms too, at the pointer. Fit "
+                          "shows the whole recording.")
+        lower = ttk.Frame(panes)
+        lower.columnconfigure(0, weight=1)
+        lower.rowconfigure(1, weight=1)
+        panes.add(self.map.frame, weight=4)
+        panes.add(lower, weight=1)
+        self._build_note_controls(lower).grid(row=0, column=0, sticky="ew", pady=6)
+
+        self.tables = ttk.Notebook(lower)
+        self.tables.grid(row=1, column=0, sticky="nsew")
+        self.slice_table, self.other_table = (
+            TakeTable(self.tables, columns, self.tick_boxes, self.select, self.toggle)
+            for columns in (
+                ("file", "note", "start", "length", "level", "confidence", "overlap", "rank"),
+                ("note", "start", "length", "confidence", "overlap", "why")))
+        self.tables.add(self.slice_table.frame, text="Slices")
+        self.tables.add(self.other_table.frame, text="Left out")
+        log = ttk.Frame(self.tables)
+        log.columnconfigure(0, weight=1)
+        log.rowconfigure(0, weight=1)
+        self.log_box = self.tk.Text(log, height=4, state="disabled", wrap="word", borderwidth=0,
+                                    padx=6, pady=4)
+        self.log_box.grid(row=0, column=0, sticky="nsew")
+        scrollbar = ttk.Scrollbar(log, command=self.log_box.yview)
+        scrollbar.grid(row=0, column=1, sticky="ns")
+        self.log_box.configure(yscrollcommand=scrollbar.set)
+        self.tables.add(log, text="Log")
+        return view
+
+    def _build_note_controls(self, parent):
+        """What can be done with the selected note, and what's known about it."""
+        ttk = self.ttk
+        strip = ttk.Frame(parent)
+        strip.columnconfigure(4, weight=1)
+        self.play_btn, self.toggle_btn, self.why_btn, self.undo_btn = buttons = [
+            ttk.Button(strip, command=command, width=width, text=text)
+            for text, width, command in (
+                ("Play", 6, self.play_or_stop), ("Leave out", 9, self._toggle_selected),
+                ("Show setting", 12, self._show_reason),
+                ("Undo changes", 12, self._forget_picks))]
+        for column, (button, title, about) in enumerate(zip(
+                buttons, ("Play", "Leave out, or add", "Show setting", "Undo changes"), (
+                    "Plays the selected note, or else the recording from the left edge of the "
+                    "picture. The space bar does the same.",
+                    "Changes whether the selected note becomes a slice, whatever the settings "
+                    "say. A double click does the same, and so does the Delete key.",
+                    "Goes to the setting that leaves this note out.",
+                    "Forgets which notes of this recording you added or left out."))):
+            button.grid(row=0, column=column, padx=(0, 6))
+            self._explain((button,), title, about)
+        for column, (text, var, about) in enumerate((
+                ("Play on click", self.v_play, "Plays a note as soon as you select it."),
+                ("With processing", self.v_processed, "Plays notes the way a run would write "
+                 "them, with the settings under Level and Pitch. Turn this off to hear the "
+                 "recording itself.")), 5):
+            box = ttk.Checkbutton(strip, text=text, variable=var)
+            box.grid(row=0, column=column, padx=(8, 0))
+            self._explain((box,), text, about)
+        ttk.Label(strip, textvariable=self.v_details, justify="left").grid(
+            row=1, column=0, columnspan=7, sticky="w", pady=(4, 0))
+        return strip
+
+    def _build_run_controls(self, parent):
+        ttk = self.ttk
+        bar = ttk.Frame(parent)
+        bar.columnconfigure(5, weight=1)
+        self.run_btn = ttk.Button(bar, text="Export", width=18, command=self.run,
+                                  default="active")
         self.preview_btn = ttk.Button(bar, text="Preview", command=self.preview)
-        self.run_btn = ttk.Button(bar, text="Run", command=self.run)
         self.stop_btn = ttk.Button(bar, text="Stop", command=self.stop)
         self.open_btn = ttk.Button(bar, text="Open output folder", command=self.open_output)
-        for button in (self.preview_btn, self.run_btn, self.stop_btn, self.open_btn):
-            button.pack(side="left", padx=(0, 6))
+        for column, button in enumerate((self.run_btn, self.preview_btn, self.stop_btn,
+                                         self.open_btn)):
+            button.grid(row=0, column=column, padx=(0, 6))
         self.stop_btn.state(["disabled"])
         self.open_btn.state(["disabled"])
-        ttk.Label(bar, textvariable=self.v_status).pack(side="left", padx=4)
-        self.progress = ttk.Progressbar(frm, maximum=1.0)
-        self.progress.grid(row=4, column=0, sticky="ew", pady=(0, 8))
+        ttk.Label(bar, textvariable=self.v_status).grid(row=0, column=4, sticky="w", padx=4)
+        self.progress = ttk.Progressbar(bar, maximum=1.0, length=220)
+        self.progress.grid(row=0, column=5, sticky="e")
+        self._explain((self.run_btn,), "Export", "Writes the slices of every input file to a "
+                      "new folder. The shortcut is "
+                      f"{'Command' if self.map.on_a_mac else 'Ctrl'}+Return.")
+        self._explain((self.preview_btn,), "Preview", "Lists the slices of every input file in "
+                      "the log, without writing anything.")
+        return bar
 
-        # Log
-        self.log_box = scrolledtext.ScrolledText(frm, height=12, state="disabled",
-                                                 wrap="word")
-        self.log_box.grid(row=5, column=0, sticky="nsew")
+    def _bind_keys(self) -> None:
+        if self.root.tk.call("tk", "windowingsystem") == "x11":
+            # Tk still follows Emacs there: it would go to the start of a field.
+            self.root.event_delete("<<LineStart>>", "<Control-a>")
+            self.root.event_add("<<SelectAll>>", "<Control-a>")
+        control = "Command" if self.map.on_a_mac else "Control"
+        for key, action in ((f"<{control}-o>", self.pick_files),
+                            (f"<{control}-s>", self.save_preset),
+                            (f"<{control}-Return>", self.run), ("<Escape>", self._silence)):
+            self.root.bind(key, lambda _event, action=action: action())
+        self.root.bind("<space>", self._space_key)
+        self.root.bind("<FocusIn>", self._come_back, add="+")
+        # Don't leave the text highlighted after a choice from a list
+        self.root.bind_class("TCombobox", "<<ComboboxSelected>>",
+                             lambda event: event.widget.selection_clear(), add="+")
+        for widget in (self.map.canvas, self.slice_table.tree, self.other_table.tree):
+            for key in ("<Return>", "<Delete>", "<BackSpace>"):
+                widget.bind(key, lambda _event: self._toggle_selected())
+            # Otherwise this would count as <Return> too.
+            widget.bind(f"<{control}-Return>", lambda _event: None)
 
-        self._fill_form(Settings())
-        for toggle in (self.v_norm, self.v_comp, self.v_pitch):
-            toggle.trace_add("write", self._sync_states)
-        self._sync_states()
+    def _space_key(self, event) -> str | None:
+        """Play or stop, unless the space bar has another job where it was pressed."""
+        if event.widget.winfo_class() in ("TEntry", "TCombobox", "TButton", "TCheckbutton",
+                                          "TRadiobutton", "TMenubutton"):
+            return None
+        self.play_or_stop()
+        return "break"
 
-        root.after(100, self._poll)
+    def _accept_drops(self, frame) -> bool:
+        """Let files be dropped on the window, if tkinterdnd2 is there to help with that."""
+        try:
+            from tkinterdnd2 import TkinterDnD
+            TkinterDnD._require(self.root)
+            frame.drop_target_register("DND_Files")
+            frame.dnd_bind("<<Drop>>", lambda event: self._choose_inputs(
+                self.root.tk.splitlist(event.data)))
+        except Exception:  # not installed, or not made for this system
+            return False
+        return True
 
-    # -- form
+    # -- the Info box
+    def _explain(self, widgets, title: str, text: str) -> None:
+        """Show this in the Info box while the pointer or the keyboard is at these widgets."""
+        for widget in widgets:
+            for event in ("<Enter>", "<FocusIn>"):
+                widget.bind(event, lambda _event: self._info(title, text), add="+")
+            for event in ("<Leave>", "<FocusOut>"):
+                widget.bind(event, lambda _event: self._info(), add="+")
+
+    def _info(self, title: str = "", text: str = "") -> None:
+        if not title and self.problems:
+            title, text = "Please check", "\n".join(self.problems.values())
+        self.v_info_title.set(title or "The picture")
+        self.v_info.set(text or self.TIPS)
+
+    # -- the settings
     def _create_setting_vars(self):
         """One Tk variable per setting. The dicts map Settings fields to them, so
         filling and reading the form both cover every field."""
-        text, flag = self.tk.StringVar, self.tk.BooleanVar
+        text = functools.partial(self.tk.StringVar, self.root)
+        flag = functools.partial(self.tk.BooleanVar, self.root)
         self.v_onset, self.v_frame = text(), text()
         self.v_min_dur, self.v_min_conf = text(), text()
         self.v_min_note, self.v_max_note = text(), text()
@@ -2377,145 +3808,6 @@ class PitchSplitterGUI:
             "write_sfz": self.v_sfz,
         }
 
-    def _row(self, parent, row, label, make, hint="", column=0):
-        """Grid a label, the widget from make(parent) and a grey hint."""
-        from tkinter import ttk
-        ttk.Label(parent, text=label).grid(row=row, column=column, sticky="w", pady=2)
-        widget = make(parent)
-        widget.grid(row=row, column=column + 1, sticky="w", padx=(6, 4), pady=2)
-        ttk.Label(parent, text=hint, foreground="gray").grid(
-            row=row, column=column + 2, sticky="w", padx=(0, 16))
-        return widget
-
-    def _spin(self, parent, row, label, var, lo, hi, step, hint="", column=0):
-        from tkinter import ttk
-        return self._row(parent, row, label, lambda p: ttk.Spinbox(
-            p, from_=lo, to=hi, increment=step, width=8, textvariable=var), hint, column)
-
-    def _combo(self, parent, row, label, var, choices, hint="", column=0):
-        from tkinter import ttk
-        return self._row(parent, row, label, lambda p: ttk.Combobox(
-            p, values=choices, width=11, state="readonly", textvariable=var), hint, column)
-
-    def _build_detection_tab(self, tab):
-        from tkinter import ttk
-
-        def note_entry(var):
-            return lambda p: ttk.Entry(p, width=10, textvariable=var)
-
-        self._spin(tab, 0, "Onset threshold", self.v_onset, 0.05, 0.95, 0.05,
-                   "lower = split more")
-        self._spin(tab, 1, "Frame threshold", self.v_frame, 0.05, 0.95, 0.05,
-                   "lower = find more")
-        self._spin(tab, 2, "Min duration", self.v_min_dur, 0, 5000, 10, "ms")
-        self._spin(tab, 3, "Min confidence", self.v_min_conf, 0, 1, 0.05, "0–1")
-        self._row(tab, 4, "Min note", note_entry(self.v_min_note), "blank = no limit")
-        self._row(tab, 5, "Max note", note_entry(self.v_max_note), "blank = no limit")
-        self._spin(tab, 6, "Max overlap", self.v_max_overlap, 0, 1, 0.05, "0–1, blank = off")
-        self._spin(tab, 7, "Merge gap", self.v_merge_gap, 0, 5000, 5, "ms, blank = off")
-        self._spin(tab, 0, "Padding before", self.v_pre, 0, 1000, 5, "ms", column=3)
-        self._spin(tab, 1, "Padding after", self.v_tail, 0, 1000, 5, "ms", column=3)
-        self._spin(tab, 2, "Fade in", self.v_fade_in, 0, 1000, 1, "ms", column=3)
-        self._spin(tab, 3, "Fade out", self.v_fade_out, 0, 1000, 1, "ms", column=3)
-        self._combo(tab, 4, "Fade curve", self.v_fade_curve, FADE_CURVES, column=3)
-        ttk.Checkbutton(tab, text="Snap slice edges to note attacks", variable=self.v_snap).grid(
-            row=5, column=3, columnspan=3, sticky="w")
-        self._spin(tab, 6, "Takes per pitch", self.v_takes, 0, 128, 1,
-                   "0 = all, 1 = best only", column=3)
-        self._combo(tab, 7, "Rank takes by", self.v_rank, RANK_METRICS, column=3)
-        ttk.Checkbutton(tab, text="Leave out overtones, rejoin split notes",
-                        variable=self.v_audible).grid(row=8, column=0, columnspan=3, sticky="w")
-        ttk.Checkbutton(tab, text="One slice per chord: its strongest note",
-                        variable=self.v_chords).grid(row=8, column=3, columnspan=3, sticky="w")
-        ttk.Label(tab, foreground="gray",
-                  text="Notes: MIDI number or name (60, C1, F#4). Octaves follow the note "
-                       "naming on the Export tab. 2+ takes become round robins or "
-                       "velocity layers.", wraplength=660).grid(
-            row=9, column=0, columnspan=6, sticky="w", pady=(6, 0))
-
-    def _build_processing_tab(self, tab):
-        from tkinter import ttk
-        tab.columnconfigure((0, 1), weight=1, uniform="half")
-
-        # Top: gate. Left: loudness and peak. Right: pitch. Compression spans below.
-        gate = ttk.Frame(tab)
-        gate.grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
-        self._spin(gate, 0, "Noise gate", self.v_gate, -100, 0, 1,
-                   "dBFS, blank = off. Silences what stays below this level")
-        norm = ttk.Frame(tab)
-        norm.grid(row=1, column=0, sticky="nw")
-        norm_check = ttk.Checkbutton(norm, text="Loudness normalization", variable=self.v_norm)
-        norm_check.grid(row=0, column=0, columnspan=3, sticky="w")
-        self.norm_widgets = [
-            self._spin(norm, 1, "Target", self.v_lufs, -40, 0, 1, "LUFS"),
-            self._spin(norm, 2, "Max gain", self.v_max_gain, 0, 60, 1, "dB, blank = no cap"),
-        ]
-        if not self.have_ln:
-            norm_check.state(["disabled"])
-            ttk.Label(norm, foreground="gray", text="pyloudnorm not installed").grid(
-                row=3, column=0, columnspan=3, sticky="w")
-        self._spin(norm, 4, "Peak ceiling", self.v_ceiling, -24, 0, 0.5, "dBFS")
-        self.true_peak_check = ttk.Checkbutton(
-            norm, text="True peak (4× oversampled)", variable=self.v_true_peak)
-        self.true_peak_check.grid(row=5, column=0, columnspan=3, sticky="w")
-        if not self.have_scipy:
-            self.true_peak_check.state(["disabled"])
-            ttk.Label(norm, foreground="gray", text="scipy not installed").grid(
-                row=6, column=0, columnspan=3, sticky="w")
-
-        pitch = ttk.Frame(tab)
-        pitch.grid(row=1, column=1, sticky="nw")
-        pitch_check = ttk.Checkbutton(pitch, text="Pitch correction (Rubber Band)",
-                                      variable=self.v_pitch)
-        pitch_check.grid(row=0, column=0, columnspan=3, sticky="w")
-        after = ttk.Radiobutton(pitch, text="After slicing (each slice)", value="after",
-                                variable=self.v_stage)
-        before = ttk.Radiobutton(pitch, text="Before slicing (whole recording)",
-                                 value="before", variable=self.v_stage)
-        after.grid(row=1, column=0, columnspan=3, sticky="w")
-        before.grid(row=2, column=0, columnspan=3, sticky="w")
-        self.pitch_widgets = [
-            after, before,
-            self._spin(pitch, 3, "Tolerance", self.v_tolerance, 0, 50, 1, "cents"),
-            self._spin(pitch, 4, "Skip bends ≥", self.v_skip_bend, 0, 1200, 10,
-                       "cents, blank = off"),
-        ]
-        if self.pitch_missing:
-            pitch_check.state(["disabled"])
-            ttk.Label(pitch, foreground="gray",
-                      text=" and ".join(self.pitch_missing) + " not found").grid(
-                row=5, column=0, columnspan=3, sticky="w")
-
-        comp = ttk.Frame(tab)
-        comp.grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
-        ttk.Checkbutton(comp, text="Compression", variable=self.v_comp).grid(
-            row=0, column=0, columnspan=3, sticky="w")
-        self.comp_widgets = [
-            self._spin(comp, 1, "Threshold", self.v_threshold, -60, 0, 1, "dB"),
-            self._spin(comp, 2, "Ratio", self.v_ratio, 1, 20, 0.5, ": 1"),
-            self._spin(comp, 1, "Attack", self.v_attack, 0, 500, 1, "ms", column=3),
-            self._spin(comp, 2, "Release", self.v_release, 0, 5000, 10, "ms", column=3),
-            self._spin(comp, 1, "Makeup", self.v_makeup, -24, 24, 0.5, "dB, blank = auto",
-                       column=6),
-        ]
-
-    def _build_export_tab(self, tab):
-        from tkinter import ttk
-        ttk.Checkbutton(tab, text="Ableton note names (MIDI 60 = C3; off = standard, "
-                                  "MIDI 60 = C4)", variable=self.v_ableton).grid(
-            row=0, column=0, columnspan=3, sticky="w", pady=(0, 4))
-        self._combo(tab, 1, "Zone mode", self.v_zone, ("spread", "root"),
-                    "spread fills the keys between roots; root maps one key each")
-        self._combo(tab, 2, "Export mode", self.v_export_mode, EXPORT_MODES,
-                    "how several takes of a pitch are played")
-        self._spin(tab, 3, "SFZ release", self.v_ampeg, 0, 10, 0.05, "seconds (ampeg_release)")
-        files = ttk.Frame(tab)
-        files.grid(row=4, column=0, columnspan=3, sticky="w", pady=(6, 0))
-        ttk.Label(files, text="Write").pack(side="left")
-        for text, var in (("metadata.csv", self.v_csv), ("sampler_map.json", self.v_map),
-                          (".sfz instrument", self.v_sfz)):
-            ttk.Checkbutton(files, text=text, variable=var).pack(side="left", padx=(12, 0))
-
     def _sync_states(self, *_):
         """Grey out the options of every step that is switched off."""
         for toggle, widgets in ((self.v_norm, self.norm_widgets),
@@ -2523,6 +3815,21 @@ class PitchSplitterGUI:
                                 (self.v_pitch, self.pitch_widgets)):
             for w in widgets:
                 w.state(["!disabled" if toggle.get() else "disabled"])
+
+    def _naming(self) -> str:
+        return "ableton" if self.v_ableton.get() else "standard"
+
+    @staticmethod
+    def _text_of(name: str, value, naming: str = NOTE_NAMING) -> str:
+        """What the field of a number setting shows for a value."""
+        if value is None:
+            return ""
+        if name == "min_duration_s":
+            # Shift the decimal point as text, so seconds -> ms -> seconds is exact.
+            return f"{Decimal(repr(value)).scaleb(3).normalize():f}"
+        if name in ("min_note", "max_note"):
+            return midi_to_note_name(value, naming)
+        return format_number(value)
 
     def _fill_form(self, settings: Settings) -> list[str]:
         """Show `settings`, switching off steps whose tool is missing (returns the
@@ -2532,25 +3839,125 @@ class PitchSplitterGUI:
         if lufs is None:  # off: offer the default target for when it's switched on
             lufs = NORMALIZE_LUFS if NORMALIZE_LUFS is not None else -18.0
         warnings = drop_unavailable_steps(s)
+        self.v_ableton.set(s.note_naming == "ableton")
         for name, var in self.number_vars.items():
-            value = getattr(s, name)
-            if name == "min_duration_s":
-                # Shift the decimal point as text, so seconds -> ms -> seconds is exact.
-                var.set(f"{Decimal(repr(value)).scaleb(3).normalize():f}")
-            elif name in ("min_note", "max_note") and value is not None:
-                var.set(midi_to_note_name(value, s.note_naming))
-            else:
-                var.set(format_number(value))
+            var.set(self._text_of(name, getattr(s, name), s.note_naming))
         for name, var in self.plain_vars.items():
             var.set(getattr(s, name))
-        self.v_ableton.set(s.note_naming == "ableton")
         self.v_lufs.set(format_number(lufs))
         self.v_norm.set(s.normalize_lufs is not None)
         return warnings
 
+    def _read_number(self, name: str, var, naming: str):
+        """The checked value of one text field (None if blank and optional)."""
+        label, _lo, _hi, optional = NUMBER_RULES[name]
+        text = var.get().strip()
+        if not text and optional:
+            return None
+        if name in ("min_note", "max_note"):
+            try:
+                return parse_note_name(text, naming)
+            except ValueError as exc:
+                raise ValueError(f"{label}: {exc}") from None
+        try:
+            value = float(text)
+        except ValueError:
+            raise ValueError(f"{label} must be a number") from None
+        value = check_setting(name, value)
+        if name == "min_duration_s":  # shown in ms; see _text_of
+            value = float(Decimal(text).scaleb(-3))
+        return value
+
+    def _read_form(self) -> tuple[Settings | None, dict[str, str]]:
+        """Every setting in the form, or else what's wrong with which of them.
+
+        Options of a switched-off step are kept (and checked) too, so presets
+        remember them."""
+        naming = self._naming()
+        values = {name: var.get() for name, var in self.plain_vars.items()}
+        values["note_naming"] = naming
+        values["normalize_lufs"] = None
+        number_vars, problems = dict(self.number_vars), {}
+        if self.v_norm.get():
+            number_vars["normalize_lufs"] = self.v_lufs
+        for name, var in number_vars.items():
+            try:
+                values[name] = self._read_number(name, var, naming)
+                if name == "normalize_lufs" and values[name] is None:
+                    raise ValueError("Target LUFS must be a number")
+            except ValueError as exc:
+                step = self._switched_off_step(name)
+                problems[name] = f"{exc} (switch on {step} to edit it)" if step else str(exc)
+        if not problems:
+            try:
+                return settings_from_dict(values), {}
+            except ValueError as exc:  # each is fine, but not together
+                problems["min_note"] = str(exc)
+        return None, problems
+
+    def settings_from_form(self) -> Settings:
+        """Every setting in the form; raises ValueError naming the first bad field."""
+        settings, problems = self._read_form()
+        if settings is None:
+            raise ValueError(next(iter(problems.values())))
+        return settings
+
+    def _switched_off_step(self, name: str) -> str | None:
+        """The step whose toggle currently greys out this field, if any."""
+        if name == "max_gain_db" and not self.v_norm.get():
+            return "Loudness normalization"
+        if name.startswith("comp_") and not self.v_comp.get():
+            return "Compression"
+        if name in ("pitch_tolerance_cents", "skip_bend_cents") and not self.v_pitch.get():
+            return "Pitch correction"
+        return None
+
+    def _mark_problems(self) -> None:
+        """Point out what's wrong in the form, if anything."""
+        self.problems = self._read_form()[1]
+        for name, (_tab, control) in self.controls.items():
+            if isinstance(control, SliderRow):
+                control.mark(name in self.problems)
+        self._info()
+
+    def _show_setting(self, name: str) -> None:
+        """Bring a setting into view, ready to be changed."""
+        tab, control = self.controls[name]
+        self.notebook.select(tab)
+        (control.field if isinstance(control, SliderRow) else control).focus_set()
+
+    def _rename_limits(self) -> None:
+        """Keep Min and Max note at the same notes when those get other names."""
+        now = self._naming()
+        before = "standard" if now == "ableton" else "ableton"
+        for var in (self.v_min_note, self.v_max_note):
+            with contextlib.suppress(ValueError):
+                if not var.get().strip().isdigit():
+                    var.set(midi_to_note_name(parse_note_name(var.get(), before), now))
+
+    def _edge_note(self, pick, otherwise: int) -> str:
+        """The lowest or highest slice's note, where Min or Max note makes no difference yet."""
+        pitches = [take.pitch for take in self.takes.values() if not take.left_out]
+        return midi_to_note_name(pick(pitches, default=otherwise), self._naming())
+
+    def _gate_to_try(self) -> str:
+        """10 dB above the recording's quietest parts, which are mostly noise."""
+        quietest = self.recording.quietest_db if self.recording else -math.inf
+        return str(round(min(-20, max(-90, quietest + 10)))) if quietest > -math.inf else "-60"
+
     # -- presets
     def _error(self, message: str) -> None:
         self.messagebox.showerror("Pitch Splitter", message, parent=self.root)
+
+    def _start_from(self, name: str, settings: Settings | None = None) -> list[str]:
+        """Fill the form with these settings, or those of a starting point. Returns warnings."""
+        warnings = self._fill_form(settings or Settings(**STARTING_POINTS[name]))
+        self.base = name, self._read_form()[0]
+        self._changed()
+        return warnings
+
+    def reset_defaults(self):
+        self._start_from(next(iter(STARTING_POINTS)))
 
     def load_preset(self, path: Path | None = None):
         path = path or self.filedialog.askopenfilename(
@@ -2562,7 +3969,7 @@ class PitchSplitterGUI:
         except (ValueError, OSError) as exc:
             self._error(f"Couldn't load {Path(path).name}: {exc}")
             return
-        warnings += self._fill_form(settings)
+        warnings += self._start_from(Path(path).stem, settings)
         self.log(f"Loaded preset {path}")
         for w in warnings:
             self.log(f"Warning: {w}")
@@ -2583,23 +3990,19 @@ class PitchSplitterGUI:
         except OSError as exc:
             self._error(f"Couldn't save {Path(path).name}: {exc}")
             return
+        self.base = Path(path).stem, settings
+        self._changed()
         self.log(f"Saved preset {path}")
 
-    def reset_defaults(self):
-        self._fill_form(Settings())
-
-    # -- dialogs
+    # -- files
     def pick_files(self):
-        files = self.filedialog.askopenfilenames(
-            parent=self.root, title="Choose audio files", filetypes=AUDIO_FILETYPES)
-        if files:
-            self.v_inputs.set("; ".join(files))
+        self._choose_inputs(self.filedialog.askopenfilenames(
+            parent=self.root, title="Choose audio files", filetypes=AUDIO_FILETYPES))
 
     def pick_input_folder(self):
         folder = self.filedialog.askdirectory(parent=self.root,
                                               title="Choose a folder of audio files")
-        if folder:
-            self.v_inputs.set(folder)
+        self._choose_inputs([folder] if folder else [])
 
     def pick_output(self):
         folder = self.filedialog.askdirectory(parent=self.root,
@@ -2607,91 +4010,389 @@ class PitchSplitterGUI:
         if folder:
             self.v_output.set(folder)
 
-    # -- logging (log() is safe to call from the worker thread)
-    def log(self, msg) -> None:
-        self.queue.put(("log", str(msg)))
+    def _choose_inputs(self, paths) -> None:
+        if paths:
+            self.v_inputs.set("; ".join(paths))
+            self._find_files()
 
-    def _append(self, text: str) -> None:
-        self.log_box.configure(state="normal")
-        self.log_box.insert("end", text + "\n")
-        self.log_box.see("end")
-        self.log_box.configure(state="disabled")
+    def _inputs_changed(self, *_) -> None:
+        if self.typing:
+            self.root.after_cancel(self.typing)
+        self.typing = self.root.after(400, self._find_files)
 
-    def _poll(self):
+    def _find_files(self) -> None:
+        """See which files the input field stands for, and show one of them."""
+        if self.typing:
+            self.root.after_cancel(self.typing)
+            self.typing = None
+        text, self.no_files = self.v_inputs.get().strip("; "), ""
         try:
-            while True:
-                kind, *payload = self.queue.get_nowait()
-                if kind == "log":
-                    self._append(payload[0])
-                elif kind == "progress":
-                    self.progress["value"] = payload[0]
-                elif kind == "done":
-                    self._finish(*payload)
-        except queue.Empty:
+            self.files = collect_inputs(text)
+            if text and not self.files:
+                self.no_files = f"No audio files in {text}"
+        except OSError as exc:
+            self.files, self.no_files = [], str(exc)
+        self.file_box.configure(values=[path.name for path in self.files])
+        if len(self.files) > 1:
+            self.file_box.grid(row=0, column=0, padx=(0, 8))
+        else:
+            self.file_box.grid_remove()
+        self._show_file(self.shown if self.shown in self.files else next(iter(self.files), None))
+
+    def _come_back(self, event) -> None:
+        """Files may have changed while another window was in use."""
+        if event.widget is self.root:
+            self._inputs_changed()
+
+    def _show_file(self, path: Path | None) -> None:
+        """Turn to this file."""
+        if path != self.shown:
+            self._silence()
+            self._stop_looking()
+            self.shown, self.recording, self.plan, self.trouble = path, None, None, ""
+            self.wishes.clear()
+            self.map.show_recording(None)
+        if path:
+            self.file_box.current(self.files.index(path))
+        self._show_all()
+        self._changed()
+
+    # -- what a run would make of the shown file
+    def _changed(self, *_) -> None:
+        """Something changed that may make a difference to what the window shows. Update it
+        soon, but not more often than there's time for."""
+        if not self.refresh_due:
+            self.refresh_due = True
+            self.root.after(30, self._refresh)
+
+    def _refresh(self) -> None:
+        self.refresh_due = False
+        settings, problems = self._read_form()
+        self.settings = settings or self.settings
+        if problems:  # which may be because someone is still typing
+            self.root.after(600, self._mark_problems)
+        elif self.problems:
+            self._mark_problems()
+        name, base = self.base
+        self.v_preset.set(f"Preset: {name}" + ("" if settings == base else " (changed)"))
+        self._describe_run()
+        if settings and self.shown and self.v_live.get():
+            picks = dict(self.picks.get(self.shown, {}))
+            look = self.shown, version_of(self.shown), picks, {
+                name: value for name, value in asdict(settings).items()
+                if name not in SOUND_SETTINGS}
+            if look != self.latest_look:
+                self.latest_look = look
+                self.waiting_look = self.shown, settings, picks
+                self._next_job()
+
+    def _look(self, path: Path, settings: Settings, picks: dict) -> None:
+        """Find out what a run would make of a file (on the job thread)."""
+        def progress(fraction: float) -> None:
+            if self.leaving.is_set():
+                raise Cancelled
+            self.queue.put(("listening", path, fraction))
+
+        try:
+            recording = self.recording
+            if not recording or (recording.path, recording.version) != (path, version_of(path)):
+                recording = Recording(path, Path(self.temp.name))
+                self.queue.put(("recording", recording))
+            progress(0.0)
+            notes = detect_notes(recording.analysis_path, settings, progress)
+            choice = choose_notes(notes, recording.listener, settings, no_log, no_log, picks)
+            self.queue.put(("plan", Plan(recording, picks, choice, *cut_takes(
+                choice, recording.audio, recording.sr, settings, no_log))))
+        except Cancelled:
             pass
-        if self.closing and not self.running:
-            self.root.destroy()
-        else:
-            self.root.after(100, self._poll)
+        except ImportError as exc:
+            self.queue.put(("trouble", path, f"Can't look for notes without basic-pitch: {exc}. "
+                            "See the README for how to install it."))
+        except Exception as exc:
+            self.queue.put(("trouble", path, str(exc) or type(exc).__name__))
 
-    # -- run
-    def _read_number(self, name: str, var, naming: str):
-        """The checked value of one text field (None if blank and optional)."""
-        label, _lo, _hi, optional = NUMBER_RULES[name]
-        text = var.get().strip()
-        if not text and optional:
-            return None
-        if name in ("min_note", "max_note"):
-            try:
-                return parse_note_name(text, naming)
-            except ValueError as exc:
-                raise ValueError(f"{label}: {exc}") from None
+    def _stop_looking(self) -> None:
+        """Stop, and forget what it was about, so that the next look starts afresh."""
+        self.leaving.set()
+        self.waiting_look = self.latest_look = None
+
+    def _switch_live(self) -> None:
+        self._stop_looking()
+        self.plan = None
+        self._show_all()
+        self._changed()
+
+    def _on_recording(self, recording: Recording) -> None:
+        if recording.path == self.shown:
+            self._silence()
+            self.recording, self.plan = recording, None
+            self.sounds.clear()
+            self.map.show_recording(recording)
+            self._show_all()
+
+    def _on_listening(self, path: Path, fraction: float) -> None:
+        # What's quick needs no progress bar.
+        if path == self.shown and time.monotonic() - self.look_started > 0.3:
+            self.map.say(f"Listening for notes… {fraction:.0%}", fraction)
+
+    def _on_trouble(self, path: Path, message: str) -> None:
+        if path == self.shown:
+            self.plan, self.trouble = None, message
+            self._show_all()
+
+    def _on_plan(self, plan: Plan) -> None:
+        if plan.recording is not self.recording:
+            return
+        self.plan, self.trouble = plan, ""
+        self._show_all()
+        if plan.picks == self.picks.get(self.shown, {}):
+            wishes, self.wishes = self.wishes, {}
+            for source, wanted in wishes.items():
+                take = self.takes.get(source)
+                if take and bool(take.left_out) == wanted:
+                    self.picks.setdefault(self.shown, {})[source] = wanted
+                    self._changed()
+
+    def _show_all(self) -> None:
+        """Show what's known about the file: in the picture, the lists and everywhere else."""
+        plan = self.plan
+        slices, others = (plan.slices, plan.others) if plan else ([], [])
+        self.takes = {take.source: take for take in (*slices, *others)}
+        if self.selected not in self.takes:
+            self.selected = None
+        self.map.show_notes([*slices, *others], self._naming(), self.selected)
+        message, action = self._message()
+        self.map.say(message, action=action)
+        # Notes whose boxes the user ticks or clears also stay where they were, to be changed
+        # back there.
+        by_user = [take for take in others if take.left_out == "picks"]
+        rest = [take for take in (*others, *slices) if take.why and take.left_out != "picks"]
+        for table, takes in ((self.slice_table, slices + by_user), (self.other_table, rest)):
+            takes.sort(key=lambda take: (take.pitch, take.start_frame))
+            table.show(takes, self.recording.sr if self.recording else 1, self.selected)
+        self.tables.tab(0, text=f"Slices ({len(slices)})" if plan else "Slices")
+        self.tables.tab(1, text=f"Left out ({len(others)})" if plan else "Left out")
+
+        about = []
+        if plan:
+            about.append(count_of(len(self.takes), "note"))
+            if plan.choice.keys:
+                about.append("Key: " + (plan.choice.keys[0] if plan.choice.key_is_clear
+                                        else " or ".join(plan.choice.keys) + "?"))
+        if self.recording:  # last, as there isn't always room for all of it
+            about.append(str(self.recording))
+        self.v_about.set("  ·  ".join(about))
+        self.root.title(" – ".join(("Pitch Splitter", *([self.shown.name] if self.shown else []))))
+        self._describe_choice()
+        self._describe_run()
+
+    def _message(self) -> tuple:
+        """What the picture says when there are no notes in it, and what a click there does."""
+        if not self.shown:
+            return (self.no_files or ("Drop audio files here, or click to choose them"
+                                      if self.can_drop else "Click here to choose audio files"),
+                    self.pick_files)
+        if self.trouble:
+            return self.trouble, None
+        if self.plan:
+            return "No notes found. Lower thresholds find more.", None
+        if not self.v_live.get():
+            return "Live preview is off. Click here to turn it on.", self.live_box.invoke
+        return "Listening for notes…" if self.recording else "Reading the file…", None
+
+    # -- the selected note
+    def select(self, take: Take | None) -> None:
+        """Select a note everywhere, and play it."""
+        self.selected = take.source if take else None
+        self.map.highlight(self.selected)
+        listed = [table.highlight(self.selected) for table in (self.slice_table, self.other_table)]
+        current = self.tables.index("current")
+        if True in listed and current < 2 and not listed[current]:  # leave the log in view
+            self.tables.select(listed.index(True))
+        self._describe_choice()
+        if take and self.v_play.get():
+            self._hear(take)
+
+    def toggle(self, take: Take) -> None:
+        """Make a slice of a note, or leave it out, whatever the settings say."""
+        picks = self.picks.setdefault(self.shown, {})
+        earlier = [(pitch, start) for pitch, start in picks if pitch == take.pitch
+                   and abs(start - take.source[1]) <= PICK_SLACK_S]
+        # The choices made just now may not be in the picture yet.
+        now = self.wishes.get(take.source, picks[earlier[0]] if earlier else not take.left_out)
+        # To take back an earlier choice, forget it. That should do, but the settings may
+        # have changed since, so _on_plan makes sure that the user gets what they want.
+        for source in earlier:
+            del picks[source]
+        if not earlier:
+            picks[take.source] = not now
+        self.wishes[take.source] = not now
+        self.latest_look = None  # so that there will be another plan
+        self._changed()
+
+    def _toggle_selected(self) -> None:
+        if self.selected:
+            self.toggle(self.takes[self.selected])
+
+    def _forget_picks(self) -> None:
+        self.picks.pop(self.shown, None)
+        self.wishes.clear()
+        self._changed()
+
+    def _show_reason(self) -> None:
+        self._show_setting(self.takes[self.selected].left_out)
+
+    def _describe_choice(self) -> None:
+        """Say what's known about the selected note, and offer what can be done with it."""
+        take, picks = self.takes.get(self.selected), self.picks.get(self.shown, {})
+        for button, possible in ((self.play_btn, self.recording), (self.toggle_btn, take),
+                                 (self.why_btn, take and take.left_out in self.controls),
+                                 (self.undo_btn, picks)):
+            button.state(["!disabled" if possible else "disabled"])
+        self.play_btn.configure(text="Stop" if self.playing or self.wanted_sound else "Play")
+        self.toggle_btn.configure(text="Add" if take and take.left_out else "Leave out")
+        about = (describe_take(take, self.recording.sr) if take
+                 else "Select a note to see why it is a slice, or why it isn't." if self.takes
+                 else "")
+        source, note = self.sound_note
+        self.v_details.set(f"{about}\n{note if source == self.selected else ''}")
+
+    # -- sounds
+    def play_or_stop(self) -> None:
+        if self.playing or self.wanted_sound:
+            self._silence()
+        elif self.selected:
+            self._hear(self.takes[self.selected])
+        elif self.recording:
+            self.listen(self.map.left)
+
+    def listen(self, start: float) -> None:
+        """Play the recording itself, from a moment on."""
+        self._hear(None, start)
+
+    def _hear(self, take: Take | None, start: float = 0.0) -> None:
+        """Play a take, or the recording from `start` on, as soon as it's ready."""
+        self._silence()
+        if not self.player.available:
+            self._say_of_sound("Found no audio player. Install ffmpeg: it comes with ffplay.")
+            return
+        settings = self._read_form()[0] or self.settings  # those before a mistake
+        if not self.v_processed.get():
+            settings = Settings(**RAW_SETTINGS)
+        self.wanted_sound = self.recording, take, start, settings
+        self._say_of_sound("Preparing the sound…")
+        self._next_sound()
+
+    def _say_of_sound(self, note: str) -> None:
+        self.sound_note = self.selected, note
+        self._describe_choice()
+
+    def _next_sound(self) -> None:
+        """Prepare the sound that's wanted, or play it if it is ready."""
+        if not self.wanted_sound or "sound" in self.busy:
+            return
+        recording, take, start, settings = self.wanted_sound
+        key = (take.source, take.start_frame, take.end_frame, str(settings)) if take else start
+        if key not in self.sounds:
+            name = f"take {next(self.sound_numbers)}.wav" if take else "recording.wav"
+            self._start("sound", self._render, self.wanted_sound, key,
+                        Path(self.temp.name, name))
+            return
+        self.wanted_sound = None
+        path, info = self.sounds[key] if take else self.sounds.pop(key)
         try:
-            value = float(text)
-        except ValueError:
-            raise ValueError(f"{label} must be a number") from None
-        value = check_setting(name, value)
-        if name == "min_duration_s":  # shown in ms; see _fill_form
-            value = float(Decimal(text).scaleb(-3))
-        return value
-
-    def settings_from_form(self) -> Settings:
-        """Every setting in the form; raises ValueError naming the first bad field.
-
-        Options of a switched-off step are kept (and checked) too, so presets
-        remember them."""
-        naming = "ableton" if self.v_ableton.get() else "standard"
-        values = {name: var.get() for name, var in self.plain_vars.items()}
-        values["note_naming"] = naming
-        number_vars = dict(self.number_vars)
-        if self.v_norm.get():
-            if not self.v_lufs.get().strip():
-                raise ValueError("Target LUFS must be a number")
-            number_vars["normalize_lufs"] = self.v_lufs
+            self.player.play(path)
+        except (OSError, RuntimeError) as exc:
+            self._say_of_sound(f"Couldn't play it: {exc}")
+            return
+        if take:
+            start, end = take.start_frame / recording.sr, take.end_frame / recording.sr
         else:
-            values["normalize_lufs"] = None
-        for name, var in number_vars.items():
-            try:
-                values[name] = self._read_number(name, var, naming)
-            except ValueError as exc:
-                step = self._switched_off_step(name)
-                if step:
-                    raise ValueError(f"{exc} (switch on {step} to edit it)") from None
-                raise
-        return settings_from_dict(values)
+            end = min(recording.duration, start + self.LISTEN_LIMIT_S)
+        self.playing = start, end, time.monotonic()
+        self._say_of_sound(describe_processing(info) if take else "")
 
-    def _switched_off_step(self, name: str) -> str | None:
-        """The step whose toggle currently greys out this field, if any."""
-        if name == "max_gain_db" and not self.v_norm.get():
-            return "Loudness normalization"
-        if name.startswith("comp_") and not self.v_comp.get():
-            return "Compression"
-        if name in ("pitch_tolerance_cents", "skip_bend_cents") and not self.v_pitch.get():
-            return "Pitch correction"
-        return None
+    def _render(self, wanted: tuple, key, path: Path) -> None:
+        """Prepare a sound (on the sound thread)."""
+        recording, take, start, settings = wanted
+        info: dict = {}
+        try:
+            if take:
+                sound = process_take(replace(take, processing=info), recording.sr, settings,
+                                     self.log)
+            else:
+                first = round(start * recording.sr)
+                sound = recording.audio[first:first + self.LISTEN_LIMIT_S * recording.sr]
+            if sound.shape[1] > 2:
+                sound = sound.mean(axis=1, keepdims=True)
+            sf.write(str(path), np.clip(sound, -1, 1), recording.sr, subtype="PCM_16")
+        except Exception as exc:
+            self.queue.put(("silence", wanted, f"Couldn't prepare the sound: {exc}"))
+        else:
+            self.queue.put(("sound", recording, key, path, info))
+
+    def _on_sound(self, recording: Recording, key, path: Path, info: dict) -> None:
+        if recording is self.recording:
+            self.sounds[key] = path, info  # _next_sound plays it, once the thread has ended
+        while len(self.sounds) > 30:
+            old, _info = self.sounds.pop(next(iter(self.sounds)))
+            with contextlib.suppress(OSError):
+                old.unlink()
+
+    def _on_silence(self, wanted: tuple, note: str) -> None:
+        if wanted is self.wanted_sound:
+            self.wanted_sound = None
+            self._say_of_sound(note)
+
+    def _silence(self) -> None:
+        """Stop the sound, or preparing it."""
+        self.player.stop()
+        if self.wanted_sound:
+            self.sound_note = None, ""
+        self.playing = self.wanted_sound = None
+        self.map.move_playhead(None)
+        self._describe_choice()
+
+    def _follow_sound(self) -> None:
+        """Move the playhead along until the sound ends."""
+        start, end, since = self.playing
+        now, fault = start + time.monotonic() - since, self.player.fault()
+        if fault or (now >= end and not self.player.busy):
+            self.playing = None
+            self.map.move_playhead(None)
+            if fault:
+                self._say_of_sound(f"Couldn't play it: {fault}")
+            self._describe_choice()
+        else:
+            self.map.move_playhead(min(now, end))
+
+    # -- runs
+    def _describe_run(self) -> None:
+        """Say where slices will go, and what the buttons would do."""
+        output, count = self.v_output.get().strip(), len(self.files)
+        label, where = "Export", ("Leave Output blank to save next to each input file. Each one "
+                                  "gets its own <name>_slices folder.")
+        if count == 1:
+            with contextlib.suppress(OSError):
+                parent = Path(output).expanduser() if output else self.files[0].parent
+                where = f"Slices go to {unique_output_dir(parent, self.files[0].stem)}"
+            if self.plan:
+                label = "Export " + count_of(len(self.plan.slices), "slice")
+        elif count:
+            where = (f"Each of the {count} files gets its own <name>_slices folder "
+                     + (f"in {output}" if output else "next to it"))
+            label = f"Export from {count} files"
+        self.v_destination.set(where)
+        self.run_btn.configure(text=label)
+        self.preview_btn.configure(text="Preview all files" if count > 1 else "Preview")
+        if count == 1 and self.v_live.get():
+            self.preview_btn.grid_remove()  # the picture shows all there is to know
+        else:
+            self.preview_btn.grid()
 
     def preview(self):
         """List the slices a run would write, without writing anything."""
+        self.tables.select(2)
         self.run(dry_run=True)
 
     def run(self, dry_run: bool = False):
@@ -2704,6 +4405,9 @@ class PitchSplitterGUI:
             settings = replace(self.settings_from_form(), dry_run=dry_run)
         except (ValueError, OSError) as exc:
             self._error(str(exc))
+            self._mark_problems()
+            if self.problems:
+                self._show_setting(next(iter(self.problems)))
             return
         output = self.v_output.get().strip()
         self.running = True
@@ -2715,8 +4419,9 @@ class PitchSplitterGUI:
         self.stop_btn.state(["!disabled"])
         self.progress["value"] = 0
         self.v_status.set(f"{'Previewing' if dry_run else 'Processing'} {len(files)} file(s)…")
-        threading.Thread(target=self._work, args=(files, output, settings),
-                         daemon=True).start()
+        self._stop_looking()  # what it has found out about the file so far is remembered
+        self.waiting_run = files, output, settings, copy.deepcopy(self.picks)
+        self._next_job()
 
     def stop(self):
         """Ask the worker to stop. It finishes its current step first, such as one
@@ -2726,16 +4431,8 @@ class PitchSplitterGUI:
             self.stop_btn.state(["disabled"])
             self.v_status.set("Stopping…")
 
-    def close(self):
-        if not self.running:
-            self.root.destroy()
-        elif self.messagebox.askokcancel(
-                "Pitch Splitter", "Still working. Stop and close the window?", parent=self.root):
-            self.closing = True  # _poll closes it once the worker has cleaned up
-            self.stop()
-
-    def _work(self, files: list[Path], output: str, settings: Settings):
-        """Process the files (on the worker thread)."""
+    def _work(self, files: list[Path], output: str, settings: Settings, picks: dict):
+        """Process the files (on the job thread)."""
         summaries, failures, stopped = [], 0, False
 
         def progress(fraction: float) -> None:
@@ -2751,8 +4448,8 @@ class PitchSplitterGUI:
                 try:
                     progress(0.0)
                     parent = Path(output).expanduser() if output else path.parent
-                    summaries.append(
-                        process(path, parent, settings, log=self.log, progress=progress))
+                    summaries.append(process(path, parent, settings, log=self.log,
+                                             progress=progress, picks=picks.get(path)))
                 except Cancelled:
                     stopped = True
                     break
@@ -2762,7 +4459,10 @@ class PitchSplitterGUI:
         finally:
             self.queue.put(("done", settings.dry_run, summaries, failures, stopped))
 
-    def _finish(self, dry_run: bool, summaries: list[dict], failures: int, stopped: bool):
+    def _on_progress(self, fraction: float) -> None:
+        self.progress["value"] = fraction
+
+    def _on_done(self, dry_run: bool, summaries: list[dict], failures: int, stopped: bool):
         self.running = False
         if dry_run:
             count = sum(summary["notes_kept"] for summary in summaries)
@@ -2774,6 +4474,7 @@ class PitchSplitterGUI:
                       f"{len(self.outputs)} folder(s) written")
         if failures:
             status += f", {failures} failed (see log)"
+            self.tables.select(2)
         self.preview_btn.state(["!disabled"])
         self.run_btn.state(["!disabled"])
         self.stop_btn.state(["disabled"])
@@ -2781,7 +4482,7 @@ class PitchSplitterGUI:
             self.open_btn.state(["!disabled"])
         self.progress["value"] = 0 if stopped else 1
         self.v_status.set(status)
-        self._append(status)
+        self._on_log(status)
 
     def open_output(self):
         if not self.outputs:
@@ -2794,6 +4495,91 @@ class PitchSplitterGUI:
             open_folder(target)
         except Exception as exc:
             self._error(f"Couldn't open {target}: {exc}")
+
+    # -- threads
+    def _start(self, kind: str, job, *args) -> None:
+        """Do something on a thread of its own. There's at most one of each kind: "job" for
+        looking at a file or running through all of them, "sound" for preparing sounds, and
+        "warm-up" (see there)."""
+        def work():
+            try:
+                job(*args)
+            finally:
+                self.queue.put(("ended", kind))
+
+        self.busy.add(kind)
+        threading.Thread(target=work, daemon=True).start()
+
+    def warm_up(self) -> None:
+        """Load basic-pitch while the user is still choosing files, as that takes seconds."""
+        def load():
+            with contextlib.suppress(Exception):  # the first look will tell what's wrong
+                importlib.import_module("basic_pitch.inference")
+        self._start("warm-up", load)
+
+    def _on_ended(self, kind: str) -> None:
+        self.busy.discard(kind)
+        if kind == "job":
+            self._next_job()
+            self._changed()  # a run may have interrupted a look, or have written a folder
+        self._next_sound()
+
+    def _next_job(self) -> None:
+        """Give the job thread something to do if it's free. A run comes first."""
+        if "job" in self.busy or self.closing:
+            return
+        if self.waiting_run:
+            run, self.waiting_run = self.waiting_run, None
+            self._start("job", self._work, *run)
+        elif self.waiting_look:
+            look, self.waiting_look = self.waiting_look, None
+            self.leaving.clear()
+            self.look_started = time.monotonic()
+            self._start("job", self._look, *look)
+
+    def _poll(self):
+        if self.closing and not self.busy:
+            self.root.destroy()
+            return
+        self.root.after(25 if self.busy or self.playing else 100, self._poll)
+        with contextlib.suppress(queue.Empty):
+            while True:
+                kind, *payload = self.queue.get_nowait()
+                getattr(self, f"_on_{kind}")(*payload)
+        if self.playing:
+            self._follow_sound()
+
+    def log(self, msg) -> None:
+        """Safe to call from any thread."""
+        self.queue.put(("log", str(msg)))
+
+    def _on_log(self, text: str) -> None:
+        self.log_box.configure(state="normal")
+        self.log_box.insert("end", text + "\n")
+        self.log_box.see("end")
+        self.log_box.configure(state="disabled")
+
+    def close(self):
+        if self.running:
+            if not self.messagebox.askokcancel(
+                    "Pitch Splitter", "Still working. Stop and close the window?",
+                    parent=self.root):
+                return
+            self.stop()
+        else:
+            self.root.withdraw()
+        self.closing = True  # _poll closes it once the threads have cleaned up
+        self._stop_looking()
+        if not self.busy:
+            self.root.destroy()
+
+    def _clean_up(self, event) -> None:
+        """The window is gone, and so should be everything that belongs to it."""
+        if event.widget is self.root:
+            self._stop_looking()
+            self.stopping.set()
+            self.player.stop()
+            self.temp.cleanup()
 
 
 def run_gui(inputs: list[Path] = (), preset: Path | None = None) -> int:
@@ -2811,6 +4597,7 @@ def run_gui(inputs: list[Path] = (), preset: Path | None = None) -> int:
         return 2
 
     gui = PitchSplitterGUI(root, "; ".join(map(str, inputs)))
+    gui.warm_up()
     if preset is not None:
         root.after_idle(gui.load_preset, preset)
     root.mainloop()

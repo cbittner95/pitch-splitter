@@ -21,7 +21,7 @@ python3.11 -m venv ~/pitch-splitter-env
 source ~/pitch-splitter-env/bin/activate     # Windows: %USERPROFILE%\pitch-splitter-env\Scripts\activate
 pip install basic-pitch soundfile librosa "numpy<2" "setuptools<81" pyloudnorm
 # Or install this repo in editable mode (also adds the `pitch-splitter` CLI):
-pip install -e ".[dev]"
+pip install -e ".[gui,dev]"
 ```
 
 Run `source ~/pitch-splitter-env/bin/activate` again in each new terminal
@@ -58,41 +58,76 @@ exits with an error instead.
 python pitch_splitter.py          # or: python pitch_splitter.py --gui [INPUT]
 ```
 
-Opens a window (needs a display and tkinter):
+Opens a window (needs a display and tkinter) with a picture of the recording and
+every note found in it. The picture shows which notes become slices, and follows
+each change of the settings at once, so you can see and hear what you'll get
+before writing anything.
 
-- **Files:** choose one or more audio files, or a folder (its audio files are
-  processed, not subfolders). Leave **Output** blank to save next to each
-  input, or choose a folder. Each input gets its own `<name>_slices` folder.
-- **Detection & Slicing** tab: detector thresholds, minimum duration (ms) and
-  confidence, optional note range (MIDI numbers or names like `C1`, `F#4`),
-  overlap filter and merge gap, leaving out overtones, one slice per chord,
-  padding, fades and fade curve, snapping slice edges to note attacks, takes per
-  pitch (0 = all, 1 = best only, 2+ = round robins/layers) and the ranking metric.
-- **Processing** tab: noise gate, loudness normalization (LUFS target, maximum
-  gain), compression (threshold, ratio, attack, release, makeup gain), Rubber
-  Band pitch correction after slicing (each slice) or before slicing (whole
-  recording) with its tolerance and bend limit, peak ceiling and true peak.
-  A step's options are greyed out while it's off, and a step whose tool isn't
+1. **Choose files.** Click the empty picture, use the buttons, or drop files or
+   a folder on the window. (Dropping needs `pip install tkinterdnd2`.) A
+   folder's audio files are processed, not its subfolders. With several files,
+   the list above the picture chooses which one to look at.
+2. **Adjust the settings**, or start from one of the presets. The first look at
+   a long recording takes a while. After that, changes show right away.
+3. **Listen, and correct what's wrong.** Click a note to hear it, and
+   double-click it to leave it out or to add it, whatever the settings say.
+4. **Export.** Each input file gets its own `<name>_slices` folder, next to it
+   or in the **Output** folder.
+
+### The picture and the lists
+
+Below the waveform, notes are drawn by time and pitch. Those that become slices
+are blue, and the others gray. Hollow ones were left out by you.
+
+- **Point at a note** to see its confidence, how much other notes overlap it,
+  how it ranks among the takes of its pitch, or why it's no slice.
+- **Click a note** to select and hear it. **With processing** plays it the way a
+  run would write it, with loudness, compression and pitch correction. Without,
+  you hear the recording itself. (This uses a player that the system has:
+  `afplay`, `pw-play`, `paplay`, `aplay`, `ffplay` or SoX, and nothing extra on
+  Windows.)
+- **Click the waveform** to hear the recording from there.
+- **The mouse wheel** zooms, and with Shift it moves sideways. So does dragging.
+- **Slices** and **Left out** list the same notes. Click a heading to sort them,
+  and a tick box to add a note or leave it out. **Show setting** goes to the
+  setting that leaves the selected note out.
+- **Undo changes** forgets which notes of this file you added or left out. They
+  are remembered for each file until you close the window, and aren't part of
+  presets.
+
+| Key | What it does |
+| --- | --- |
+| Space | Play the selected note, or else the recording. Stop with Space or Esc. |
+| Arrow keys | Go to the next note, or to a higher or lower one (after a click in the picture) |
+| Return, Delete | Leave the selected note out, or add it |
+| Ctrl+O, Ctrl+S, Ctrl+Return | Choose files, save a preset, export (on a Mac: Command) |
+
+### The settings
+
+- They are the same as on the [command
+  line](#command-line-mode-no-display-needed-for-scripts-and-ai-agents), in five
+  tabs: **Detect**, **Slice**, **Level**, **Pitch** and **Export**. The Info box
+  explains the one that you point at.
+- Drag a slider or type an exact value. A double click on the slider brings back
+  the default. Settings with a tick box in front can be off.
+- A step's options are greyed out while it's off, and a step whose tool isn't
   installed can't be switched on.
-- **Export** tab: note naming (MIDI 60 = C3 or C4), zone mode, export mode, SFZ
-  release time, and which of `metadata.csv`, `sampler_map.json` and the `.sfz`
-  instrument to write.
-- **Load preset… / Save preset… / Reset defaults:** presets are JSON files
-  holding every setting (not the input and output paths). When one is loaded,
+- **Preset** has a few starting points, and saves and loads your own as JSON
+  files with every setting (not the input and output paths). When one is loaded,
   unknown keys are ignored, missing ones use the defaults, and steps whose tool
   isn't installed are switched off with a warning in the log. The command line
   reads the same files with `--preset`.
-- **Preview** lists the slices a run would write (position, length, confidence,
-  overlap and rank) without writing anything. Detection results are remembered
-  while the window is open, so trying other filters takes no time.
-- **Run** processes in the background, so the window stays responsive. A bar and
-  the log show progress, detected pitches and any ffmpeg or Rubber Band
-  warnings. **Stop** ends the run after the current step: files that are done
-  keep their slices, and the unfinished one leaves nothing behind. **Open output
-  folder** opens the result when it's done.
 
-The GUI starts from the defaults at the top of the script. Fields marked
-"blank = ..." are optional.
+### Exporting
+
+- **Export** runs in the background. The bar and the **Log** tab show how far it
+  is, and any warnings. **Stop** ends it after the current step: files that are
+  done keep their slices, and the unfinished one leaves nothing behind. **Open
+  output folder** shows the result.
+- **Preview all files** lists the slices of every input file in the log, without
+  writing anything.
+- **Live preview** can be turned off, for example to export many long recordings
+  without looking at any.
 
 ## Command-line mode (no display needed; for scripts and AI agents)
 
@@ -226,7 +261,7 @@ peak ceiling → fades.
 The noise gate cleans up the noise before a note and after it has died away, not
 the noise under it. It should sit between the noise and the quietest notes: with
 a gate on, the log says how loud the recording's quietest parts are, and about
-10 dB above that is a good start. Try it with `--dry-run` or the GUI's Preview.
+10 dB above that is a good start. Try it with `--dry-run`, or in the GUI, which starts there.
 
 Pitch correction measures each slice's detuning with librosa's pYIN (trimming
 brief attack/release edges when possible), using only readings within ±50 cents
