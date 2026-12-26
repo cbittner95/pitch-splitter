@@ -78,3 +78,90 @@ def test_picture_answers_to_mouse_and_keyboard(live_gui):
     assert picture.left == 1.5
     picture._scroll("scroll", "-1", "units")
     assert picture.left == pytest.approx(1.4)
+
+
+def test_views_of_the_slices(live_gui):
+    gui = live_gui
+    picture, canvas = gui.map, gui.map.canvas
+    gui.v_play.set(False)
+    gui.panel.vars["takes_per_pitch"].set("0")
+    settle(gui)
+
+    def texts():
+        return [canvas.itemcget(item, "text") for item in canvas.find_all()
+                if canvas.type(item) == "text"]
+
+    def choose(number):
+        gui.view_box.current(number)
+        gui.view_box.event_generate("<<ComboboxSelected>>")
+        gui.root.update()
+
+    def fills():
+        return {canvas.itemcget(item, "fill") for item in canvas.find_all()
+                if canvas.type(item) == "polygon"}
+
+    colors = picture.colors
+    assert gui.view_box.get() == "Whole recording" and fills() == {colors["rest"]}
+    gui.select(gui.takes[64, 0.6])
+    picture.look_at(0.5, 1)
+    choose(1)
+    assert gui.view_box.get() == "Mute all but slices"
+    assert gui.selected is None  # so that Play plays what the picture shows
+    assert (picture.left, picture.right) == (0.5, 1.5)  # the same moments are in the same places
+    assert fills() == {colors["muted"], colors["slice"]} and len(picture.takes) == 5
+    assert "2 left out: 1 unsure, 1 too short" in texts()
+
+    choose(2)
+    assert gui.view_box.get() == "Slices, low to high" and fills() == {colors["slice"]}
+    assert picture.left == 0 and picture.right == picture.duration == pytest.approx(1.43, abs=0.01)
+    assert [take.source for take in picture.drawn] == [(60, 0.1), (60, 1.1), (64, 0.6)]
+    assert "3 slices" in texts() and "2 left out, which this view hides" in texts()
+    lefts = [round(box[0]) for box in picture.boxes]
+    assert lefts == sorted(lefts) and lefts[0] == picture.keys
+    choose(3)
+    assert [take.source for take in picture.drawn] == [(64, 0.6), (60, 0.1), (60, 1.1)]
+
+    # The keys go from one to the next, as they are in the picture.
+    canvas.focus_force()
+    gui.root.update()
+    chosen = []
+    for key in ("Right", "Right", "Right", "Right", "Up", "Down", "Left"):
+        canvas.event_generate(f"<{key}>")
+        chosen.append(gui.selected)
+    assert chosen == [(64, 0.6), (60, 0.1), (60, 1.1), (60, 1.1), (64, 0.6), (60, 0.1), (64, 0.6)]
+
+    # Leaving one out takes it away, and Add brings it back.
+    click(canvas, **at(gui, (60, 0.1)), times=2)
+    settle(gui)
+    assert [take.source for take in picture.drawn] == [(64, 0.6), (60, 1.1)]
+    assert picture.right == picture.duration == pytest.approx(0.92, abs=0.01)  # still all of it
+    assert gui.selected == (60, 0.1) and gui.toggle_btn["text"] == "Add"
+    gui.toggle_btn.invoke()
+    settle(gui)
+    assert len(picture.drawn) == 3 and picture.selected_take() is gui.takes[60, 0.1]
+
+    gui.panel.vars["min_confidence"].set("1")
+    gui.select(None)
+    settle(gui)
+    assert picture.message.startswith("None of the notes is a slice")
+    assert gui.play_btn.instate(["disabled"])
+    gui.play_or_stop()
+    assert not gui.sounds.busy
+    click(canvas, canvas.winfo_width() // 2, canvas.winfo_height() // 2)
+    gui.root.update()
+    assert gui.view_box.get() == "Whole recording" and len(picture.drawn) == 5
+    assert gui.play_btn.instate(["!disabled"])
+
+
+def test_a_view_needs_the_live_preview(live_gui):
+    gui = live_gui
+    gui.switch_view("up")
+    settle(gui)
+    assert gui.map.duration < 1 and gui.view_box.instate(["!disabled"])
+    gui.live_box.invoke()
+    settle(gui)
+    assert gui.map.duration == 3 and gui.view_box.instate(["disabled"])
+    assert gui.map.message.startswith("Live preview is off")
+    gui.live_box.invoke()
+    settle(gui)
+    assert gui.map.duration < 1 and gui.view_box.get() == "Slices, low to high"

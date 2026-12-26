@@ -28,6 +28,7 @@ from .sounds import Sounds
 from .style import set_style
 from .texts import TIPS, count_of, describe_take
 from .threads import Threads
+from .track import VIEWS, Track
 from .widgets import InfoBox, TakeTable, show_error
 
 AUDIO_FILETYPES = [
@@ -91,6 +92,8 @@ class PitchSplitterGUI:
         self.recording: Recording | None = None
         self.plan: Plan | None = None
         self.trouble = ""                    # why there's no plan
+        self.view = "all"                    # one of VIEWS, for when there is a plan
+        self.track = Track(None, [])         # what the picture shows
         self.waiting_look: tuple | None = None
         self.latest_look: tuple | None = None
         self.look_started = 0.0
@@ -141,7 +144,7 @@ class PitchSplitterGUI:
         width, height = root.winfo_screenwidth() - 40, root.winfo_screenheight() - 80
         needed = root.winfo_reqwidth(), root.winfo_reqheight()
         root.minsize(min(needed[0], width), min(needed[1], height))
-        root.geometry(f"{min(max(1180, needed[0]), width)}x{min(max(800, needed[1]), height)}")
+        root.geometry(f"{min(max(1360, needed[0]), width)}x{min(max(800, needed[1]), height)}")
         root.protocol("WM_DELETE_WINDOW", self.close)
         root.bind("<Destroy>", self._clean_up, add="+")
         root.deiconify()
@@ -189,12 +192,21 @@ class PitchSplitterGUI:
         panes = ttk.PanedWindow(view, orient="vertical")
         panes.grid(row=1, column=0, sticky="nsew")
         self.map = NoteMap(panes, self.select, self.toggle, self.listen)
-        for column, (text, factor) in enumerate((("−", 1.5), ("+", 1 / 1.5), ("Fit", math.inf)), 3):
+        self.view_box = ttk.Combobox(head, state="readonly", width=17,
+                                     values=list(VIEWS.values()))
+        self.view_box.current(0)
+        self.view_box.bind("<<ComboboxSelected>>", lambda _event: self.switch_view(
+            list(VIEWS)[self.view_box.current()]))
+        self.view_box.grid(row=0, column=3, padx=(0, 8))
+        self.info.explain((self.view_box,), "What to show and play", (
+            "The recording as it is, or silent wherever there's no slice. Or nothing but the "
+            "slices, one after another by pitch: with processing, or without."))
+        for column, (text, factor) in enumerate((("−", 1.5), ("+", 1 / 1.5), ("Fit", math.inf)), 4):
             button = ttk.Button(head, text=text, width=3,
                                 command=functools.partial(self.map.zoom, factor))
             button.grid(row=0, column=column, padx=(2, 0))
             self.info.explain((button,), "Zoom", "The mouse wheel zooms too, at the pointer. "
-                              "Fit shows the whole recording.")
+                              "Fit shows everything.")
         lower = ttk.Frame(panes)
         lower.columnconfigure(0, weight=1)
         lower.rowconfigure(1, weight=1)
@@ -236,8 +248,8 @@ class PitchSplitterGUI:
                 ("Undo changes", 12, self._forget_picks))]
         for column, (button, title, about) in enumerate(zip(
                 buttons, ("Play", "Leave out, or add", "Show setting", "Undo changes"), (
-                    "Plays the selected note, or else the recording from the left edge of the "
-                    "picture. The space bar does the same.",
+                    "Plays the selected note, or else what the picture shows, from its left "
+                    "edge on. The space bar does the same.",
                     "Changes whether the selected note becomes a slice, whatever the settings "
                     "say. A double click does the same, and so does the Delete key.",
                     "Goes to the setting that leaves this note out.",
@@ -379,7 +391,6 @@ class PitchSplitterGUI:
             self._stop_looking()
             self.shown, self.recording, self.plan, self.trouble = path, None, None, ""
             self.wishes.clear()
-            self.map.show_recording(None)
         if path:
             self.file_box.current(self.files.index(path))
         self._show_all()
@@ -448,7 +459,6 @@ class PitchSplitterGUI:
         if recording.path == self.shown:
             self.sounds.stop()
             self.recording, self.plan = recording, None
-            self.map.show_recording(recording)
             self._show_all()
 
     def _on_listening(self, path: Path, fraction: float) -> None:
@@ -481,7 +491,9 @@ class PitchSplitterGUI:
         self.takes = {take.source: take for take in (*slices, *others)}
         if self.selected not in self.takes:
             self.selected = None
-        self.map.show_notes([*slices, *others], self.panel.naming, self.selected)
+        before, self.track = self.track, Track(self.recording, [*slices, *others],
+                                               self.view if plan else "all")
+        self.map.show(self.track, self.panel.naming, self.selected)
         message, action = self._message()
         self.map.say(message, action=action)
         # Notes whose boxes the user ticks or clears also stay where they were, to be changed
@@ -504,8 +516,25 @@ class PitchSplitterGUI:
             about.append(str(self.recording))
         self.v_about.set("  ·  ".join(about))
         self.root.title(" – ".join(("Pitch Splitter", *([self.shown.name] if self.shown else []))))
+        self.view_box.state(["!disabled" if self.v_live.get() else "disabled"])
         self._describe_choice()
         self._describe_run()
+        if self.track.view != before.view and self.sounds.spot:
+            # Go on from the same moment, unless it isn't heard in this view.
+            start = self.track.find(self.sounds.spot)
+            if start is None:
+                self.sounds.stop()
+            else:
+                self.listen(start)
+
+    def switch_view(self, view: str) -> None:
+        """Show and play the recording in another way: see VIEWS."""
+        self.view_box.current(list(VIEWS).index(view))
+        self.map.canvas.focus_set()  # so that the space bar plays it
+        if view != self.view:
+            self.view = view
+            self.select(None)  # or else Play would only play that note
+            self._show_all()
 
     def _message(self) -> tuple:
         """What the picture says when there are no notes in it, and what a click there does."""
@@ -515,6 +544,9 @@ class PitchSplitterGUI:
                     self.pick_files)
         if self.trouble:
             return self.trouble, None
+        if self.plan and self.takes:
+            return ("None of the notes is a slice. Click here to see them all.",
+                    functools.partial(self.switch_view, "all"))
         if self.plan:
             return "No notes found. Lower thresholds find more.", None
         if not self.v_live.get():
@@ -576,7 +608,8 @@ class PitchSplitterGUI:
     def _describe_choice(self) -> None:
         """Say what's known about the selected note, and offer what can be done with it."""
         take, picks = self.takes.get(self.selected), self.picks.get(self.shown, {})
-        for button, possible in ((self.play_btn, self.recording), (self.toggle_btn, take),
+        playable = take or self.track.duration or self.sounds.busy
+        for button, possible in ((self.play_btn, playable), (self.toggle_btn, take),
                                  (self.why_btn, take and take.left_out in self.panel.controls),
                                  (self.undo_btn, picks)):
             button.state(["!disabled" if possible else "disabled"])
@@ -593,20 +626,20 @@ class PitchSplitterGUI:
             self.sounds.stop()
         elif self.selected:
             self._hear(self.takes[self.selected])
-        elif self.recording:
+        elif self.track.duration:
             self.listen(self.map.left)
 
     def listen(self, start: float) -> None:
-        """Play the recording itself, from a moment on."""
+        """Play what the picture shows, from a moment on."""
         self._hear(None, start)
 
     def _hear(self, take: Take | None, start: float = 0.0) -> None:
-        """Play a take, or the recording from `start` on, as soon as it's ready."""
+        """Play a take, or what the picture shows from `start` on, as soon as it's ready."""
         settings = self.panel.read()[0] or self.settings  # those before a mistake
         if not self.v_processed.get():
             settings = Settings(**RAW_SETTINGS)
         self.heard = self.selected
-        self.sounds.play(self.recording, take, start, settings)
+        self.sounds.play(self.track, take, start, settings)
 
     def _show_sound(self) -> None:
         """Show that a sound has started or ended, and what there is to say about it."""
@@ -777,7 +810,8 @@ class PitchSplitterGUI:
         self.root.after(25 if self.threads.busy or self.sounds.playing else 100, self._poll)
         self.threads.deliver()
         if self.sounds.playing:
-            self.map.move_playhead(self.sounds.follow())
+            spot = self.sounds.follow()
+            self.map.move_playhead(spot and self.track.find(spot))
 
     def log(self, msg) -> None:
         """Safe to call from any thread."""
@@ -800,6 +834,7 @@ class PitchSplitterGUI:
             self.root.withdraw()
         self.closing = True  # _poll closes it once the threads have cleaned up
         self._stop_looking()
+        self.sounds.stop()
         if not self.threads.busy:
             self.root.destroy()
 
