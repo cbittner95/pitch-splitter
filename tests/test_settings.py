@@ -12,10 +12,13 @@ from pitch_splitter import config
 from pitch_splitter.cli import build_parser
 from pitch_splitter.settings import (
     OPTIONS,
+    RAW_SETTINGS,
     TOOLS,
     Settings,
     ToolMissing,
     drop_unavailable_steps,
+    flag_label,
+    is_off,
     settings_from_dict,
 )
 
@@ -45,7 +48,7 @@ def test_settings_from_dict():
     d = Settings()
     for f in fields(Settings):
         if f.name != "dry_run":
-            assert getattr(CUSTOM, f.name) != getattr(d, f.name), f.name
+            assert getattr(CUSTOM, f.name) != getattr(d, f.name), f"{f.name} in helpers.py"
     for s in (d, CUSTOM):
         assert settings_from_dict(json.loads(json.dumps(asdict(s)))) == s
     assert settings_from_dict({"nope": 1, "dry_run": True, "comp_ratio": 3}) == replace(
@@ -74,9 +77,12 @@ def test_every_setting_has_a_complete_entry_and_a_flag():
     names = {f.name for f in fields(Settings)} - {"dry_run"}
     flags = {action.dest: action for action in build_parser()._actions}
     assert set(OPTIONS) == names < set(flags)
+    readme = (Path(__file__).parents[1] / "README.md").read_text("utf-8")
     for name, option in OPTIONS.items():
         assert option.info and flags[name].help and "{" not in flags[name].help, name
-        assert not option.part_of or option.part_of in names, name
+        assert re.search(rf"^\| [^|]*`{flag_label(name)}[` ]", readme, flags=re.M), name
+        # --raw switches off every step that has options
+        assert not option.part_of or is_off(RAW_SETTINGS.get(option.part_of, 0)), name
         assert set(option.needs) <= set(TOOLS), name
         assert bool(option.choices) == (option.kind is str), name
         assert bool(option.slider) == (option.kind not in (bool, str)), name

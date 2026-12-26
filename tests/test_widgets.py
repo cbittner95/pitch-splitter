@@ -2,7 +2,7 @@ import pytest
 
 from helpers import click, rows_of, settle, slices_of
 from pitch_splitter.gui.widgets import SliderRow
-from pitch_splitter.settings import Settings
+from pitch_splitter.settings import Settings, is_off
 
 
 def test_sliders(live_gui):
@@ -38,8 +38,9 @@ def test_sliders(live_gui):
     row._reset(None)
     assert panel.vars["comp_ratio"].get() == "2"
 
-    # All of them reach both ends, and stay within what's allowed.
-    panel.vars["pitch_correct"].set(True)
+    # All of them reach both ends, stay within what's allowed, and go back to their defaults.
+    for step in panel.parts:
+        panel.switch(step).set(True)
     for name, (_tab, row) in panel.controls.items():
         if isinstance(row, SliderRow):
             for position in (0, 0.37, 1):
@@ -50,6 +51,8 @@ def test_sliders(live_gui):
                 assert row.position.get() == pytest.approx(position, abs=0.08)
             assert row.show(row.high) == row.var.get()
             row._reset(None)
+    for step in panel.parts:
+        panel.switch(step).set(not is_off(getattr(Settings(), step)))
     assert panel.settings() == Settings()
 
     # Settings that can be off have a tick box, which remembers the value.

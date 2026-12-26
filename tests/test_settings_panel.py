@@ -88,14 +88,13 @@ def test_presets(live_gui, tmp_path: Path, monkeypatch):
 
 def test_gui_toggles_disable_children(make_gui):
     gui = make_gui()
-    panel = gui.panel
-    for step, toggle, count in (("normalize_lufs", panel.normalize, 2),
-                                ("compress", panel.vars["compress"], 5),
-                                ("pitch_correct", panel.vars["pitch_correct"], 4)):
-        assert len(panel.parts[step]) == count
+    count = {step: len(controls) for step, controls in gui.panel.parts.items()}
+    assert (count["normalize_lufs"], count["compress"], count["pitch_correct"]) == (2, 5, 4)
+    for step, controls in gui.panel.parts.items():
         for on in (False, True):
-            toggle.set(on)
-            assert all(w.instate(["!disabled" if on else "disabled"]) for w in panel.parts[step])
+            gui.panel.switch(step).set(on)
+            assert all(control.instate(["!disabled" if on else "disabled"])
+                       for control in controls)
 
 
 @pytest.mark.parametrize("name, text, message", [

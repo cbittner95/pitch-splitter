@@ -95,7 +95,7 @@ class SettingsPanel:
         self.vars["note_naming"].trace_add("write", self._rename_limits)
         self.start_from()
         for step in self.parts:
-            self._switch(step).trace_add("write", self._sync_states)
+            self.switch(step).trace_add("write", self._sync_states)
         self._sync_states()
         for var in (*self.vars.values(), self.normalize):
             var.trace_add("write", lambda *_: self.changed())
@@ -176,7 +176,7 @@ class SettingsPanel:
         self.info.explain(buttons, option.label, option.info)
         return buttons
 
-    def _switch(self, step: str):
+    def switch(self, step: str):
         """The variable that says whether a step is on."""
         return self.normalize if step == "normalize_lufs" else self.vars[step]
 
@@ -184,7 +184,7 @@ class SettingsPanel:
         """Grey out what's part of a step that is switched off."""
         for step, controls in self.parts.items():
             for control in controls:
-                control.state(["!disabled" if self._switch(step).get() else "disabled"])
+                control.state(["!disabled" if self.switch(step).get() else "disabled"])
 
     # -- filling and reading it
     @property
@@ -253,7 +253,7 @@ class SettingsPanel:
             except ValueError as exc:
                 problems[name] = str(exc)
                 step = OPTIONS[name].part_of
-                if step and not self._switch(step).get():
+                if step and not self.switch(step).get():
                     problems[name] += f" (switch on {OPTIONS[step].step} to edit it)"
         if not problems:
             try:

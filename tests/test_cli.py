@@ -14,7 +14,7 @@ from pitch_splitter.config import FADE_MS
 from pitch_splitter.gui import window
 from pitch_splitter.notes import midi_to_note_name, parse_note_name
 from pitch_splitter.pipeline import process
-from pitch_splitter.settings import RAW_SETTINGS, Settings
+from pitch_splitter.settings import OPTIONS, RAW_SETTINGS, Settings, flag_label
 
 
 def test_json_error_on_exit_code_2(capsys, tmp_path: Path):
@@ -62,6 +62,14 @@ def test_settings_from_args_validation_and_warnings(tmp_path: Path):
     assert any("compressor options ignored" in w for w in warnings)
     assert any("pitch-correction options ignored" in w for w in warnings)
     assert any("peak-ceiling options ignored" in w for w in warnings)
+
+
+def test_options_of_a_step_that_is_off_are_reported():
+    for name, option in OPTIONS.items():
+        if option.part_of not in ("", name):
+            value = option.slider.high if option.slider else list(option.choices)[0]
+            _, warnings = cli_settings("--raw", flag_label(name), value)
+            assert len(warnings) == 1 and "ignored because" in warnings[0], name
 
 
 def test_settings_from_args_priority_2_flags(tmp_path: Path):

@@ -345,3 +345,48 @@ avoids getting the same chord several times under different names, and
 The key in the log is an estimate from the pitches found and how long they
 sound. When two keys fit about equally well, the log names both. It assumes
 music in one major or minor key.
+
+## Changing the code
+
+`pitch_splitter.py` only starts the program. The code is in the
+`pitch_splitter/` folder:
+
+| File | What's in it |
+| --- | --- |
+| `config.py` | The values to edit, such as the default of every setting |
+| `settings.py` | All else about every setting: what it's called, what it does, its limits. Also presets. |
+| `cli.py` | The command line |
+| `pipeline.py` | A run from start to end: `process()` uses all of the files below |
+| `audio.py` | Finding and reading recordings |
+| `detection.py` | Finding notes with basic-pitch |
+| `listening.py` | What a listener would hear: overtones, split notes, chords |
+| `takes.py` | Rating the takes of each note |
+| `processing.py` | Noise gate, loudness, compression, pitch correction and fades |
+| `export.py` | Writing `metadata.csv`, `sampler_map.json` and the `.sfz` instrument |
+| `notes.py` | Names of notes and keys |
+| `gui/window.py` | The window. Its parts, such as the settings and the picture, are in the other files in `gui/`. |
+
+To add **a setting**:
+
+1. Add its default to `config.py`, and an entry to `Settings` in `settings.py`.
+   Its flag, its control in the window and the checks of its value are made from
+   that entry. `Option`, in the same file, explains what an entry can say.
+2. Add its name where you want it to appear: to `build_parser()` in `cli.py`, and
+   to `TABS` in `gui/settings_panel.py`.
+3. Use it. Most functions get all settings as `s`.
+4. Add a value other than its default to `CUSTOM` in `tests/helpers.py`, and a row
+   to the tables above.
+
+If you forget any of these except step 3, a test fails.
+
+**A processing step** is a setting that's on or off, with `raw=False` so that
+`--raw` switches it off. `process_take()` in `processing.py` does the work. If the
+step has options, make them settings with `part_of`, and add the step to the
+warnings in `settings_from_args()` in `cli.py`. If something must be installed for
+it, say so with `needs`. Also add it to `any_processing` in `settings.py`.
+
+**An export format** is a setting that's on or off too, and a function in
+`export.py`. `process()` in `pipeline.py` calls it next to the others.
+
+To check a change, run `pip install -e ".[dev]"` once, then `ruff check .` and
+`pytest`.
