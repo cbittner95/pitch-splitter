@@ -55,3 +55,29 @@ To keep in mind:
 - This overlaps with sustain loops (above): stretching gives a slice a longer, fixed length,
   and a loop lets it sound for as long as a key is held. Slices of equal length may also be
   easier to loop.
+
+## A separate tool: slicing by words
+
+Find the words that are spoken in a recording and write one WAV per word, named after it
+(such as `hello_001.wav`), instead of one per note.
+
+Better as a tool of its own than as a mode of this one:
+
+- Nearly everything here is about pitch: a slice *is* a note, takes are ranked per pitch, the
+  picture shows time and pitch, and the instrument puts slices on the keys they sound like.
+  Words need other settings, other lists and another picture.
+- What isn't about pitch can be shared or copied: reading files (`audio.py`), and the noise
+  gate, loudness, compression and fades (`processing.py`).
+
+To keep in mind:
+
+- A speech recognizer that gives the time of each word does the detection, for example
+  faster-whisper. Its dependencies can be resolved together with the ones here (checked with
+  Python 3.11 on Linux, but not installed or tried), so sharing one environment, or merging
+  the tools later, isn't ruled out.
+- Word times are estimates, and in fluent speech words run into each other. Cuts would have
+  to be moved to the quietest point nearby, and be adjustable by hand.
+- Useful extras: choose words from the transcript, keep the best take of a repeated word, or
+  cut by phrase instead of by word.
+- As an instrument, words could simply go on neighboring keys, like a drum kit. Tuning each
+  word to its key would be where the two tools meet.
