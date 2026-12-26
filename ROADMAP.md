@@ -31,3 +31,27 @@ Maybe after that:
 - **Flatten pitch:** speech drifts by a bit under a semitone within a slice, and pitch
   correction moves the slice as a whole. Removing the drift would sound more robotic and
   more clearly like a melody.
+
+## Changing the length of slices, but not their pitch
+
+Slices come out as long as the notes were, so some are very short and others long.
+Time-stretching would even that out, or change it on purpose:
+
+- **All the same length:** stretch or shorten every slice to one length, such as 1 s.
+- **All longer or shorter** by the same factor, so they keep their differences.
+- **One by one:** set the length of a single slice by hand in the window, and hear it there
+  before exporting.
+
+To keep in mind:
+
+- Rubber Band, which already does the pitch correction, can do this too. Both should happen
+  in one go, as every pass costs some quality. `rubberband_shift()` now cuts or pads its
+  result to the length of the original, which would have to change.
+- The further a slice is stretched, the more it smears. From 0.2 s to 1 s is five times as
+  long, so there should be a limit or a warning, as `--fill-max-shift` is for pitch. For
+  glitchy sounds, the smearing may be welcome.
+- Shortening could also mean cutting the end off, which keeps the attack as it was. Both
+  are worth offering.
+- This overlaps with sustain loops (above): stretching gives a slice a longer, fixed length,
+  and a loop lets it sound for as long as a key is held. Slices of equal length may also be
+  easier to loop.
