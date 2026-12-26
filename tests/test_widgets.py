@@ -7,68 +7,69 @@ from pitch_splitter.settings import Settings
 
 def test_sliders(live_gui):
     gui = live_gui
-    row = gui.controls["min_confidence"][1]
+    panel = gui.panel
+    row = panel.controls["min_confidence"][1]
     row.slider.set(0.5)
-    assert gui.v_min_conf.get() == "0.5" and row.field.get() == "0.5"
-    gui.v_min_conf.set("0.75")  # typing moves the slider
+    assert panel.vars["min_confidence"].get() == "0.5" and row.field.get() == "0.5"
+    panel.vars["min_confidence"].set("0.75")  # typing moves the slider
     assert row.position.get() == 0.75
     row.slider.set(0.123)
-    assert gui.v_min_conf.get() == "0.12"
+    assert panel.vars["min_confidence"].get() == "0.12"
     gui.root.update()
     row._reset(None)
-    assert gui.v_min_conf.get() == "0.3"
+    assert panel.vars["min_confidence"].get() == "0.3"
     row._nudge("<<Increment>>", None)
-    assert gui.v_min_conf.get() == "0.35"
+    assert panel.vars["min_confidence"].get() == "0.35"
 
     # Nothing happens to one that's switched off.
-    row = gui.controls["comp_ratio"][1]
-    gui.notebook.select(2)
+    row = panel.controls["comp_ratio"][1]
+    panel.notebook.select(2)
     gui.root.update()
-    gui.v_comp.set(False)
+    panel.vars["compress"].set(False)
     click(row.slider, row.slider.winfo_width() // 2, 8)
-    assert gui.v_ratio.get() == "2"
-    gui.v_comp.set(True)
+    assert panel.vars["comp_ratio"].get() == "2"
+    panel.vars["compress"].set(True)
     click(row.slider, row.slider.winfo_width() - 2, 8)
-    assert gui.v_ratio.get() == "20"
-    gui.v_comp.set(False)
+    assert panel.vars["comp_ratio"].get() == "20"
+    panel.vars["compress"].set(False)
     row._reset(None)
-    assert gui.v_ratio.get() == "20"
-    gui.v_comp.set(True)
+    assert panel.vars["comp_ratio"].get() == "20"
+    panel.vars["compress"].set(True)
     row._reset(None)
-    assert gui.v_ratio.get() == "2"
+    assert panel.vars["comp_ratio"].get() == "2"
 
     # All of them reach both ends, and stay within what's allowed.
-    gui.v_pitch.set(True)
-    for name, (_tab, row) in gui.controls.items():
+    panel.vars["pitch_correct"].set(True)
+    for name, (_tab, row) in panel.controls.items():
         if isinstance(row, SliderRow):
             for position in (0, 0.37, 1):
                 row.slider.state(["!disabled"])
                 row.slider.set(position)
-                settings, problems = gui._read_form()
+                settings, problems = panel.read()
                 assert not problems.get(name), name
                 assert row.position.get() == pytest.approx(position, abs=0.08)
             assert row.show(row.high) == row.var.get()
             row._reset(None)
-    assert gui.settings_from_form() == Settings()
+    assert panel.settings() == Settings()
 
     # Settings that can be off have a tick box, which remembers the value.
-    row = gui.controls["min_note"][1]
+    row = panel.controls["min_note"][1]
     settle(gui)
     assert not row.ticked.get() and row.slider.instate(["disabled"]) and row.note["text"] == "any"
     row.label.invoke()
-    assert gui.v_min_note.get() == "C3"  # the lowest slice's note, so nothing changes yet
+    assert panel.vars["min_note"].get() == "C3"  # the lowest slice's note, so nothing changes yet
     row.slider.set(row.position.get() + 4 / 87)
-    assert gui.v_min_note.get() == "E3"
+    assert panel.vars["min_note"].get() == "E3"
     settle(gui)
     assert slices_of(gui) == [(64, 0.6)]
     row.label.invoke()
-    assert gui.v_min_note.get() == "" and gui.settings_from_form().min_note is None
+    assert panel.vars["min_note"].get() == "" and panel.settings().min_note is None
     row.label.invoke()
-    assert gui.v_min_note.get() == "E3"
+    assert panel.vars["min_note"].get() == "E3"
     # The noise gate starts out above the noise of this recording.
-    gui.controls["gate_threshold_db"][1].label.invoke()
+    panel.controls["gate_threshold_db"][1].label.invoke()
     noise = gui.recording.quietest_db
-    assert float(gui.v_gate.get()) == pytest.approx(noise + 10, abs=1)
+    assert float(panel.vars["gate_threshold_db"].get()) == pytest.approx(noise + 10, abs=1)
 
 
 def test_lists_can_be_sorted(live_gui):
@@ -84,7 +85,7 @@ def test_lists_can_be_sorted(live_gui):
     assert order("confidence") == [(67, 1.6), (60, 1.1), (72, 2.1)]
     assert order("confidence") == [(72, 2.1), (60, 1.1), (67, 1.6)]
     assert tree.heading("confidence", "text") == "Confidence ↓"
-    gui.v_min_dur.set("50")  # and stay like that
+    gui.panel.vars["min_duration_s"].set("50")  # and stay like that
     settle(gui)
     assert [row[1] for row in rows_of(gui.other_table)] == ["C3", "G3"]
     tree.selection_set("60 1.1")

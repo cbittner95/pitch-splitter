@@ -83,7 +83,8 @@ def pump(gui, until):
 
 def settle(gui):
     """Wait until the window shows what a run would do now."""
-    pump(gui, until=lambda: not (gui.typing or gui.refresh_due or gui.waiting_look or gui.busy))
+    pump(gui, until=lambda: not (gui.typing or gui.refresh_due or gui.waiting_look
+                                 or gui.threads.busy))
     gui.root.update()
 
 

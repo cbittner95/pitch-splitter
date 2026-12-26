@@ -7,8 +7,10 @@ import soundfile as sf
 
 from helpers import CUSTOM, pump, settle, sine, slices_of
 from pitch_splitter.gui.note_map import LEFT_OUT_AS
-from pitch_splitter.gui.texts import HELP
-from pitch_splitter.gui.window import SOUND_SETTINGS, STARTING_POINTS, PitchSplitterGUI
+from pitch_splitter.gui.settings_panel import STARTING_POINTS
+from pitch_splitter.gui.texts import HELP, TIPS
+from pitch_splitter.gui.widgets import InfoBox
+from pitch_splitter.gui.window import SOUND_SETTINGS
 from pitch_splitter.settings import Settings
 
 
@@ -26,97 +28,102 @@ def choose(monkeypatch, gui, path: Path):
 ])
 def test_gui_preset_round_trip(make_gui, monkeypatch, tmp_path: Path, settings):
     gui = make_gui()
-    assert gui.settings_from_form() == Settings()
+    panel = gui.panel
+    assert panel.settings() == Settings()
     preset = tmp_path / "preset.json"
     choose(monkeypatch, gui, preset)
-    gui._fill_form(settings)
-    assert gui.settings_from_form() == settings
-    gui.save_preset()
+    panel.fill(settings)
+    assert panel.settings() == settings
+    panel.save_preset()
     assert json.loads(preset.read_text("utf-8")) == asdict(settings)
-    gui.reset_defaults()
-    assert gui.settings_from_form() == Settings()
-    gui.load_preset()
-    assert gui.settings_from_form() == settings
+    panel.start_from()
+    assert panel.settings() == Settings()
+    panel.load_preset()
+    assert panel.settings() == settings
     assert not gui.errors
 
 
 def test_gui_preset_with_missing_tools(make_gui, monkeypatch, tmp_path: Path):
     gui = make_gui("rubberband", "pyloudnorm", "scipy")
+    panel = gui.panel
     preset = tmp_path / "preset.json"
     preset.write_text(json.dumps({"pitch_correct": True, "normalize_lufs": -20,
                                   "true_peak": True, "tail_ms": 9, "future": 1}))
     choose(monkeypatch, gui, preset)
-    gui.load_preset()
-    s = gui.settings_from_form()
+    panel.load_preset()
+    s = panel.settings()
     assert (s.pitch_correct, s.normalize_lufs, s.true_peak, s.tail_ms) == (False, None, False, 9)
-    assert gui.true_peak_check.instate(["disabled"])
-    assert all(w.instate(["disabled"]) for w in gui.norm_widgets + gui.pitch_widgets)
-    log = [item[1] for item in gui.queue.queue]
+    assert panel.controls["true_peak"][1].instate(["disabled"])
+    assert all(w.instate(["disabled"]) for w in panel.norm_widgets + panel.pitch_widgets)
+    log = [item[1] for item in gui.threads.queue.queue]
     assert sum("skipped" in line for line in log) == 3
 
     # A bad preset reports an error and leaves the form alone.
     for text in ("{oops", "[]", '{"tail_ms": 1, "comp_ratio": 0}'):
         preset.write_text(text)
-        gui.load_preset()
+        panel.load_preset()
         assert "preset.json" in gui.errors.pop()
-        assert gui.settings_from_form() == s
+        assert panel.settings() == s
 
 
 def test_presets(live_gui, tmp_path: Path, monkeypatch):
     gui = live_gui
+    panel = gui.panel
     for name, changes in STARTING_POINTS.items():
-        gui._start_from(name)
+        panel.start_from(name)
         settle(gui)
-        assert gui.settings_from_form() == Settings(**changes)
-        assert gui.v_preset.get() == f"Preset: {name}"
-    gui.v_takes.set("7")
+        assert panel.settings() == Settings(**changes)
+        assert panel.v_preset.get() == f"Preset: {name}"
+    panel.vars["takes_per_pitch"].set("7")
     settle(gui)
-    assert gui.v_preset.get() == "Preset: Every take, untouched (changed)"
+    assert panel.v_preset.get() == "Preset: Every take, untouched (changed)"
     choose(monkeypatch, gui, tmp_path / "seven.json")
-    gui.save_preset()
+    panel.save_preset()
     settle(gui)
-    assert gui.v_preset.get() == "Preset: seven"
-    gui.reset_defaults()
-    gui.load_preset()
+    assert panel.v_preset.get() == "Preset: seven"
+    panel.start_from()
+    panel.load_preset()
     settle(gui)
-    assert gui.v_preset.get() == "Preset: seven" and gui.v_takes.get() == "7"
+    assert panel.v_preset.get() == "Preset: seven" and panel.vars["takes_per_pitch"].get() == "7"
 
 
 def test_gui_toggles_disable_children(make_gui):
     gui = make_gui()
-    for toggle, widgets in ((gui.v_norm, gui.norm_widgets), (gui.v_comp, gui.comp_widgets),
-                            (gui.v_pitch, gui.pitch_widgets)):
+    panel = gui.panel
+    for toggle, widgets in ((panel.normalize, panel.norm_widgets),
+                            (panel.vars["compress"], panel.comp_widgets),
+                            (panel.vars["pitch_correct"], panel.pitch_widgets)):
         for on in (False, True):
             toggle.set(on)
             assert all(w.instate(["!disabled" if on else "disabled"]) for w in widgets)
 
 
-@pytest.mark.parametrize("var, text, message", [
-    ("v_min_dur", "-1", "Min duration must be >= 0"),
-    ("v_min_dur", "", "Min duration must be a number"),
-    ("v_min_conf", "1.1", "Min confidence must be between 0 and 1"),
-    ("v_max_overlap", "2", "Max overlap must be between 0 and 1"),
-    ("v_merge_gap", "-1", "Merge gap must be >= 0"),
-    ("v_fade_in", "inf", "Fade in must be a finite number"),
-    ("v_takes", "1.5", "Takes per pitch must be a whole number"),
-    ("v_min_note", "H2", "Min note: invalid note"),
-    ("v_min_note", "C5", "Min note must be <= Max note"),
-    ("v_gate", "3", "Noise gate must be <= 0"),
-    ("v_lufs", "1", "Target LUFS must be <= 0"),
-    ("v_lufs", "", "Target LUFS must be a number"),
-    ("v_max_gain", "-1", "Max gain must be >= 0"),
-    ("v_ratio", "0.5", "Compressor ratio must be >= 1"),
-    ("v_makeup", "x", "Compressor makeup gain must be a number"),
-    ("v_skip_bend", "-1", "Skip bends must be >= 0"),
-    ("v_ceiling", "0.1", "Peak ceiling must be <= 0"),
-    ("v_ampeg", "-1", "Release time must be >= 0"),
+@pytest.mark.parametrize("name, text, message", [
+    ("min_duration_s", "-1", "Min duration must be >= 0"),
+    ("min_duration_s", "", "Min duration must be a number"),
+    ("min_confidence", "1.1", "Min confidence must be between 0 and 1"),
+    ("max_overlap", "2", "Max overlap must be between 0 and 1"),
+    ("merge_gap_ms", "-1", "Merge gap must be >= 0"),
+    ("fade_in_ms", "inf", "Fade in must be a finite number"),
+    ("takes_per_pitch", "1.5", "Takes per pitch must be a whole number"),
+    ("min_note", "H2", "Min note: invalid note"),
+    ("min_note", "C5", "Min note must be <= Max note"),
+    ("gate_threshold_db", "3", "Noise gate must be <= 0"),
+    ("normalize_lufs", "1", "Target LUFS must be <= 0"),
+    ("normalize_lufs", "", "Target LUFS must be a number"),
+    ("max_gain_db", "-1", "Max gain must be >= 0"),
+    ("comp_ratio", "0.5", "Compressor ratio must be >= 1"),
+    ("comp_makeup_db", "x", "Compressor makeup gain must be a number"),
+    ("skip_bend_cents", "-1", "Skip bends must be >= 0"),
+    ("peak_ceiling_db", "0.1", "Peak ceiling must be <= 0"),
+    ("ampeg_release_s", "-1", "Release time must be >= 0"),
 ])
-def test_gui_validation(make_gui, tmp_path: Path, var, text, message):
+def test_gui_validation(make_gui, tmp_path: Path, name, text, message):
     gui = make_gui()
     sf.write(str(tmp_path / "in.wav"), sine(261.63), 44100)
     gui.v_inputs.set(str(tmp_path))
-    gui.v_max_note.set("C4")
-    getattr(gui, var).set(text)
+    gui.panel.vars["max_note"].set("C4")
+    gui.panel.vars[name].set(text)
     gui.run()
     assert not gui.running
     assert len(gui.errors) == 1 and gui.errors[0].startswith(message)
@@ -124,30 +131,31 @@ def test_gui_validation(make_gui, tmp_path: Path, var, text, message):
 
 def test_gui_error_in_switched_off_step_names_the_step(make_gui):
     gui = make_gui()
-    gui.v_ratio.set("0")
-    gui.v_comp.set(False)
+    gui.panel.vars["comp_ratio"].set("0")
+    gui.panel.vars["compress"].set(False)
     with pytest.raises(ValueError, match="switch on Compression"):
-        gui.settings_from_form()
+        gui.panel.settings()
 
 
 def test_problems_in_the_form(live_gui):
     gui = live_gui
-    gui.v_min_note.set("H2")
-    gui.v_tail.set("-1")
-    pump(gui, until=lambda: gui.problems)
-    assert gui.v_info_title.get() == "Please check"
-    assert gui.v_info.get().splitlines() == [
+    panel = gui.panel
+    panel.vars["min_note"].set("H2")
+    panel.vars["tail_ms"].set("-1")
+    pump(gui, until=lambda: panel.problems)
+    assert gui.info.title.get() == "Please check"
+    assert gui.info.text.get().splitlines() == [
         "Min note: invalid note 'H2' (use MIDI 0-127 or e.g. C3, F#2, Bb4)",
         "Padding after must be >= 0"]
-    fields = {name: gui.controls[name][1].field for name in ("min_note", "tail_ms", "fade_in_ms")}
+    fields = {name: panel.controls[name][1].field for name in ("min_note", "tail_ms", "fade_in_ms")}
     assert [field.instate(["invalid"]) for field in fields.values()] == [True, True, False]
     assert slices_of(gui) == [(60, 0.1), (64, 0.6)]  # the picture waits
     gui.run()  # leads to the first one
-    assert gui.notebook.index("current") == 0 and len(gui.errors) == 1
-    gui.v_tail.set("5")
-    gui.v_min_note.set("D3")
+    assert panel.notebook.index("current") == 0 and len(gui.errors) == 1
+    panel.vars["tail_ms"].set("5")
+    panel.vars["min_note"].set("D3")
     settle(gui)
-    assert not gui.problems and gui.v_info.get() == gui.TIPS
+    assert not panel.problems and gui.info.text.get() == TIPS
     assert not any(field.instate(["invalid"]) for field in fields.values())
     assert slices_of(gui) == [(64, 0.6)]
 
@@ -161,26 +169,26 @@ def test_show_setting_goes_to_the_reason(live_gui):
         gui.root.focus_force()
         gui.why_btn.invoke()
         gui.root.update()
-        assert gui.notebook.tab("current", "text") == tab
-        assert gui.root.focus_get() is gui.controls[name][1].field
-        assert gui.v_info.get() == HELP[name]
+        assert gui.panel.notebook.tab("current", "text") == tab
+        assert gui.root.focus_get() is gui.panel.controls[name][1].field
+        assert gui.info.text.get() == HELP[name]
     gui.select(gui.takes[60, 0.1])
     assert gui.why_btn.instate(["disabled"])
 
 
 def test_every_setting_has_a_control_and_an_explanation(make_gui, monkeypatch):
     texts = []
-    explain = PitchSplitterGUI._explain
-    monkeypatch.setattr(PitchSplitterGUI, "_explain", lambda self, widgets, title, text: (
+    explain = InfoBox.explain
+    monkeypatch.setattr(InfoBox, "explain", lambda self, widgets, title, text: (
         texts.append(text), explain(self, widgets, title, text)))
     gui = make_gui()
     names = {field.name for field in fields(Settings)} - {"dry_run"}
-    assert set(HELP) == names == set(gui.controls) and set(HELP.values()) < set(texts)
+    assert set(HELP) == names == set(gui.panel.controls) and set(HELP.values()) < set(texts)
     assert SOUND_SETTINGS < names | {"dry_run"} and set(LEFT_OUT_AS) < names
     # The window keeps its layout, whichever of them the Info box shows.
     gui.root.update()
-    height = gui.notebook.winfo_height()
+    height = gui.panel.notebook.winfo_height()
     for text in texts:
-        gui._info("Title", text)
+        gui.info.show("Title", text)
         gui.root.update_idletasks()
-        assert gui.notebook.winfo_height() == height, text
+        assert gui.panel.notebook.winfo_height() == height, text

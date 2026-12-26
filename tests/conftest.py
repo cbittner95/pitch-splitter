@@ -83,7 +83,7 @@ def make_gui(monkeypatch):
         gui.v_live.set(False)  # so that nothing new starts
         gui._stop_looking()
         gui.stopping.set()
-        pump(gui, until=lambda: not gui.busy)
+        pump(gui, until=lambda: not gui.threads.busy)
     for timer in root.tk.splitlist(root.tk.call("after", "info")):
         root.tk.call("after", "cancel", timer)
     root.destroy()
@@ -129,8 +129,8 @@ def live_gui(make_gui, monkeypatch, tmp_path: Path):
         (start, end, pitch, confidence, []) for (pitch, start), (end, confidence) in FOUND.items()
         if confidence >= s.frame_threshold - 0.1])
     gui = make_gui()
-    gui.player = FakePlayer()
-    gui.v_pitch.set(False)
+    gui.sounds.player = FakePlayer()
+    gui.panel.vars["pitch_correct"].set(False)
     gui.v_inputs.set(str(tmp_path / "clip.wav"))
     settle(gui)
     return gui

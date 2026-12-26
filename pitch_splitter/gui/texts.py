@@ -2,7 +2,11 @@
 
 from ..takes import Take
 
-# What the Info box says about each setting
+# What the Info box says when there's nothing else to say
+TIPS = ("Click a note to hear it. Double-click it to add it or leave it out. Click the waveform "
+        "to hear the recording from there. The mouse wheel zooms, and dragging moves the "
+        "picture.")
+# ... and about each setting
 HELP = {
     "min_confidence": "Leaves out notes that basic-pitch is less sure of. To get notes below "
                       "0.3, lower the frame threshold too.",

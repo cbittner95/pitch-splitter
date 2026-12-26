@@ -270,6 +270,6 @@ def test_main_opens_the_gui_with_inputs_and_preset(make_gui, monkeypatch, tmp_pa
 
     gui = make_gui()
     preset.write_text(json.dumps({"tail_ms": 9, "tail_sm": 1}))
-    gui.load_preset(preset)
-    assert gui.settings_from_form() == Settings(tail_ms=9.0) and not gui.errors
-    assert any("tail_sm" in item[1] for item in gui.queue.queue)
+    gui.panel.load_preset(preset)
+    assert gui.panel.settings() == Settings(tail_ms=9.0) and not gui.errors
+    assert any("tail_sm" in item[1] for item in gui.threads.queue.queue)

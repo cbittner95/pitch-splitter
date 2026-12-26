@@ -37,14 +37,15 @@ def test_gui_form_and_batch_run(make_gui, tmp_path: Path, monkeypatch):
         sf.write(str(tmp_path / name), sine(261.63), 44100)
     monkeypatch.setattr(detection, "detect_notes", lambda *_: [(0.0, 0.4, 60, 0.9, [])])
     gui = make_gui(prefill=tmp_path)
-    gui.v_norm.set(False)
-    gui.v_pitch.set(False)
-    gui.v_ableton.set(False)
-    gui.v_min_dur.set("nan")
+    panel = gui.panel
+    panel.normalize.set(False)
+    panel.vars["pitch_correct"].set(False)
+    panel.vars["note_naming"].set("standard")
+    panel.vars["min_duration_s"].set("nan")
     with pytest.raises(ValueError, match="finite"):
-        gui.settings_from_form()
-    gui.v_min_dur.set("100")
-    assert gui.settings_from_form().min_duration_s == 0.1
+        panel.settings()
+    panel.vars["min_duration_s"].set("100")
+    assert panel.settings().min_duration_s == 0.1
 
     gui.run()
     pump(gui, until=lambda: not gui.running)
@@ -62,8 +63,9 @@ def working_gui(make_gui, monkeypatch, tmp_path: Path):
         sf.write(str(tmp_path / name), sine(261.63), 44100)
     gui = make_gui()
     gui.v_inputs.set(str(tmp_path))
-    for toggle in (gui.v_norm, gui.v_comp, gui.v_pitch):
-        toggle.set(False)
+    gui.panel.normalize.set(False)
+    for name in ("compress", "pitch_correct"):
+        gui.panel.vars[name].set(False)
     gui.waiting, gui.release = threading.Event(), threading.Event()
 
     def detect(path, _settings, progress):
@@ -180,18 +182,35 @@ def test_closing_waits_for_a_look(working_gui, monkeypatch):
     assert not gui.root.winfo_viewable() and not destroyed
     gui.release.set()
     pump(gui, until=lambda: destroyed)
-    assert not gui.busy
+    assert not gui.threads.busy
     monkeypatch.setattr(gui.root, "destroy", destroy)
+
+
+def test_space_bar_plays_and_stops(live_gui):
+    gui = live_gui
+    number, box = (gui.panel.controls[name][1] for name in ("min_confidence", "audible_only"))
+    for widget in (gui.map.canvas, number.slider, number.field):
+        widget.focus_force()
+        gui.root.update()
+        widget.event_generate("<space>")
+        pump(gui, until=lambda: gui.sounds.playing)
+        widget.event_generate("<space>")
+        assert not gui.sounds.busy
+    assert number.field.get() == "0.3"
+    box.focus_force()  # which has a use of its own for it
+    gui.root.update()
+    box.event_generate("<space>")
+    assert not gui.sounds.busy
 
 
 def test_window_cleans_up_after_itself(live_gui):
     gui = live_gui
     folder = Path(gui.temp.name)
     gui.select(gui.takes[60, 0.1])
-    pump(gui, until=lambda: gui.playing)
+    pump(gui, until=lambda: gui.sounds.playing)
     assert list(folder.glob("*.wav"))
     stopped = []
-    gui.player.stop = lambda: stopped.append(1)
+    gui.sounds.player.stop = lambda: stopped.append(1)
     gui._clean_up(types.SimpleNamespace(widget=gui.root))
     assert stopped and not folder.exists()
 
@@ -263,6 +282,7 @@ def test_files(live_gui, tmp_path: Path, monkeypatch):
 
 def test_window_shows_what_a_run_would_do(live_gui, tmp_path: Path):
     gui = live_gui
+    panel = gui.panel
     assert slices_of(gui) == [(60, 0.1), (64, 0.6)]
     assert [take.source for take in gui.map.drawn if not take.left_out] == slices_of(gui)
     assert gui.tables.tab(0, "text") == "Slices (2)" and gui.tables.tab(1, "text") == "Left out (3)"
@@ -281,15 +301,15 @@ def test_window_shows_what_a_run_would_do(live_gui, tmp_path: Path):
     assert gui.v_destination.get() == f"Slices go to {tmp_path / 'clip_slices'}"
 
     # Every change of the settings shows at once...
-    gui.v_takes.set("0")
-    gui.v_min_dur.set("50")
+    panel.vars["takes_per_pitch"].set("0")
+    panel.vars["min_duration_s"].set("50")
     settle(gui)
     assert slices_of(gui) == [(60, 0.1), (60, 1.1), (64, 0.6), (72, 2.1)]
     assert gui.run_btn["text"] == "Export 4 slices"
     # ... except those that only matter to the sound,
     plan = gui.plan
-    gui.v_lufs.set("-20")
-    gui.v_fade_out.set("20")
+    panel.vars["normalize_lufs"].set("-20")
+    panel.vars["fade_out_ms"].set("20")
     settle(gui)
     assert gui.plan is plan
     # ... and a run does what the window said.
@@ -308,7 +328,7 @@ def test_live_preview_can_be_turned_off(live_gui):
     settle(gui)
     assert not gui.takes and gui.map.message.startswith("Live preview is off")
     assert gui.run_btn["text"] == "Export" and gui.preview_btn.winfo_ismapped()
-    gui.v_takes.set("0")
+    gui.panel.vars["takes_per_pitch"].set("0")
     settle(gui)
     assert gui.plan is None
     canvas = gui.map.canvas
@@ -351,7 +371,7 @@ def test_notes_added_and_left_out_by_hand(live_gui, tmp_path: Path):
     gui.toggle_btn.invoke()
     settle(gui)
     assert slices_of(gui) == [(60, 0.1), (67, 1.6)] and (60, 0.1) not in picks
-    gui.v_min_conf.set("0.1")
+    gui.panel.vars["min_confidence"].set("0.1")
     settle(gui)
     gui.toggle(gui.takes[67, 1.6])  # was added, but now the settings would do that too
     settle(gui)
@@ -391,17 +411,18 @@ def test_notes_added_and_left_out_by_hand(live_gui, tmp_path: Path):
 
 def test_note_names_change_everywhere(live_gui):
     gui = live_gui
-    gui.v_min_note.set("C3")
-    gui.v_max_note.set("72")
+    panel = gui.panel
+    panel.vars["min_note"].set("C3")
+    panel.vars["max_note"].set("72")
     settle(gui)
-    tab, ableton = gui.controls["note_naming"]
+    tab, ableton = panel.controls["note_naming"]
     standard = tab.winfo_children()[1]
     for button, low in ((standard, "C4"), (ableton, "C3")):
         button.invoke()
         settle(gui)
-        assert (gui.v_min_note.get(), gui.v_max_note.get()) == (low, "72")
-        assert gui.settings_from_form().min_note == 60
+        assert (panel.vars["min_note"].get(), panel.vars["max_note"].get()) == (low, "72")
+        assert panel.settings().min_note == 60
         assert rows_of(gui.slice_table)[0][2] == low
     # A preset brings its own names.
-    gui._fill_form(Settings(min_note=60, note_naming="standard"))
-    assert gui.v_min_note.get() == "C4" and gui.settings_from_form().min_note == 60
+    panel.fill(Settings(min_note=60, note_naming="standard"))
+    assert panel.vars["min_note"].get() == "C4" and panel.settings().min_note == 60

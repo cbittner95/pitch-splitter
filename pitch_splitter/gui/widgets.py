@@ -1,11 +1,15 @@
-"""The lists of notes, and the rows of the settings form."""
+"""Parts of the window: lists of notes, the Info box, and the rows of the settings form."""
 
 import contextlib
 import functools
 
 from ..takes import Take
-from .style import LIGHT
 from .texts import clock, format_number
+
+
+def show_error(window, message: str) -> None:
+    from tkinter import messagebox
+    messagebox.showerror("Pitch Splitter", message, parent=window)
 
 
 class TakeTable:
@@ -131,16 +135,44 @@ class TakeTable:
         return "break"
 
 
-def tick_boxes(parent, outline: str = "#8a8a8a", fill: str = LIGHT["slice"]) -> dict:
-    """Pictures of a tick box, by whether it's ticked."""
-    import tkinter as tk
-    boxes = {ticked: tk.PhotoImage(master=parent, width=13, height=13) for ticked in (False, True)}
-    for side in ((0, 0, 13, 1), (0, 12, 13, 13), (0, 0, 1, 13), (12, 0, 13, 13)):
-        boxes[False].put(outline, to=side)
-    boxes[True].put(fill, to=(0, 0, 13, 13))
-    for x, y in ((3, 6), (4, 7), (5, 8), (6, 7), (7, 6), (8, 5), (9, 4)):
-        boxes[True].put("#ffffff", to=(x, y - 1, x + 1, y + 1))
-    return boxes
+class InfoBox:
+    """Explains whatever the pointer or the keyboard is at. Otherwise it says what's wrong
+    with the settings, or else gives tips."""
+
+    def __init__(self, root, title: str, tips: str):
+        import tkinter as tk
+        self.title, self.text = tk.StringVar(root), tk.StringVar(root)
+        self.usual = title, tips
+        self.longest = tips
+        self.problems: list[str] = []
+        self.show()
+
+    def build(self, parent, width: int):
+        """Make its frame, which always has room for the longest text there is by now."""
+        from tkinter import ttk
+        frame = ttk.LabelFrame(parent, text="Info", padding=(8, 2, 8, 6))
+        ttk.Label(frame, textvariable=self.title, font="TkHeadingFont").grid(sticky="w")
+        text = ttk.Label(frame, text=self.longest, justify="left", wraplength=width)
+        frame.rowconfigure(1, minsize=text.winfo_reqheight())
+        text.configure(textvariable=self.text)
+        text.grid(sticky="nw")
+        return frame
+
+    def explain(self, widgets, title: str, text: str) -> None:
+        """Show this while the pointer or the keyboard is at one of these widgets."""
+        self.longest = max(self.longest, text, key=len)
+        for widget in widgets:
+            for event in ("<Enter>", "<FocusIn>"):
+                widget.bind(event, lambda _event: self.show(title, text), add="+")
+            for event in ("<Leave>", "<FocusOut>"):
+                widget.bind(event, lambda _event: self.show(), add="+")
+
+    def show(self, title: str = "", text: str = "") -> None:
+        if not title:
+            title, text = (("Please check", "\n".join(self.problems)) if self.problems
+                           else self.usual)
+        self.title.set(title)
+        self.text.set(text)
 
 
 class SliderRow:
