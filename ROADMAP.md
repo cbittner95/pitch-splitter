@@ -56,10 +56,26 @@ To keep in mind:
   and a loop lets it sound for as long as a key is held. Slices of equal length may also be
   easier to loop.
 
-## A separate tool: slicing by words
+## A separate tool: slicing by words, and tuning them to keys
 
 Find the words that are spoken in a recording and write one WAV per word, named after it
-(such as `hello_001.wav`), instead of one per note.
+(such as `hello_001.wav`), instead of one per note. Then tune each word to a key, so that a
+sentence can be played as a melody.
+
+Slicing speech by pitch often cuts words off, so it mostly sounds like vocalizing. Cutting
+at the edges of words keeps them whole, with their consonants. Pitch then only decides which
+key a word goes on.
+
+The steps:
+
+1. Detect the words and when each is said.
+2. Cut one slice per word.
+3. Find the pitch that stands for the word as a whole, even if it goes up and down a lot:
+   - Track the pitch through the slice, over the whole range of a voice.
+   - Skip what has no pitch, such as "s" and "t".
+   - Take the median, not the average, in semitones, and count louder and surer moments
+     more. A glide at the end of a question then hardly changes it.
+4. Move the whole word to the nearest note, or to a chosen key, keeping its formants.
 
 Better as a tool of its own than as a mode of this one:
 
@@ -79,5 +95,11 @@ To keep in mind:
   to be moved to the quietest point nearby, and be adjustable by hand.
 - Useful extras: choose words from the transcript, keep the best take of a repeated word, or
   cut by phrase instead of by word.
-- As an instrument, words could simply go on neighboring keys, like a drum kit. Tuning each
-  word to its key would be where the two tools meet.
+- `estimate_offset_cents()` can't do step 3 as it is: it only looks close to a note that is
+  already known. `rubberband_shift()` can do step 4.
+- Moving a word as a whole keeps its melody, so it still sounds spoken. "Flatten pitch"
+  (above) would make it sound sung.
+- Many words will land on the same few notes, as a voice mostly stays within a small range.
+  They could take turns on that key, or move to free keys nearby.
+- Some words have no clear pitch, such as whispered or very short ones. They could keep
+  their sound and go on keys that are left, like a drum kit.
