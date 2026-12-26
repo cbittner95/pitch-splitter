@@ -2,31 +2,45 @@
 
 import contextlib
 import functools
-import importlib.util
 import json
-import shutil
-from dataclasses import asdict, fields, replace
+import math
+from dataclasses import asdict, replace
 from decimal import Decimal
 from pathlib import Path
 
 from ..config import NORMALIZE_LUFS, NOTE_NAMING
 from ..notes import midi_to_note_name, parse_note_name
 from ..settings import (
-    EXPORT_MODES,
-    FADE_CURVES,
-    NUMBER_RULES,
-    RANK_METRICS,
+    NOTE_LIMITS,
+    OPTIONS,
     RAW_SETTINGS,
+    TOOLS,
+    Option,
     Settings,
     check_setting,
     drop_unavailable_steps,
+    missing_tools,
     read_preset,
     setting_label,
     settings_from_dict,
 )
-from .texts import HELP, format_number
+from .texts import format_number
 from .widgets import InfoBox, SliderRow, show_error
 
+# Which settings are on which tab, from top to bottom
+TABS = {
+    "Detect": ("min_confidence", "onset_threshold", "frame_threshold", "min_duration_s",
+               "audible_only", "one_per_chord", "min_note", "max_note", "max_overlap",
+               "merge_gap_ms"),
+    "Slice": ("takes_per_pitch", "rank_by", "snap_edges", "pre_roll_ms", "tail_ms", "fade_in_ms",
+              "fade_out_ms", "fade_curve"),
+    "Level": ("gate_threshold_db", "normalize_lufs", "max_gain_db", "compress",
+              "comp_threshold_db", "comp_ratio", "comp_attack_ms", "comp_release_ms",
+              "comp_makeup_db", "peak_ceiling_db", "true_peak"),
+    "Pitch": ("pitch_correct", "pitch_correct_stage", "pitch_tolerance_cents", "skip_bend_cents"),
+    "Export": ("note_naming", "zone_mode", "export_mode", "ampeg_release_s", "write_metadata",
+               "write_sampler_map", "write_sfz"),
+}
 PRESET_FILETYPES = [("Pitch Splitter presets", "*.json"), ("All files", "*.*")]
 
 # Starting points for the settings: what they change from the defaults
@@ -46,8 +60,6 @@ class SettingsPanel:
     `suggest` has functions for settings that can be off, by name. They say what such a
     setting starts at when it's switched on, if that depends on the recording."""
 
-    INDENT = 20  # for the options of a step, below its tick box
-
     def __init__(self, parent, info: InfoBox, suggest: dict, changed, log):
         import tkinter as tk
         from tkinter import filedialog, ttk
@@ -56,20 +68,12 @@ class SettingsPanel:
         self.frame = ttk.Frame(parent)
         self.window = self.frame.winfo_toplevel()
         self.controls: dict[str, tuple] = {}  # setting -> (its tab, its widget or SliderRow)
+        self.parts: dict[str, list] = {}      # step -> the controls of what's part of it
         self.problems: dict[str, str] = {}    # what's wrong with which settings
-        self.pitch_missing = [
-            name for name, found in (
-                ("Rubber Band CLI", shutil.which("rubberband")),
-                ("librosa", importlib.util.find_spec("librosa")),
-            ) if found is None
-        ]
-        self.have_ln = importlib.util.find_spec("pyloudnorm") is not None
-        self.have_scipy = importlib.util.find_spec("scipy") is not None
 
         # The form's variable for each setting. Numbers are text, so they can be blank (off).
-        self.vars = {
-            field.name: (tk.BooleanVar if isinstance(field.default, bool) else tk.StringVar)(
-                self.window) for field in fields(Settings) if field.name != "dry_run"}
+        self.vars = {name: (tk.BooleanVar if option.kind is bool else tk.StringVar)(self.window)
+                     for name, option in OPTIONS.items()}
         self.normalize = tk.BooleanVar(self.window)  # whether normalize_lufs is on
         self.v_preset = tk.StringVar(self.window)
         self.limits_naming = NOTE_NAMING  # what Min and Max note are written in
@@ -78,20 +82,20 @@ class SettingsPanel:
         self._build_presets().grid(row=0, column=0, sticky="ew", pady=(0, 6))
         self.notebook = ttk.Notebook(self.frame)
         self.notebook.grid(row=1, column=0, sticky="nsew")
-        for title, build in (("Detect", self._build_detect_tab), ("Slice", self._build_slice_tab),
-                             ("Level", self._build_level_tab), ("Pitch", self._build_pitch_tab),
-                             ("Export", self._build_export_tab)):
+        for title, names in TABS.items():
             tab = ttk.Frame(self.notebook, padding=(8, 6))
             tab.columnconfigure(1, weight=1)
             self.notebook.add(tab, text=title)
-            build(tab)
+            for name in names:
+                self._add(tab, name)
         self.window.update_idletasks()  # which works out how wide the settings are
         info.build(self.frame, self.notebook.winfo_reqwidth() - 24).grid(
             row=2, column=0, sticky="ew", pady=(8, 0))
 
+        self.vars["note_naming"].trace_add("write", self._rename_limits)
         self.start_from()
-        for toggle in (self.normalize, self.vars["compress"], self.vars["pitch_correct"]):
-            toggle.trace_add("write", self._sync_states)
+        for step in self.parts:
+            self._switch(step).trace_add("write", self._sync_states)
         self._sync_states()
         for var in (*self.vars.values(), self.normalize):
             var.trace_add("write", lambda *_: self.changed())
@@ -110,140 +114,77 @@ class SettingsPanel:
                           "You can also save your own settings, and load them again later.")
         return presets
 
-    def _slider(self, tab, name: str, low: float, high: float, step: float, unit="",
-                label: str = "", **options) -> SliderRow:
-        """Add a number setting to a tab."""
-        label = label or setting_label(name)
-        row = SliderRow(tab, label, self.vars[name], low, high, step, unit,
-                        default=self._text_of(name, getattr(Settings(), name)), **options)
-        self.controls[name] = tab, row
-        self.info.explain(row.widgets, label, HELP[name])
+    def _add(self, tab, name: str) -> None:
+        """Add a setting to a tab, with the kind of control that suits it."""
+        option = OPTIONS[name]
+        indent = 20 if option.part_of else 0  # below the tick box of that step
+        if name == "normalize_lufs":  # a number, but with a tick box of its own to switch it off
+            self._tick(tab, name, option.step, self.normalize)
+        if option.slider:
+            controls = [self._slider(tab, name, option, indent)]
+        elif option.kind is bool:
+            controls = [self._tick(tab, name, option.label, self.vars[name], indent)]
+        elif isinstance(option.choices, dict):
+            controls = self._radios(tab, name, option, indent)
+        else:
+            controls = [self._list(tab, name, option, indent)]
+        self.controls[name] = tab, controls[0]
+        if option.part_of:
+            self.parts.setdefault(option.part_of, []).extend(controls)
+
+    def _slider(self, tab, name: str, option: Option, indent: int) -> SliderRow:
+        notes = None
+        if name in NOTE_LIMITS:
+            notes = (lambda text: parse_note_name(text, self.naming),
+                     lambda pitch: midi_to_note_name(pitch, self.naming))
+        row = SliderRow(tab, option.label, self.vars[name], option.slider,
+                        default=self._text_of(name, getattr(Settings(), name)),
+                        suggest=self.suggest.get(name), notes=notes, indent=indent)
+        self.info.explain(row.widgets, option.label, option.info)
         return row
 
-    def _tick(self, tab, name: str, label: str, var=None):
-        """Add an on/off setting to a tab."""
-        box = self.ttk.Checkbutton(tab, text=label, variable=var or self.vars[name])
-        box.grid(row=tab.grid_size()[1], column=0, columnspan=4, sticky="w", pady=1)
-        self.controls[name] = tab, box
-        self.info.explain((box,), label, HELP[name])
+    def _tick(self, tab, name: str, label: str, var, indent: int = 0):
+        """Add a tick box, and below it, which tools are missing for this setting."""
+        box = self.ttk.Checkbutton(tab, text=label, variable=var)
+        box.grid(row=tab.grid_size()[1], column=0, columnspan=4, sticky="w", padx=(indent, 0),
+                 pady=1)
+        self.info.explain((box,), label, OPTIONS[name].info)
+        missing = ", ".join(TOOLS[tool][0] for tool in missing_tools(name))
+        if missing:
+            box.state(["disabled"])
+            self.ttk.Label(tab, text=missing, style="Dim.TLabel").grid(
+                row=tab.grid_size()[1], column=0, columnspan=4, sticky="w")
         return box
 
-    def _choice(self, tab, name: str, choices: tuple[str, ...], label: str = "") -> None:
-        """Add a setting with a few possible words to a tab."""
-        label, row = label or setting_label(name), tab.grid_size()[1]
-        text = self.ttk.Label(tab, text=label)
-        text.grid(row=row, column=0, sticky="w", pady=1)
-        box = self.ttk.Combobox(tab, values=choices, state="readonly", width=14,
+    def _list(self, tab, name: str, option: Option, indent: int):
+        row = tab.grid_size()[1]
+        text = self.ttk.Label(tab, text=option.label)
+        text.grid(row=row, column=0, sticky="w", padx=(indent, 0), pady=1)
+        box = self.ttk.Combobox(tab, values=option.choices, state="readonly", width=14,
                                 textvariable=self.vars[name])
         box.grid(row=row, column=1, columnspan=3, sticky="w", pady=1)
-        self.controls[name] = tab, box
-        self.info.explain((text, box), label, HELP[name])
+        self.info.explain((text, box), option.label, option.info)
+        return box
 
-    def _radios(self, tab, name: str, choices: dict[str, str], indent: int = 0,
-                **options) -> list:
-        """Add a setting with two possible words to a tab, and a label for each."""
+    def _radios(self, tab, name: str, option: Option, indent: int) -> list:
         buttons = []
-        for value, label in choices.items():
+        for value, label in option.choices.items():
             buttons.append(self.ttk.Radiobutton(tab, text=label, value=value,
-                                                variable=self.vars[name], **options))
+                                                variable=self.vars[name]))
             buttons[-1].grid(row=tab.grid_size()[1], column=0, columnspan=4, sticky="w",
                              padx=(indent, 0), pady=1)
-        self.controls[name] = tab, buttons[0]
-        self.info.explain(buttons, setting_label(name), HELP[name])
+        self.info.explain(buttons, option.label, option.info)
         return buttons
 
-    def _missing(self, tab, what: str) -> None:
-        self.ttk.Label(tab, text=what, style="Dim.TLabel").grid(
-            row=tab.grid_size()[1], column=0, columnspan=4, sticky="w")
-
-    def _build_detect_tab(self, tab) -> None:
-        slider, tick = functools.partial(self._slider, tab), functools.partial(self._tick, tab)
-        slider("min_confidence", 0, 1, 0.05, "0–1", grain=0.01)
-        slider("onset_threshold", 0.05, 0.95, 0.05, "0–1", grain=0.01)
-        slider("frame_threshold", 0.05, 0.95, 0.05, "0–1", grain=0.01)
-        slider("min_duration_s", 0, 1000, 10, "ms", bend=2)
-        tick("audible_only", "Leave out overtones, rejoin split notes")
-        tick("one_per_chord", "One slice per chord: its strongest note")
-        notes = (lambda text: parse_note_name(text, self.naming),
-                 lambda pitch: midi_to_note_name(pitch, self.naming))
-        for name in ("min_note", "max_note"):
-            slider(name, 21, 108, 1, off="any", notes=notes, suggest=self.suggest[name])
-        slider("max_overlap", 0, 1, 0.05, "0–1", grain=0.01, off="off", suggest=lambda: "0.5")
-        slider("merge_gap_ms", 0, 500, 5, "ms", bend=2, off="off", suggest=lambda: "50")
-
-    def _build_slice_tab(self, tab) -> None:
-        slider = functools.partial(self._slider, tab)
-        slider("takes_per_pitch", 0, 12, 1, lambda text: "all" if text == "0" else "best")
-        self._choice(tab, "rank_by", RANK_METRICS, "Rank takes by")
-        self._tick(tab, "snap_edges", "Snap slice edges to note attacks")
-        slider("pre_roll_ms", 0, 500, 5, "ms", grain=1, bend=2)
-        slider("tail_ms", 0, 500, 5, "ms", grain=1, bend=2)
-        slider("fade_in_ms", 0, 500, 1, "ms", bend=2)
-        slider("fade_out_ms", 0, 500, 1, "ms", bend=2)
-        self._choice(tab, "fade_curve", FADE_CURVES)
-
-    def _build_level_tab(self, tab) -> None:
-        slider, tick = functools.partial(self._slider, tab), functools.partial(self._tick, tab)
-        slider("gate_threshold_db", -100, 0, 1, "dBFS", off="off",
-               suggest=self.suggest["gate_threshold_db"])
-        normalize = tick("normalize_lufs", "Loudness normalization", self.normalize)
-        if not self.have_ln:
-            normalize.state(["disabled"])
-            self._missing(tab, "pyloudnorm not installed")
-        option = functools.partial(slider, indent=self.INDENT)
-        self.norm_widgets = [
-            option("normalize_lufs", -40, 0, 1, "LUFS", "Target", grain=0.5),
-            option("max_gain_db", 0, 60, 1, "dB", off="no cap", suggest=lambda: "24"),
-        ]
-        tick("compress", "Compression")
-        self.comp_widgets = [
-            option("comp_threshold_db", -60, 0, 1, "dB", "Threshold", grain=0.5),
-            option("comp_ratio", 1, 20, 0.5, ": 1", "Ratio", grain=0.1, bend=2),
-            option("comp_attack_ms", 0, 200, 1, "ms", "Attack", bend=2),
-            option("comp_release_ms", 0, 2000, 10, "ms", "Release", bend=2),
-            option("comp_makeup_db", -24, 24, 0.5, "dB", "Makeup", off="auto",
-                   suggest=lambda: "0"),
-        ]
-        slider("peak_ceiling_db", -24, 0, 0.5, "dBFS", grain=0.1)
-        true_peak = tick("true_peak", "True peak (4× oversampled)")
-        if not self.have_scipy:
-            true_peak.state(["disabled"])
-            self._missing(tab, "scipy not installed")
-
-    def _build_pitch_tab(self, tab) -> None:
-        correct = self._tick(tab, "pitch_correct", "Pitch correction (Rubber Band)")
-        if self.pitch_missing:
-            correct.state(["disabled"])
-            self._missing(tab, " and ".join(self.pitch_missing) + " not found")
-        self.pitch_widgets = [
-            *self._radios(tab, "pitch_correct_stage", {
-                "after": "After slicing (each slice)",
-                "before": "Before slicing (whole recording)"}, indent=self.INDENT),
-            self._slider(tab, "pitch_tolerance_cents", 0, 50, 1, "cents", "Tolerance",
-                         indent=self.INDENT),
-            self._slider(tab, "skip_bend_cents", 0, 1200, 10, "cents", "Skip bends ≥", bend=2,
-                         off="off", suggest=lambda: "100", indent=self.INDENT),
-        ]
-
-    def _build_export_tab(self, tab) -> None:
-        self._radios(tab, "note_naming", {
-            "ableton": "Ableton note names (MIDI 60 = C3)",
-            "standard": "Standard note names (MIDI 60 = C4)"}, command=self._rename_limits)
-        self._choice(tab, "zone_mode", ("spread", "root"))
-        self._choice(tab, "export_mode", EXPORT_MODES)
-        self._slider(tab, "ampeg_release_s", 0, 5, 0.05, "s", "SFZ release", bend=2)
-        for name, label in (("write_metadata", "Write metadata.csv"),
-                            ("write_sampler_map", "Write sampler_map.json"),
-                            ("write_sfz", "Write an .sfz instrument")):
-            self._tick(tab, name, label)
+    def _switch(self, step: str):
+        """The variable that says whether a step is on."""
+        return self.normalize if step == "normalize_lufs" else self.vars[step]
 
     def _sync_states(self, *_) -> None:
-        """Grey out the options of every step that is switched off."""
-        for toggle, widgets in ((self.normalize, self.norm_widgets),
-                                (self.vars["compress"], self.comp_widgets),
-                                (self.vars["pitch_correct"], self.pitch_widgets)):
-            for w in widgets:
-                w.state(["!disabled" if toggle.get() else "disabled"])
+        """Grey out what's part of a step that is switched off."""
+        for step, controls in self.parts.items():
+            for control in controls:
+                control.state(["!disabled" if self._switch(step).get() else "disabled"])
 
     # -- filling and reading it
     @property
@@ -253,15 +194,16 @@ class SettingsPanel:
     @staticmethod
     def _text_of(name: str, value, naming: str = NOTE_NAMING):
         """What the variable of a setting holds for a value."""
-        if name not in NUMBER_RULES:
+        slider = OPTIONS[name].slider
+        if not slider:
             return value
         if value is None:
             return ""
-        if name == "min_duration_s":  # shown in ms
-            # Shift the decimal point as text, so seconds -> ms -> seconds is exact.
-            return f"{Decimal(repr(value)).scaleb(3).normalize():f}"
-        if name in ("min_note", "max_note"):
+        if name in NOTE_LIMITS:
             return midi_to_note_name(value, naming)
+        if slider.shift:
+            # Shift the decimal point as text, so seconds -> ms -> seconds is exact.
+            return f"{Decimal(repr(value)).scaleb(slider.shift).normalize():f}"
         return format_number(value)
 
     def fill(self, settings: Settings) -> list[str]:
@@ -274,32 +216,30 @@ class SettingsPanel:
         if s.normalize_lufs is None:  # off: offer the default target for when it's switched on
             s.normalize_lufs = NORMALIZE_LUFS if NORMALIZE_LUFS is not None else -18.0
         self.vars["note_naming"].set(s.note_naming)  # first, as notes are shown by name
-        self.limits_naming = s.note_naming
         for name, var in self.vars.items():
             var.set(self._text_of(name, getattr(s, name), s.note_naming))
         return warnings
 
     def _read_number(self, name: str):
         """The checked value of one text field (None if it's off)."""
-        if name == "normalize_lufs" and not self.normalize.get():
+        option, text = OPTIONS[name], self.vars[name].get().strip()
+        if name == "normalize_lufs":
+            if not self.normalize.get():
+                return None
+        elif not text and isinstance(None, option.kind):
             return None
-        label, _lo, _hi, optional = NUMBER_RULES[name]
-        text = self.vars[name].get().strip()
-        if not text and optional and name != "normalize_lufs":
-            return None
-        if name in ("min_note", "max_note"):
+        if name in NOTE_LIMITS:
             try:
                 return parse_note_name(text, self.naming)
             except ValueError as exc:
-                raise ValueError(f"{label}: {exc}") from None
+                raise ValueError(f"{setting_label(name)}: {exc}") from None
         try:
             value = float(text)
         except ValueError:
-            raise ValueError(f"{label} must be a number") from None
-        value = check_setting(name, value)
-        if name == "min_duration_s":  # see _text_of
-            value = float(Decimal(text).scaleb(-3))
-        return value
+            raise ValueError(f"{setting_label(name)} must be a number") from None
+        if option.slider.shift and math.isfinite(value):  # see _text_of
+            value = float(Decimal(text).scaleb(-option.slider.shift))
+        return check_setting(name, value)
 
     def read(self) -> tuple[Settings | None, dict[str, str]]:
         """Every setting in the form, or else what's wrong with which of them.
@@ -309,10 +249,12 @@ class SettingsPanel:
         values, problems = {}, {}
         for name, var in self.vars.items():
             try:
-                values[name] = self._read_number(name) if name in NUMBER_RULES else var.get()
+                values[name] = self._read_number(name) if OPTIONS[name].slider else var.get()
             except ValueError as exc:
-                step = self._switched_off_step(name)
-                problems[name] = f"{exc} (switch on {step} to edit it)" if step else str(exc)
+                problems[name] = str(exc)
+                step = OPTIONS[name].part_of
+                if step and not self._switch(step).get():
+                    problems[name] += f" (switch on {OPTIONS[step].step} to edit it)"
         if not problems:
             try:
                 return settings_from_dict(values), {}
@@ -327,23 +269,12 @@ class SettingsPanel:
             raise ValueError(next(iter(problems.values())))
         return settings
 
-    def _switched_off_step(self, name: str) -> str | None:
-        """The step whose toggle currently greys out this field, if any."""
-        if name == "max_gain_db" and not self.normalize.get():
-            return "Loudness normalization"
-        if name.startswith("comp_") and not self.vars["compress"].get():
-            return "Compression"
-        if name in ("pitch_tolerance_cents", "skip_bend_cents") and not self.vars[
-                "pitch_correct"].get():
-            return "Pitch correction"
-        return None
-
-    def _rename_limits(self) -> None:
+    def _rename_limits(self, *_) -> None:
         """Keep Min and Max note at the same notes when those get other names."""
         before, self.limits_naming = self.limits_naming, self.naming
         if before == self.naming:  # which was chosen already
             return
-        for var in (self.vars["min_note"], self.vars["max_note"]):
+        for var in (self.vars[name] for name in NOTE_LIMITS):
             with contextlib.suppress(ValueError):
                 if not var.get().strip().isdigit():
                     var.set(midi_to_note_name(parse_note_name(var.get(), before), self.naming))

@@ -3,6 +3,7 @@
 import contextlib
 import functools
 
+from ..settings import Slider
 from ..takes import Take
 from .texts import clock, format_number
 
@@ -176,22 +177,22 @@ class InfoBox:
 
 
 class SliderRow:
-    """One setting of the form: a slider, and a field for typing an exact value. A `bend`
-    over 1 gives small values more room on the slider, and `grain` is what it rounds to.
+    """One setting of the form: a slider, and a field for typing an exact value.
 
-    A setting that can be off (`off` is the word for that) has a tick box for its label.
-    While it's off, its field is blank. For whoever switches the whole step on and off,
-    a row works like a ttk widget: see state()."""
+    A setting that can be off has a tick box for its label. While it's off, its field is
+    blank. suggest() is the text to start with when it's switched on, if that isn't always
+    the same. For whoever switches the whole step on and off, a row works like a ttk
+    widget: see state()."""
 
-    def __init__(self, parent, label: str, var, low: float, high: float, step: float,
-                 unit="", *, grain: float | None = None, bend: float = 1.0, off: str = "",
-                 suggest=str, notes=None, default: str = "", indent: int = 0):
+    def __init__(self, parent, label: str, var, spec: Slider, default: str = "",
+                 suggest=None, notes=None, indent: int = 0):
         import tkinter as tk
         from tkinter import ttk
-        self.var, self.low, self.high, self.bend = var, low, high, bend
-        self.grain = grain or step
-        self.unit = unit if callable(unit) else lambda _text: unit
-        self.off, self.suggest, self.default = off, suggest, default
+        self.var, self.default = var, default
+        self.low, self.high, self.bend, self.off = spec.low, spec.high, spec.bend, spec.off
+        self.grain = spec.grain or spec.step
+        self.unit = spec.unit if callable(spec.unit) else lambda _text: spec.unit
+        self.suggest = suggest or (lambda: format_number(spec.start))
         # Notes are shown by name, everything else as a number
         self.read, self.show = notes or (float, format_number)
         self.allowed = True  # whether the step that it belongs to is on
@@ -199,12 +200,14 @@ class SliderRow:
         self.ticked = tk.BooleanVar(parent)
         self.position = tk.DoubleVar(parent)
         self.label = (ttk.Checkbutton(parent, text=label, variable=self.ticked, command=self._tick)
-                      if off else ttk.Label(parent, text=label))
+                      if self.off else ttk.Label(parent, text=label))
         self.slider = ttk.Scale(parent, variable=self.position, command=self._slide, length=110)
-        self.field = ttk.Spinbox(parent, textvariable=var, width=7, increment=step,
-                                 from_=low, to=high * 10 if high > 1 else high)
+        self.field = ttk.Spinbox(parent, textvariable=var, width=7, increment=spec.step,
+                                 from_=spec.low,
+                                 to=spec.high * 10 if spec.high > 1 else spec.high)
         if notes:
-            self.field.configure(values=[self.show(pitch) for pitch in range(low, high + 1)])
+            self.field.configure(values=[self.show(pitch)
+                                         for pitch in range(spec.low, spec.high + 1)])
         self.note = ttk.Label(parent, width=6, style="Dim.TLabel")
         self.widgets = (self.label, self.slider, self.field, self.note)
         row = parent.grid_size()[1]

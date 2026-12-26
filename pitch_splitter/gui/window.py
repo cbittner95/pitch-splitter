@@ -11,7 +11,7 @@ import sys
 import tempfile
 import threading
 import time
-from dataclasses import asdict, replace
+from dataclasses import replace
 from pathlib import Path
 
 from .. import detection, pipeline
@@ -19,7 +19,7 @@ from ..audio import expand_input
 from ..export import unique_output_dir
 from ..notes import midi_to_note_name
 from ..pipeline import PICK_SLACK_S, Cancelled, choose_notes, cut_takes
-from ..settings import RAW_SETTINGS, Settings, drop_unavailable_steps
+from ..settings import OPTIONS, RAW_SETTINGS, Settings, drop_unavailable_steps
 from ..takes import Take
 from .note_map import NoteMap
 from .recording import Plan, Recording, no_log, version_of
@@ -38,14 +38,6 @@ AUDIO_FILETYPES = [
     ("M4A / AAC / MP4", "*.m4a *.aac *.mp4 *.M4A *.AAC *.MP4"),
     ("All files", "*.*"),
 ]
-# Settings that make no difference to which slices there are, or where they start and end
-SOUND_SETTINGS = {
-    "fade_in_ms", "fade_out_ms", "fade_curve", "normalize_lufs", "max_gain_db", "compress",
-    "comp_threshold_db", "comp_ratio", "comp_attack_ms", "comp_release_ms", "comp_makeup_db",
-    "pitch_correct", "pitch_correct_stage", "pitch_tolerance_cents", "skip_bend_cents",
-    "peak_ceiling_db", "true_peak", "zone_mode", "export_mode", "ampeg_release_s",
-    "write_metadata", "write_sampler_map", "write_sfz", "dry_run",
-}
 
 
 def collect_inputs(text: str) -> list[Path]:
@@ -409,8 +401,8 @@ class PitchSplitterGUI:
         if settings and self.shown and self.v_live.get():
             picks = dict(self.picks.get(self.shown, {}))
             look = self.shown, version_of(self.shown), picks, {
-                name: value for name, value in asdict(settings).items()
-                if name not in SOUND_SETTINGS}
+                name: getattr(settings, name) for name, option in OPTIONS.items()
+                if not option.same_slices}
             if look != self.latest_look:
                 self.latest_look = look
                 self.waiting_look = self.shown, settings, picks

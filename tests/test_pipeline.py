@@ -6,13 +6,13 @@ import numpy as np
 import pytest
 import soundfile as sf
 
-from helpers import cli_settings, hz, notes_of, plucks, sine
+from helpers import CUSTOM, cli_settings, hz, notes_of, plucks, sine
 from pitch_splitter import SCHEMA_VERSION, __version__, detection, processing
 from pitch_splitter.detection import detect_notes
 from pitch_splitter.listening import Listener
 from pitch_splitter.pipeline import Cancelled, choose_notes, cut_takes, process
 from pitch_splitter.processing import process_take
-from pitch_splitter.settings import Settings
+from pitch_splitter.settings import OPTIONS, Settings
 
 
 def test_end_to_end_process_with_mocked_detection(tmp_path: Path, monkeypatch):
@@ -197,6 +197,10 @@ def test_progress_and_cancelling(fake_basic_pitch, tmp_path: Path, monkeypatch):
     assert not detection._DETECTIONS
 
 
+def no_log(_message):
+    pass
+
+
 def test_every_left_out_note_has_a_reason(tmp_path: Path):
     sr = 44100
     audio = plucks([(0.1, hz(60)), (0.6, hz(64)), (1.1, hz(60), 0.1), (1.6, hz(67)),
@@ -212,9 +216,6 @@ def test_every_left_out_note_has_a_reason(tmp_path: Path):
         assert sorted(take.source for take in slices + others) == sorted(
             (note[2], note[0]) for note in notes)  # every note is in one of the lists
         return [take.source for take in slices], {take.source: take.left_out for take in others}
-
-    def no_log(_message):
-        pass
 
     slices, others = plan(min_note=50, max_note=80)
     assert slices == [(60, 0.1), (64, 0.6)]
@@ -237,6 +238,35 @@ def test_every_left_out_note_has_a_reason(tmp_path: Path):
     assert others == {(60, 0.1): "picks", (84, 2.7): "max_note"}
     assert plan({(60, 1.1): True})[0][1:3] == [(60, 0.1), (60, 1.1)]  # beyond Takes per pitch
     assert plan({(72, 0.1): True}, notes=overtone, audible_only=True)[0] == [(60, 0.1), (72, 0.1)]
+
+
+def test_settings_that_make_no_difference_to_the_slices():
+    """When only these change, the window doesn't look for notes again."""
+    sr = 44100
+    played = [  # start, end, pitch, level; confidence of the detector (it finds them a bit late)
+        (0.1, 0.5, 65, 0.0005, 0.9),                          # hardly to be heard
+        (0.6, 0.8, 60, 0.1, 0.5),                             # not as good, but alone
+        (1.1, 1.7, 60, 0.3, 0.95), (1.1, 1.7, 64, 0.1, 0.9),  # a chord
+        (1.8, 1.93, 67, 0.2, 0.9),                            # short
+        (2.1, 2.3, 62, 0.2, 0.9), (2.3, 2.6, 62, 0, 0.9),     # one note, found as two
+        (2.7, 3.1, 69, 0.2, 0.9), (2.7, 3.1, 81, 0, 0.4),     # with an overtone
+        (3.2, 3.5, 57, 0.1, 0.9), (3.5, 3.9, 57, 0.6, 0.9),   # one after the other
+        (4.0, 4.3, 55, 0.2, 0.2)]
+    audio = plucks([(start - 0.02, hz(pitch), level) for start, _, pitch, level, _ in played], sr,
+                   duration_s=4.5)
+    listener = Listener(audio, sr)
+    notes = [(start, end, pitch, sure, None) for start, end, pitch, _level, sure in played]
+
+    def slices(**changes):
+        s = replace(Settings(), **changes)
+        choice = choose_notes(notes, listener, s, no_log, no_log)
+        return [(take.source, take.note_name, take.start_frame, take.end_frame, take.why)
+                for takes in cut_takes(choice, audio, sr, s, no_log) for take in takes]
+
+    usual = slices()
+    different = {name for name in OPTIONS if slices(**{name: getattr(CUSTOM, name)}) != usual}
+    assert len(different) >= 14  # so this recording would show it
+    assert not [name for name in different if OPTIONS[name].same_slices]
 
 
 def test_run_with_notes_picked_by_hand(tmp_path: Path, monkeypatch):

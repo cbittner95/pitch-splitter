@@ -6,12 +6,10 @@ import pytest
 import soundfile as sf
 
 from helpers import CUSTOM, pump, settle, sine, slices_of
-from pitch_splitter.gui.note_map import LEFT_OUT_AS
 from pitch_splitter.gui.settings_panel import STARTING_POINTS
-from pitch_splitter.gui.texts import HELP, TIPS
+from pitch_splitter.gui.texts import TIPS
 from pitch_splitter.gui.widgets import InfoBox
-from pitch_splitter.gui.window import SOUND_SETTINGS
-from pitch_splitter.settings import Settings
+from pitch_splitter.settings import OPTIONS, Settings
 
 
 def choose(monkeypatch, gui, path: Path):
@@ -54,7 +52,8 @@ def test_gui_preset_with_missing_tools(make_gui, monkeypatch, tmp_path: Path):
     s = panel.settings()
     assert (s.pitch_correct, s.normalize_lufs, s.true_peak, s.tail_ms) == (False, None, False, 9)
     assert panel.controls["true_peak"][1].instate(["disabled"])
-    assert all(w.instate(["disabled"]) for w in panel.norm_widgets + panel.pitch_widgets)
+    for step in ("normalize_lufs", "pitch_correct"):
+        assert all(w.instate(["disabled"]) for w in panel.parts[step])
     log = [item[1] for item in gui.threads.queue.queue]
     assert sum("skipped" in line for line in log) == 3
 
@@ -90,12 +89,13 @@ def test_presets(live_gui, tmp_path: Path, monkeypatch):
 def test_gui_toggles_disable_children(make_gui):
     gui = make_gui()
     panel = gui.panel
-    for toggle, widgets in ((panel.normalize, panel.norm_widgets),
-                            (panel.vars["compress"], panel.comp_widgets),
-                            (panel.vars["pitch_correct"], panel.pitch_widgets)):
+    for step, toggle, count in (("normalize_lufs", panel.normalize, 2),
+                                ("compress", panel.vars["compress"], 5),
+                                ("pitch_correct", panel.vars["pitch_correct"], 4)):
+        assert len(panel.parts[step]) == count
         for on in (False, True):
             toggle.set(on)
-            assert all(w.instate(["!disabled" if on else "disabled"]) for w in widgets)
+            assert all(w.instate(["!disabled" if on else "disabled"]) for w in panel.parts[step])
 
 
 @pytest.mark.parametrize("name, text, message", [
@@ -171,7 +171,7 @@ def test_show_setting_goes_to_the_reason(live_gui):
         gui.root.update()
         assert gui.panel.notebook.tab("current", "text") == tab
         assert gui.root.focus_get() is gui.panel.controls[name][1].field
-        assert gui.info.text.get() == HELP[name]
+        assert gui.info.text.get() == OPTIONS[name].info
     gui.select(gui.takes[60, 0.1])
     assert gui.why_btn.instate(["disabled"])
 
@@ -183,8 +183,8 @@ def test_every_setting_has_a_control_and_an_explanation(make_gui, monkeypatch):
         texts.append(text), explain(self, widgets, title, text)))
     gui = make_gui()
     names = {field.name for field in fields(Settings)} - {"dry_run"}
-    assert set(HELP) == names == set(gui.panel.controls) and set(HELP.values()) < set(texts)
-    assert SOUND_SETTINGS < names | {"dry_run"} and set(LEFT_OUT_AS) < names
+    assert set(OPTIONS) == names == set(gui.panel.controls)
+    assert {option.info for option in OPTIONS.values()} < set(texts)
     # The window keeps its layout, whichever of them the Info box shows.
     gui.root.update()
     height = gui.panel.notebook.winfo_height()

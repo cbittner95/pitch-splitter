@@ -9,7 +9,10 @@ import pytest
 
 from helpers import CUSTOM, cli_settings
 from pitch_splitter import config
+from pitch_splitter.cli import build_parser
 from pitch_splitter.settings import (
+    OPTIONS,
+    TOOLS,
     Settings,
     ToolMissing,
     drop_unavailable_steps,
@@ -67,12 +70,26 @@ def test_settings_from_dict_rejects_bad_values(data, message):
         settings_from_dict(data)
 
 
+def test_every_setting_has_a_complete_entry_and_a_flag():
+    names = {f.name for f in fields(Settings)} - {"dry_run"}
+    flags = {action.dest: action for action in build_parser()._actions}
+    assert set(OPTIONS) == names < set(flags)
+    for name, option in OPTIONS.items():
+        assert option.info and flags[name].help and "{" not in flags[name].help, name
+        assert not option.part_of or option.part_of in names, name
+        assert set(option.needs) <= set(TOOLS), name
+        assert bool(option.choices) == (option.kind is str), name
+        assert bool(option.slider) == (option.kind not in (bool, str)), name
+        if option.slider and name != "normalize_lufs":  # which has a tick box to switch it off
+            assert bool(option.slider.off) == isinstance(None, option.kind), name
+
+
 def test_constants_reach_the_command_line(tmp_path: Path, monkeypatch):
     """The CLI used to ignore MIN_NOTE, MAX_OVERLAP, TRUE_PEAK, WRITE_SFZ and others."""
     copy = tmp_path / "edited_splitter"
     shutil.copytree(Path(config.__file__).parent, copy,
                     ignore=shutil.ignore_patterns("__pycache__"))
-    constants = dict(re.findall(r"^    (\w+): .* = ([A-Z_]+)$",
+    constants = dict(re.findall(r"^    (\w+): .* = option\(\s+config\.([A-Z_]+),",
                                 (copy / "settings.py").read_text("utf-8"), flags=re.M))
     assert set(constants) == {f.name for f in fields(Settings)} - {"dry_run"}
     values = {**asdict(CUSTOM), "min_note": "C-1", "max_note": "F#4"}  # CUSTOM's, as names

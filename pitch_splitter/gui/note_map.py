@@ -7,17 +7,11 @@ import numpy as np
 
 from ..config import NOTE_NAMING
 from ..notes import NOTE_NAMES, midi_to_note_name
+from ..settings import OPTIONS
 from ..takes import Take
 from .recording import Recording
 from .style import DARK, LIGHT
 from .texts import clock, count_of, describe_take
-
-# How its legend sums up the notes that a setting leaves out
-LEFT_OUT_AS = {
-    "takes_per_pitch": "lower-ranked", "audible_only": "overtones", "min_confidence": "unsure",
-    "min_duration_s": "too short", "one_per_chord": "other chord notes", "min_note": "too low",
-    "max_note": "too high", "max_overlap": "overlapped", "gate_threshold_db": "too quiet",
-}
 
 
 class NoteMap:
@@ -274,7 +268,7 @@ class NoteMap:
             entries.append(("surface", "slice", f"{by_hand} left out by you"))
         if rest:
             entries.append(("rest", "rest", f"{rest} left out: " + ", ".join(
-                f"{number} {LEFT_OUT_AS[setting]}" for setting, number in reasons.most_common())))
+                f"{number} {OPTIONS[name].leaves_out}" for name, number in reasons.most_common())))
         x = self.keys
         for fill, outline, text in entries:
             self.canvas.create_rectangle(x, y - 4, x + 8, y + 4, fill=colors[fill],
