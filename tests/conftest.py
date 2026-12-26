@@ -1,0 +1,136 @@
+"""Fixtures that several of the test files use."""
+
+import gc
+import importlib.util
+import os
+import shutil
+import sys
+import types
+from pathlib import Path
+
+import numpy as np
+import pytest
+import soundfile as sf
+
+from helpers import hz, plucks, pump, settle
+from pitch_splitter import detection
+from pitch_splitter.gui.window import PitchSplitterGUI
+
+
+@pytest.fixture
+def fake_basic_pitch(monkeypatch):
+    """Stand-in for basic-pitch that records its calls (it isn't installed in CI)."""
+    calls = {"models": 0, "predict": [], "windows": []}
+
+    class Model:
+        def __init__(self, _path):
+            calls["models"] += 1
+
+        def predict(self, window):
+            calls["windows"].append(window)
+
+    def predict(path, model, **options):
+        assert isinstance(model, Model)
+        calls["predict"].append((Path(path).name, options))
+        for number in range(3):
+            model.predict(number)
+        return {}, None, [(0.0, 0.4, 60, 0.9, [0, 1])]
+
+    package, inference = types.ModuleType("basic_pitch"), types.ModuleType("inference")
+    package.ICASSP_2022_MODEL_PATH = "model"
+    inference.Model, inference.predict = Model, predict
+    monkeypatch.setitem(sys.modules, "basic_pitch", package)
+    monkeypatch.setitem(sys.modules, "basic_pitch.inference", inference)
+    monkeypatch.setattr(detection, "_DETECTIONS", {})
+    monkeypatch.setattr(detection, "_ANSWERS", {})
+    detection._detector_model.cache_clear()
+    yield calls
+    detection._detector_model.cache_clear()
+
+
+def tk_root():
+    tk = pytest.importorskip("tkinter")
+    try:
+        return tk.Tk()
+    except tk.TclError:
+        if os.environ.get("CI"):  # CI has a virtual display, so this is a fault there
+            raise
+        pytest.skip("no display")
+
+
+@pytest.fixture
+def make_gui(monkeypatch):
+    """Factory for a GUI with the given optional tools missing (all others found)."""
+    gc.collect()  # Tk crashes if another thread happens to clean up after an earlier window
+    root = tk_root()
+    guis = []
+
+    def make(*missing, prefill=None):
+        monkeypatch.setattr(importlib.util, "find_spec",
+                            lambda name: None if name in missing else object())
+        monkeypatch.setattr(shutil, "which",
+                            lambda name: None if name in missing else f"/bin/{name}")
+        gui = PitchSplitterGUI(root, prefill)
+        gui.errors = []
+        monkeypatch.setattr(gui.filedialog, "askopenfilenames", lambda **_kw: ())
+        monkeypatch.setattr(gui.messagebox, "showerror",
+                            lambda _title, message, **_kw: gui.errors.append(message))
+        guis.append(gui)
+        return gui
+
+    yield make
+    for gui in guis:
+        gui.v_live.set(False)  # so that nothing new starts
+        gui._stop_looking()
+        gui.stopping.set()
+        pump(gui, until=lambda: not gui.busy)
+    for timer in root.tk.splitlist(root.tk.call("after", "info")):
+        root.tk.call("after", "cancel", timer)
+    root.destroy()
+
+
+class FakePlayer:
+    """Instead of the speakers: remembers what was played."""
+    available, sounding, broken = True, False, ""
+
+    def __init__(self):
+        self.played: list[np.ndarray] = []
+
+    def play(self, path):
+        if self.broken:
+            raise OSError(self.broken)
+        self.played.append(sf.read(str(path), always_2d=True)[0])
+
+    def stop(self):
+        self.sounding = False
+
+    @property
+    def busy(self):
+        return self.sounding
+
+    def fault(self):
+        return ""
+
+
+FOUND = {  # what the detector finds in clip.wav: (pitch, start) -> (end, confidence)
+    (60, 0.1): (0.5, 0.9), (64, 0.6): (1.0, 0.8), (60, 1.1): (1.5, 0.7), (67, 1.6): (2.0, 0.2),
+    (72, 2.1): (2.2, 0.9),
+}
+
+
+@pytest.fixture
+def live_gui(make_gui, monkeypatch, tmp_path: Path):
+    """A GUI that shows clip.wav. With the default settings, its first two notes become
+    slices, and the others are left out for different reasons."""
+    audio = plucks([(0.1, hz(60)), (0.6, hz(64)), (1.1, hz(60), 0.1), (1.6, hz(67)),
+                    (2.1, hz(72))])
+    sf.write(str(tmp_path / "clip.wav"), audio, 44100, subtype="FLOAT")
+    monkeypatch.setattr(detection, "detect_notes", lambda _path, s, _progress: [
+        (start, end, pitch, confidence, []) for (pitch, start), (end, confidence) in FOUND.items()
+        if confidence >= s.frame_threshold - 0.1])
+    gui = make_gui()
+    gui.player = FakePlayer()
+    gui.v_pitch.set(False)
+    gui.v_inputs.set(str(tmp_path / "clip.wav"))
+    settle(gui)
+    return gui
