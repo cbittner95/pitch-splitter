@@ -1,4 +1,5 @@
 import types
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -78,3 +79,18 @@ def test_tracks_without_anything_in_them(recording, takes):
     assert Track(None, []).duration == 0
     track = Track(recording, takes[3:], "up")
     assert track.duration == 0 and track.takes == [] and track.peaks.size == 0
+
+
+def test_notes_that_are_filled_in_are_only_among_the_slices(recording, takes):
+    copy = replace(takes[0], pitch=61, shift=1)
+    for view in ("all", "muted"):
+        track = Track(recording, [*takes, copy], view)
+        assert track.takes == takes and (track.filled, track.hidden) == (1, 0)
+        assert np.array_equal(track.peaks, Track(recording, takes, view).peaks)
+    track = Track(recording, [*takes, copy], "up")
+    assert track.takes == [takes[0], takes[1], copy, takes[2]]
+    assert (track.filled, track.hidden) == (1, 1)
+    assert track.start_of(copy) == pytest.approx(0.5 + 0.2 + 2 * PAUSE_S)
+    spot = track.spot_at(track.start_of(copy) + 0.1)
+    assert spot == ((60, 1.0, 61), pytest.approx(1.1))
+    assert track.find(spot) == pytest.approx(track.start_of(copy) + 0.1)

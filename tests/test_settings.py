@@ -54,6 +54,7 @@ def test_settings_from_dict():
     assert settings_from_dict({"nope": 1, "dry_run": True, "comp_ratio": 3}) == replace(
         d, comp_ratio=3.0)
     assert settings_from_dict({"min_note": "C4", "note_naming": "standard"}).min_note == 60
+    assert settings_from_dict({"fill_low": "C4"}).fill_low == 72
 
 
 @pytest.mark.parametrize("data, message", [
@@ -67,6 +68,7 @@ def test_settings_from_dict():
     ({"rank_by": "loudest"}, "one of"),
     ({"rank_by": ["score"]}, "one of"),
     ({"min_note": 61, "max_note": 60}, "Min note must be <= Max note"),
+    ({"fill_low": 61, "fill_high": 60}, "Fill from must be <= Fill to"),
 ])
 def test_settings_from_dict_rejects_bad_values(data, message):
     with pytest.raises(ValueError, match=message):

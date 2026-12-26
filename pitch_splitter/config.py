@@ -37,6 +37,13 @@ SCORE_WEIGHTS = {
 }
 MAX_SCORE_DURATION_S = 4.0  # cap duration contribution so merged pads don't dominate
 
+# Filling in notes that have no slice, with pitch-shifted copies of the nearest slices
+FILL_MISSING = False
+FILL_RANGE = "gaps"         # gaps: lowest to highest slice; octaves: out to a C at both ends
+FILL_LOW = None             # where to start instead (0-127 or name like C1); None = FILL_RANGE
+FILL_HIGH = None            # where to stop instead (0-127 or name like C6); None = FILL_RANGE
+FILL_MAX_SHIFT = 12         # leave notes missing that are further than this from any slice
+
 # Processing: on by default with conservative settings (--raw turns it all off)
 GATE_THRESHOLD_DB = None    # noise gate: silence what stays below this level (dBFS); None = off
 NORMALIZE_LUFS = -18.0      # loudness target for each slice; None = off

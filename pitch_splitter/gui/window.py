@@ -98,15 +98,15 @@ class PitchSplitterGUI:
         self.latest_look: tuple | None = None
         self.look_started = 0.0
         self.leaving = threading.Event()     # tells the look at it to stop
-        self.takes: dict[tuple[int, float], Take] = {}  # by source
-        self.selected: tuple[int, float] | None = None  # the source of the selected one
+        self.takes: dict[tuple, Take] = {}   # by key
+        self.selected: tuple | None = None   # the key of the selected one
         self.picks: dict[Path, dict[tuple[int, float], bool]] = {}  # see choose_notes()
         self.wishes: dict[tuple[int, float], bool] = {}  # see toggle()
 
         self.temp = tempfile.TemporaryDirectory(prefix="pitch-splitter-",
                                                 ignore_cleanup_errors=True)
         self.sounds = Sounds(self.threads, Path(self.temp.name), self.log, self._show_sound)
-        self.heard: tuple[int, float] | None = None  # what was selected for the latest sound
+        self.heard: tuple | None = None      # what was selected for the latest sound
 
         root.withdraw()  # until it's complete and has its size
         root.title("Pitch Splitter")
@@ -126,8 +126,10 @@ class PitchSplitterGUI:
         frm.rowconfigure(1, weight=1)
         self._build_files(frm).grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 8))
         self.panel = SettingsPanel(
-            frm, self.info, {"min_note": lambda: self._edge_note(min, 21),
-                             "max_note": lambda: self._edge_note(max, 108),
+            frm, self.info, {**dict.fromkeys(("min_note", "fill_low"),
+                                             lambda: self._edge_note(min, 21)),
+                             **dict.fromkeys(("max_note", "fill_high"),
+                                             lambda: self._edge_note(max, 108)),
                              "gate_threshold_db": self._gate_to_try}, self._changed, self.log)
         self.panel.frame.grid(row=1, column=0, sticky="ns", padx=(0, 10))
         self._build_picture(frm).grid(row=1, column=1, sticky="nsew")
@@ -217,7 +219,9 @@ class PitchSplitterGUI:
         self.tables = ttk.Notebook(lower)
         self.tables.grid(row=1, column=0, sticky="nsew")
         self.slice_table, self.other_table = (
-            TakeTable(self.tables, columns, self.tick_boxes, self.select, self.toggle)
+            TakeTable(self.tables, columns,
+                      {**self.tick_boxes, "filled": self.gray_boxes[True]},
+                      self.select, self.toggle)
             for columns in (
                 ("file", "note", "start", "length", "level", "confidence", "overlap", "rank"),
                 ("note", "start", "length", "confidence", "overlap", "why")))
@@ -488,7 +492,7 @@ class PitchSplitterGUI:
         """Show what's known about the file: in the picture, the lists and everywhere else."""
         plan = self.plan
         slices, others = (plan.slices, plan.others) if plan else ([], [])
-        self.takes = {take.source: take for take in (*slices, *others)}
+        self.takes = {take.key: take for take in (*slices, *others)}
         if self.selected not in self.takes:
             self.selected = None
         before, self.track = self.track, Track(self.recording, [*slices, *others],
@@ -508,7 +512,7 @@ class PitchSplitterGUI:
 
         about = []
         if plan:
-            about.append(count_of(len(self.takes), "note"))
+            about.append(count_of(sum(not take.shift for take in self.takes.values()), "note"))
             if plan.choice.keys:
                 about.append("Key: " + (plan.choice.keys[0] if plan.choice.key_is_clear
                                         else " or ".join(plan.choice.keys) + "?"))
@@ -555,7 +559,8 @@ class PitchSplitterGUI:
 
     def _edge_note(self, pick, otherwise: int) -> str:
         """The lowest or highest slice's note, where Min or Max note makes no difference yet."""
-        pitches = [take.pitch for take in self.takes.values() if not take.left_out]
+        pitches = [take.pitch for take in self.takes.values()
+                   if not take.left_out and not take.shift]
         return midi_to_note_name(pick(pitches, default=otherwise), self.panel.naming)
 
     def _gate_to_try(self) -> str:
@@ -566,7 +571,7 @@ class PitchSplitterGUI:
     # -- the selected note
     def select(self, take: Take | None) -> None:
         """Select a note everywhere, and play it."""
-        self.selected = take.source if take else None
+        self.selected = take.key if take else None
         self.map.highlight(self.selected)
         listed = [table.highlight(self.selected) for table in (self.slice_table, self.other_table)]
         current = self.tables.index("current")
@@ -577,7 +582,10 @@ class PitchSplitterGUI:
             self._hear(take)
 
     def toggle(self, take: Take) -> None:
-        """Make a slice of a note, or leave it out, whatever the settings say."""
+        """Make a slice of a note, or leave it out, whatever the settings say. (Notes that are
+        filled in are up to the settings and the other slices.)"""
+        if take.shift:
+            return
         picks = self.picks.setdefault(self.shown, {})
         earlier = [(pitch, start) for pitch, start in picks if pitch == take.pitch
                    and abs(start - take.source[1]) <= PICK_SLACK_S]
@@ -609,7 +617,8 @@ class PitchSplitterGUI:
         """Say what's known about the selected note, and offer what can be done with it."""
         take, picks = self.takes.get(self.selected), self.picks.get(self.shown, {})
         playable = take or self.track.duration or self.sounds.busy
-        for button, possible in ((self.play_btn, playable), (self.toggle_btn, take),
+        for button, possible in ((self.play_btn, playable),
+                                 (self.toggle_btn, take and not take.shift),
                                  (self.why_btn, take and take.left_out in self.panel.controls),
                                  (self.undo_btn, picks)):
             button.state(["!disabled" if possible else "disabled"])
@@ -747,7 +756,7 @@ class PitchSplitterGUI:
     def _on_done(self, dry_run: bool, summaries: list[dict], failures: int, stopped: bool):
         self.running = False
         if dry_run:
-            count = sum(summary["notes_kept"] for summary in summaries)
+            count = sum(len(summary["slices"]) for summary in summaries)
             status = (f"{'Stopped' if stopped else 'Preview'}: a run would write {count} "
                       f"slice(s) from {len(summaries)} file(s)")
         else:

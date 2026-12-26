@@ -239,19 +239,18 @@ def _bends_too_much(bend_range_cents: float | None, s: Settings) -> bool:
 
 def pitch_correct(
     x: np.ndarray, sr: int, midi: int, s: Settings, info: dict,
-    bend_range_cents: float | None = None, log=print,
+    bend_range_cents: float | None = None, log=print, semitones: int = 0,
 ) -> np.ndarray:
-    if _bends_too_much(bend_range_cents, s):
-        info["pitch_offset_cents"] = None
-        info["pitch_shift_cents"] = 0.0
-        return x
-    offset = estimate_offset_cents(x, sr, midi)
+    """Move a slice of the note `midi` to that note's exact pitch, and by `semitones` from
+    there. That's done in one go, as every pitch shift costs some quality."""
+    offset = (None if _bends_too_much(bend_range_cents, s)
+              else estimate_offset_cents(x, sr, midi))
     info["pitch_offset_cents"] = round(offset, 1) if offset is not None else None
-    if offset is None or abs(offset) < s.pitch_tolerance_cents:
-        info["pitch_shift_cents"] = 0.0
+    correction = 0.0 if offset is None or abs(offset) < s.pitch_tolerance_cents else -offset
+    info["pitch_shift_cents"] = round(correction, 1)
+    if not correction and not semitones:
         return x
-    info["pitch_shift_cents"] = round(-offset, 1)
-    return rubberband_shift(x, sr, -offset / 100.0, log)
+    return rubberband_shift(x, sr, semitones + correction / 100.0, log)
 
 
 def correct_whole_recording(
@@ -297,7 +296,8 @@ def fade(x: np.ndarray, sr: int, s: Settings) -> np.ndarray:
 
 
 def process_take(take: Take, sr: int, s: Settings, log=print) -> np.ndarray:
-    """Gate -> normalize -> compress -> pitch-correct (stage=after) -> peak ceiling -> fades."""
+    """Gate -> normalize -> compress -> pitch-correct (stage=after) and move to the pitch that
+    it fills in -> peak ceiling -> fades."""
     x, info = take.audio, take.processing
     if s.gate_threshold_db is not None:
         x = apply_gate(x, sr, s.gate_threshold_db, info)
@@ -306,9 +306,11 @@ def process_take(take: Take, sr: int, s: Settings, log=print) -> np.ndarray:
     if s.compress:
         x = compress(x, sr, s, info)
     if s.pitch_correct and s.pitch_correct_stage == "after":
-        x = pitch_correct(x, sr, take.pitch, s, info,
-                          bend_range_cents=take.bend_range_cents, log=log)
-    if s.any_processing:
+        x = pitch_correct(x, sr, take.pitch - take.shift, s, info,
+                          bend_range_cents=take.bend_range_cents, log=log, semitones=take.shift)
+    elif take.shift:
+        x = rubberband_shift(x, sr, take.shift, log)
+    if s.any_processing or take.shift:  # which can raise peaks, too
         ceiling = 10 ** (s.peak_ceiling_db / 20)
         peak = true_peak_of(x) if s.true_peak else peak_of(x)
         info["peak_limit_db"] = 0.0

@@ -12,6 +12,9 @@ def test_descriptions():
     take.takes_at_pitch, take.take_rank, take.overlap_ratio = 3, 2, 0.5
     assert describe_take(take, 44100, "; ") == (
         "C3 at 0:01.00, 0.50 s long; confidence 0.88, 50% overlapped; ranked 2 of 3 takes of C3")
+    take.shift, take.filled_from, take.note_name = -2, "C3", "A#2"
+    assert describe_take(take, 44100, "; ") == (
+        "A#2, filled in with C3 from 0:01.00, 0.50 s long; moved down by 2 semitones")
     assert describe_processing({}) == "Without processing"
     assert describe_processing({
         "gain_db": 3.21, "comp_max_gr_db": 2.0, "pitch_shift_cents": -12.4,
