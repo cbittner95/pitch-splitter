@@ -1,4 +1,7 @@
+import csv
 import itertools
+import json
+import shutil
 from dataclasses import replace
 from pathlib import Path
 
@@ -322,3 +325,62 @@ def test_gate_and_key_in_a_run(tmp_path: Path, monkeypatch):
     preview, _log = run(gate_threshold_db=-40.0, dry_run=True)
     assert preview["notes_kept"] == 7
     assert cli_settings("--dry-run", "--gate-threshold-db", "-48")[0].gate_threshold_db == -48
+
+
+def test_run_that_fills_in_missing_notes(tmp_path: Path, monkeypatch):
+    clip = tmp_path / "clip.wav"
+    sf.write(str(clip), plucks([(0.1, hz(60)), (0.6, hz(62)), (1.1, hz(64))]), 44100)
+    monkeypatch.setattr(detection, "detect_notes", lambda *_: [
+        (0.1, 0.5, 60, 0.9, []), (0.6, 1.0, 62, 0.8, []), (1.1, 1.5, 64, 0.9, [])])
+    moved: list[float] = []
+    monkeypatch.setattr(processing, "rubberband_shift", lambda x, _sr, semitones, _log: (
+        moved.append(semitones), x)[1])
+    log: list[str] = []
+    s = Settings(normalize_lufs=None, compress=False, pitch_correct=False, zone_mode="root",
+                 fill_missing=True, fill_high=67, fill_max_shift=2)
+    # A note that the user leaves out is filled in like any other, but from other notes.
+    summary = process(clip, tmp_path, s, log=log.append, picks={(62, 0.6): False})
+    assert [(entry["filename"], entry["filled_from"], entry["fill_shift_semitones"])
+            for entry in summary["slices"]] == [
+        ("060_C3_001.wav", None, None), ("061_C#3_002.wav", "C3", 1),
+        ("062_D3_003.wav", "E3", -2), ("063_D#3_004.wav", "E3", -1),
+        ("064_E3_005.wav", None, None), ("065_F3_006.wav", "E3", 1),
+        ("066_F#3_007.wav", "E3", 2)]
+    assert moved == [1, -2, -1, 1, 2]
+    assert (summary["notes_kept"], summary["notes_filled"]) == (2, 5)
+    assert summary["warnings"] == [
+        "1 missing note(s) not filled in, as no slice is within 2 semitone(s): G3"]
+    assert any(line.startswith("Filled in:     5 missing note(s), C#3 to F#3") for line in log)
+
+    folder = Path(summary["output_dir"])
+    assert len(list(folder.glob("*.wav"))) == 7
+    rows = list(csv.DictReader((folder / "metadata.csv").open(encoding="utf-8")))
+    assert [row["filled_from"] for row in rows] == ["", "C3", "E3", "E3", "", "E3", "E3"]
+    zones = json.loads((folder / "sampler_map.json").read_text("utf-8"))["zones"]
+    assert [zone["lokey"] for zone in zones] == [*range(60, 67)]
+    assert [zone["round_robin"][0].get("fill_shift_semitones") for zone in zones] == [
+        None, 1, -2, -1, None, 1, 2]
+    assert (folder / "clip.sfz").read_text("ascii").count("<group>") == 7
+
+    log.clear()
+    preview = process(clip, tmp_path, replace(s, dry_run=True), log=log.append)
+    assert len(preview["slices"]) == 7 and len(moved) == 5
+    assert any(line.endswith("filled in from E3 (+1)") for line in log)
+
+
+@pytest.mark.skipif(not shutil.which("rubberband"), reason="needs Rubber Band")
+def test_notes_that_are_filled_in_have_the_right_pitch(tmp_path: Path, monkeypatch):
+    clip = tmp_path / "clip.wav"
+    sf.write(str(clip), sine(hz(60), duration_s=1.0, amp=0.9), 44100)
+    monkeypatch.setattr(detection, "detect_notes", lambda *_: [(0.0, 1.0, 60, 0.9, [])])
+    s = Settings(normalize_lufs=None, compress=False, pitch_correct=False, fill_missing=True,
+                 fill_low=57, fill_high=67)
+    summary = process(clip, tmp_path, s, log=no_log)
+    assert [entry["midi_note"] for entry in summary["slices"]] == [*range(57, 68)]
+    for entry in summary["slices"]:
+        sound, sr = sf.read(str(Path(summary["output_dir"]) / entry["filename"]))
+        spectrum = np.abs(np.fft.rfft(sound[:, 0] * np.hanning(len(sound)), 8 * len(sound)))
+        found = np.argmax(spectrum) * sr / (8 * len(sound))
+        assert abs(1200 * np.log2(found / hz(entry["midi_note"]))) < 5, entry["filename"]
+        if entry["filled_from"]:
+            assert np.abs(sound).max() <= 10 ** (-1 / 20) + 1e-4

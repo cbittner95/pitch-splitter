@@ -32,7 +32,12 @@ def describe_take(take: Take, sr: int, separator: str = "  ·  ") -> str:
              f"{(take.end_frame - take.start_frame) / sr:.2f} s long",
              f"confidence {take.confidence:.2f}" + (
                  "" if take.overlap_ratio is None else f", {take.overlap_ratio:.0%} overlapped")]
-    if take.left_out:
+    if take.shift:
+        parts = [f"{take.note_name}, filled in with {take.filled_from} from "
+                 f"{clock(take.start_frame / sr)}, {parts[0].split(', ')[-1]}",
+                 f"moved {'up' if take.shift > 0 else 'down'} by "
+                 + count_of(abs(take.shift), "semitone")]
+    elif take.left_out:
         parts.append(f"No slice: {take.why}")
     elif take.takes_at_pitch > 1:
         parts.append(f"ranked {take.take_rank} of {take.takes_at_pitch} takes of {take.note_name}")

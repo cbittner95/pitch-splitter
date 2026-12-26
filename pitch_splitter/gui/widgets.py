@@ -15,7 +15,7 @@ def show_error(window, message: str) -> None:
 
 class TakeTable:
     """A list of takes that can be sorted by any column. Each has a tick box that says
-    whether it becomes a slice.
+    whether it becomes a slice: gray for notes that are filled in, which can't be changed.
 
     Its callbacks are select(take), for choosing a row, and toggle(take), for its tick box
     or a double click."""
@@ -36,7 +36,8 @@ class TakeTable:
                        lambda take: take.confidence),
         "overlap": ("Overlap", 65, lambda take, _sr: "" if take.overlap_ratio is None
                     else f"{take.overlap_ratio:.0%}", lambda take: take.overlap_ratio or 0.0),
-        "rank": ("Take", 65, lambda take, _sr: f"{take.take_rank} of {take.takes_at_pitch}"
+        "rank": ("Take", 65, lambda take, _sr: f"from {take.filled_from}" if take.shift
+                 else f"{take.take_rank} of {take.takes_at_pitch}"
                  if take.takes_at_pitch else "", lambda take: take.take_rank),
         "why": ("Why", 330, lambda take, _sr: take.why, lambda take: take.why),
     }
@@ -71,16 +72,16 @@ class TakeTable:
         self.tree.bind("<<TreeviewSelect>>", self._choose)
 
     @staticmethod
-    def name_of(source: tuple[int, float] | None) -> str:
-        return f"{source[0]} {source[1]!r}" if source else ""
+    def name_of(key: tuple | None) -> str:
+        return " ".join(map(repr, key)) if key else ""
 
-    def show(self, takes: list[Take], sr: int, selected: tuple[int, float] | None) -> None:
+    def show(self, takes: list[Take], sr: int, selected: tuple | None) -> None:
         """List these takes, without moving away from the ones that can be seen."""
         if self.sort_by:
             takes = sorted(takes, key=self.COLUMNS[self.sort_by][-1], reverse=self.descending)
-        self.sr, self.takes = sr, {self.name_of(take.source): take for take in takes}
+        self.sr, self.takes = sr, {self.name_of(take.key): take for take in takes}
         self.selected = self.name_of(selected) if self.name_of(selected) in self.takes else ""
-        rows = [(name, not take.left_out,
+        rows = [(name, "filled" if take.shift else not take.left_out,
                  [self.COLUMNS[column][2](take, sr) for column in self.tree["columns"]])
                 for name, take in self.takes.items()]
         if rows != self.rows:
@@ -94,9 +95,9 @@ class TakeTable:
         self.tree.selection_set(self.selected or ())
         self.tree.focus(self.selected)  # where the arrow keys go on from
 
-    def highlight(self, source: tuple[int, float] | None) -> bool:
+    def highlight(self, key: tuple | None) -> bool:
         """Select this take's row. Returns whether it's in this table."""
-        name = self.name_of(source)
+        name = self.name_of(key)
         self.selected = name if name in self.takes else ""
         self.tree.selection_set(self.selected or ())
         self.tree.focus(self.selected)
@@ -111,7 +112,7 @@ class TakeTable:
             arrow = (" ↓" if self.descending else " ↑") if name == column else ""
             self.tree.heading(name, text=self.COLUMNS[name][0] + arrow)
         chosen = self.takes.get(self.selected)
-        self.show(list(self.takes.values()), self.sr, chosen.source if chosen else None)
+        self.show(list(self.takes.values()), self.sr, chosen.key if chosen else None)
 
     def _choose(self, _event) -> None:
         name = next(iter(self.tree.selection()), "")

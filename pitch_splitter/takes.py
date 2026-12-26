@@ -3,11 +3,13 @@ They are compared as they are, before any processing."""
 
 import math
 from bisect import bisect_left
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 
 from .config import MAX_SCORE_DURATION_S, SCORE_WEIGHTS
+from .notes import midi_to_note_name
+from .settings import Settings
 
 
 @dataclass
@@ -31,6 +33,15 @@ class Take:
     source: tuple[int, float] | None = None  # the detected note it comes from: (pitch, start)
     left_out: str = ""        # the setting that leaves it out ("picks": the user), if any
     why: str = ""             # the reason for that in words, or that the user added it
+    # A note that's filled in is a copy of another take, whose audio is still at that one's
+    # pitch: process_take() moves it. All that was measured is about the original.
+    shift: int = 0            # how many semitones to move it by
+    filled_from: str = ""     # the name of the note that it's a copy of
+
+    @property
+    def key(self) -> tuple | None:
+        """What tells it from all others. A note's copies have the same source as itself."""
+        return (*self.source, self.pitch) if self.shift else self.source
 
 
 def bend_range_cents_of(pitch_bends) -> float | None:
@@ -126,3 +137,37 @@ def rank_and_select(
         kept.extend(t for t in group if takes_per_pitch <= 0
                     or t.take_rank <= takes_per_pitch or t.source in always)
     return kept
+
+
+def fill_missing(takes: list[Take], s: Settings) -> tuple[list[Take], list[int]]:
+    """Copies of these takes for the pitches that have none, and the pitches that are too far
+    from all of them.
+
+    A copy is made of the nearest pitch's best take. If two are equally near, it's the one
+    that other notes overlap less, since those are moved along with it. (Scores can't tell:
+    they only compare takes of one pitch.)"""
+    best: dict[int, Take] = {}
+    for t in sorted(takes, key=lambda t: t.take_rank):
+        best.setdefault(t.pitch, t)
+    if not best:
+        return [], []
+    low, high = min(best), max(best)
+    if s.fill_range == "octaves":
+        low, high = low // 12 * 12, min(127, -(-high // 12) * 12)
+    low = low if s.fill_low is None else s.fill_low
+    high = high if s.fill_high is None else s.fill_high
+
+    copies, too_far = [], []
+    for pitch in range(low, high + 1):
+        if pitch in best:
+            continue
+        nearest = min(best.values(), key=lambda t: (
+            abs(t.pitch - pitch), t.overlap_ratio, -t.confidence, -t.pitch))
+        shift = pitch - nearest.pitch
+        if abs(shift) > s.fill_max_shift:
+            too_far.append(pitch)
+        else:
+            copies.append(replace(
+                nearest, pitch=pitch, note_name=midi_to_note_name(pitch, s.note_naming),
+                shift=shift, filled_from=nearest.note_name, processing={}, why=""))
+    return copies, too_far

@@ -99,9 +99,9 @@ class NoteMap:
         self.message, self.progress, self.action = message, progress, action
         self.redraw()
 
-    def highlight(self, source: tuple[int, float] | None) -> None:
+    def highlight(self, key: tuple | None) -> None:
         """Mark a take as selected, and move there if it's out of sight."""
-        self.selected = source
+        self.selected = key
         take = self.selected_take()
         if take:
             start, _y, end, _y = self._sides_of(take, 0, 0)
@@ -111,7 +111,7 @@ class NoteMap:
         self.redraw()
 
     def selected_take(self) -> Take | None:
-        return next((take for take in self.takes if take.source == self.selected), None)
+        return next((take for take in self.takes if take.key == self.selected), None)
 
     def look_at(self, left: float, span: float) -> None:
         span = min(self.duration, max(0.25, span))
@@ -209,8 +209,8 @@ class NoteMap:
             if take.left_out == "picks":
                 canvas.create_rectangle(box, outline=colors["slice"], fill=colors["surface"])
             else:
-                canvas.create_rectangle(box, fill=colors["rest" if take.left_out else "slice"],
-                                        width=0)
+                canvas.create_rectangle(box, width=0, fill=colors[
+                    "rest" if take.left_out else "filled" if take.shift else "slice"])
             self.drawn.append(take)
             boxes.append(box)
         self.boxes = np.array(boxes).reshape(-1, 4)
@@ -281,7 +281,11 @@ class NoteMap:
         """How many notes become slices, and why the others don't."""
         reasons = Counter(take.left_out for take in self.takes if take.left_out)
         by_hand, rest = reasons.pop("picks", 0), sum(reasons.values())
-        entries = [("slice", "slice", count_of(len(self.takes) - by_hand - rest, "slice"))]
+        filled = self.track.filled if self.track.lined_up else 0
+        entries = [("slice", "slice", count_of(
+            len(self.takes) - filled - by_hand - rest, "slice"))]
+        if filled:
+            entries.append(("filled", "filled", f"{filled} filled in"))
         if by_hand:
             entries.append(("surface", "slice", f"{by_hand} left out by you"))
         if rest:
@@ -290,6 +294,8 @@ class NoteMap:
         x = self.keys
         if self.track.hidden:
             entries.append(("", "", f"{self.track.hidden} left out, which this view hides"))
+        if self.track.filled > filled:
+            entries.append(("", "", f"{self.track.filled} filled in: see Slices, low to high"))
         for fill, outline, text in entries:
             if fill:
                 self.canvas.create_rectangle(x, y - 4, x + 8, y + 4, fill=colors[fill],

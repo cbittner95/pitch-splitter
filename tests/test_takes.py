@@ -3,7 +3,13 @@ import math
 import numpy as np
 
 from helpers import make_take, sine
-from pitch_splitter.takes import bend_range_cents_of, compute_overlap_ratios, rank_and_select
+from pitch_splitter.settings import Settings
+from pitch_splitter.takes import (
+    bend_range_cents_of,
+    compute_overlap_ratios,
+    fill_missing,
+    rank_and_select,
+)
 
 
 def test_rank_and_select_keeps_best_per_pitch_and_ties_by_time():
@@ -87,3 +93,39 @@ def test_bend_range_cents_of():
     assert bend_range_cents_of(None) is None
     assert bend_range_cents_of([]) is None
     assert math.isclose(bend_range_cents_of([-1, 0, 2]), 100.0, abs_tol=1e-6)
+
+
+def test_fill_missing():
+    def take(pitch, rank=1, overlap=0.0):
+        made = make_take(pitch, pitch * 100, sine(440, duration_s=0.01))
+        made.source, made.take_rank, made.overlap_ratio = (pitch, float(rank)), rank, overlap
+        made.why = "added by you"
+        return made
+
+    def fill(takes, **settings):
+        copies, too_far = fill_missing(takes, Settings(**settings))
+        return {copy.pitch: copy.shift for copy in copies}, too_far
+
+    takes = [take(62, rank=2), take(62), take(66, overlap=0.5), take(67)]
+    assert fill(takes) == ({63: 1, 64: 2, 65: -1}, [])  # 64: other notes overlap 62 less
+    takes[1].overlap_ratio = 0.6
+    assert fill(takes)[0][64] == -2
+    assert fill(takes, fill_range="octaves") == (
+        {60: -2, 61: -1, 63: 1, 64: -2, 65: -1, 68: 1, 69: 2, 70: 3, 71: 4, 72: 5}, [])
+    # From and To each replace one end, wherever the slices are.
+    assert fill(takes, fill_low=64) == ({64: -2, 65: -1}, [])
+    assert fill(takes, fill_range="octaves", fill_high=68)[0] == {
+        60: -2, 61: -1, 63: 1, 64: -2, 65: -1, 68: 1}
+    assert fill(takes, fill_low=80) == ({}, [])
+    assert fill(takes, fill_low=58, fill_max_shift=2) == (
+        {60: -2, 61: -1, 63: 1, 64: -2, 65: -1}, [58, 59])
+
+    # A C at the end is where the octave ends, and there's nothing above 127.
+    assert fill([take(60)], fill_range="octaves") == fill([take(60)]) == fill([]) == ({}, [])
+    assert max(fill([take(125)], fill_range="octaves")[0]) == 127
+
+    copy = fill_missing(takes, Settings(note_naming="standard"))[0][0]
+    assert (copy.note_name, copy.filled_from, copy.why) == ("D#4", takes[1].note_name, "")
+    assert copy.audio is takes[1].audio and copy.source == takes[1].source  # the best take's
+    assert copy.key == (62, 1.0, 63) and takes[1].key == (62, 1.0)
+    assert copy.processing is not takes[1].processing

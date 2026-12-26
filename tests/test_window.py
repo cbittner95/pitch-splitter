@@ -7,8 +7,9 @@ from pathlib import Path
 import pytest
 import soundfile as sf
 
+from conftest import FOUND
 from helpers import at, click, pump, rows_of, settle, sine, slices_of
-from pitch_splitter import detection
+from pitch_splitter import detection, processing
 from pitch_splitter.gui import window
 from pitch_splitter.gui.window import collect_inputs
 from pitch_splitter.settings import Settings
@@ -427,3 +428,53 @@ def test_note_names_change_everywhere(live_gui):
     panel.fill(Settings(min_note=60, note_naming="standard"))
     standard.invoke()
     assert panel.vars["min_note"].get() == "C4" and panel.settings().min_note == 60
+
+
+def test_notes_that_are_filled_in(live_gui, monkeypatch):
+    gui, moved = live_gui, []
+    monkeypatch.setattr(processing, "rubberband_shift", lambda x, _sr, semitones, _log: (
+        moved.append(semitones), x)[1])
+    gui.panel.vars["fill_missing"].set(True)
+    settle(gui)
+    # Between C3 and E3, which are the slices
+    assert [take.key for take in gui.plan.slices] == [
+        (60, 0.1), (60, 0.1, 61), (60, 0.1, 62), (64, 0.6, 63), (64, 0.6)]
+    assert gui.tables.tab(0, "text") == "Slices (5)"
+    assert gui.run_btn.cget("text") == "Export 5 slices"
+    assert gui.v_about.get().startswith("5 notes")  # that were found
+    tree = gui.slice_table.tree
+    assert [tree.set(row, "rank") for row in tree.get_children()] == [
+        "1 of 2", "from C3", "from C3", "from E3", "1 of 1"]
+    assert {take.key for take in gui.map.drawn} == set(FOUND)  # the picture is about the recording
+
+    # They can be heard, but not left out one by one.
+    copy = gui.takes[60, 0.1, 61]
+    gui.select(copy)
+    pump(gui, until=lambda: gui.sounds.playing)
+    assert moved == [1] and gui.toggle_btn.instate(["disabled"])
+    assert "filled in with C3" in gui.v_details.get()
+    gui.toggle(copy)
+    settle(gui)
+    assert gui.takes[60, 0.1, 61] and not gui.picks.get(gui.shown)
+
+    gui.switch_view("up")
+    gui.root.update()
+    settle(gui)
+    assert [take.pitch for take in gui.track.takes] == [60, 61, 62, 63, 64]
+    assert len(gui.map.drawn) == 5
+
+    # When a note is left out, it's filled in from others.
+    gui.toggle(gui.takes[60, 0.1])
+    settle(gui)
+    gui.toggle(gui.takes[60, 1.1])
+    settle(gui)
+    assert slices_of(gui) == [(64, 0.6)]
+    gui.panel.vars["fill_range"].set("octaves")
+    settle(gui)
+    assert [take.pitch for take in gui.plan.slices] == [*range(60, 73)]
+    gui.panel.vars["fill_low"].set("D3")
+    gui.panel.vars["fill_high"].set("F3")
+    settle(gui)
+    assert [take.pitch for take in gui.plan.slices] == [62, 63, 64, 65]
+    gui.panel.vars["fill_high"].set("C3")
+    assert gui.panel.read()[1] == {"fill_low": "Fill from must be <= Fill to"}

@@ -138,7 +138,7 @@ class Sounds:
     def _spot_now(self) -> Spot:
         track, take, *_rest = self.latest
         seconds = min(self._time_now(), self.playing[1])
-        return (take.source, seconds) if take else track.spot_at(seconds)
+        return (take.key, seconds) if take else track.spot_at(seconds)
 
     def _say(self, note: str) -> None:
         self.note = note
@@ -152,7 +152,7 @@ class Sounds:
     @staticmethod
     def _key(track: Track, take: Take, settings: Settings) -> tuple:
         """Tells whether a prepared take is still the one that's wanted."""
-        return (track.recording.path, track.recording.version, take.source, take.start_frame,
+        return (track.recording.path, track.recording.version, take.key, take.start_frame,
                 take.end_frame, str(settings))
 
     def _go_on(self) -> None:

@@ -3,9 +3,10 @@
 Pipeline: decode -> detect notes -> join split notes and leave out overtones ->
 [strongest note of each chord] -> filter -> estimate the key -> [pitch-correct
 whole recording, if stage=before] -> slice -> rank/select takes per pitch ->
-[noise gate] -> normalize -> compress -> [pitch-correct each slice, if
-stage=after] -> peak ceiling -> fades -> write WAVs, metadata.csv, <stem>.sfz
-and sampler_map.json.
+[copy takes to the pitches that have none] -> [noise gate] -> normalize ->
+compress -> [pitch-correct each slice, if stage=after, and move copies to their
+pitch] -> peak ceiling -> fades -> write WAVs, metadata.csv, <stem>.sfz and
+sampler_map.json.
 """
 
 import contextlib
@@ -41,7 +42,13 @@ from .listening import (
 from .notes import estimate_key, midi_to_note_name
 from .processing import correct_whole_recording
 from .settings import Settings
-from .takes import Take, bend_range_cents_of, compute_overlap_ratios, rank_and_select
+from .takes import (
+    Take,
+    bend_range_cents_of,
+    compute_overlap_ratios,
+    fill_missing,
+    rank_and_select,
+)
 from .version import SCHEMA_VERSION, __version__
 
 
@@ -211,8 +218,9 @@ def choose_notes(note_events: list, listener: Listener, s: Settings, log=print, 
 
 
 def cut_takes(choice: Choice, audio: np.ndarray, sr: int, s: Settings,
-              log=print) -> tuple[list[Take], list[Take]]:
-    """Cut the chosen notes out of the recording, and keep the best takes of each pitch.
+              log=print, warn=None) -> tuple[list[Take], list[Take]]:
+    """Cut the chosen notes out of the recording, keep the best takes of each pitch, and fill
+    in pitches that have none if the settings say so.
 
     Returns the takes that get a slice, in the order and with the names of their files,
     and a take for every other note, which says why that is left out."""
@@ -267,11 +275,20 @@ def cut_takes(choice: Choice, audio: np.ndarray, sr: int, s: Settings,
     if s.takes_per_pitch > 0:
         log(f"Takes kept:    {len(kept)} (best {s.takes_per_pitch} per pitch, "
             f"ranked by {s.rank_by})")
+    copies, too_far = fill_missing(kept, s) if s.fill_missing else ([], [])
+    if copies:
+        log(f"Filled in:     {len(copies)} missing note(s), {copies[0].note_name} to "
+            f"{copies[-1].note_name}, moved by up to {max(abs(t.shift) for t in copies)} "
+            "semitone(s)")
+    if too_far:
+        (warn or log)(f"{len(too_far)} missing note(s) not filled in, as no slice is within "
+                      f"{s.fill_max_shift} semitone(s): " + ", ".join(
+                          midi_to_note_name(pitch, s.note_naming) for pitch in too_far))
     # Sort by pitch, then by time, so slice indices follow the browser order.
-    kept.sort(key=lambda t: (t.pitch, t.start_frame))
+    kept = sorted([*kept, *copies], key=lambda t: (t.pitch, t.start_frame))
     for idx, t in enumerate(kept, start=1):
         t.filename = f"{t.pitch:03d}_{t.note_name}_{idx:03d}.wav"
-        if t.source in choice.picked:
+        if t.source in choice.picked and not t.shift:
             t.why = "added by you"
     for t in takes:
         if not t.filename:
@@ -302,6 +319,8 @@ def _slice_entry(t: Take, sr: int) -> dict:
         "bend_range_cents": (
             round(t.bend_range_cents, 1) if t.bend_range_cents is not None else None
         ),
+        "filled_from": t.filled_from or None,
+        "fill_shift_semitones": t.shift or None,
     }
 
 
@@ -350,7 +369,7 @@ def process(input_path: Path, parent_dir: Path, settings: Settings | None = None
         audio, global_offset, global_shift = correct_whole_recording(
             audio, sr, choice.notes, s, log, stage(0.4, 0.8))
         slicing = stage(0.8, 1.0)
-    takes, others = cut_takes(choice, audio, sr, s, log)
+    takes, others = cut_takes(choice, audio, sr, s, log, warn)
     if not takes:
         msg = (
             "No notes passed the filters."
@@ -375,7 +394,8 @@ def process(input_path: Path, parent_dir: Path, settings: Settings | None = None
         "notes_detected": len(note_events),
         "notes_passed_filters": len(choice.notes) - sum(
             take.left_out == "gate_threshold_db" for take in others),
-        "notes_kept": len(takes),
+        "notes_kept": sum(not take.shift for take in takes),
+        "notes_filled": sum(take.shift != 0 for take in takes),
         "estimated_key": choice.keys[0] if choice.key_is_clear else None,
         "global_pitch_offset_cents": None if global_offset is None else round(global_offset, 1),
         "global_pitch_shift_cents": None if global_shift is None else round(global_shift, 1),
@@ -389,7 +409,9 @@ def process(input_path: Path, parent_dir: Path, settings: Settings | None = None
             minutes, seconds = divmod(round(t.start_frame / sr, 2), 60)
             log(f"  [{idx:3d}/{len(takes)}] {t.filename:<16} {minutes:3.0f}:{seconds:05.2f} "
                 f"{(t.end_frame - t.start_frame) / sr:6.2f} s  conf {t.confidence:.2f}  "
-                f"overlap {t.overlap_ratio:4.0%}  take {t.take_rank}/{t.takes_at_pitch}")
+                f"overlap {t.overlap_ratio:4.0%}  " + (
+                    f"filled in from {t.filled_from} ({t.shift:+d})" if t.shift
+                    else f"take {t.take_rank}/{t.takes_at_pitch}"))
         log(f"Dry run:       would write {len(slices)} slice(s) (no files created)")
         return summary
 

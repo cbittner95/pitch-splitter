@@ -22,7 +22,7 @@ from pitch_splitter.processing import (
     pitch_correct,
     process_take,
 )
-from pitch_splitter.settings import Settings
+from pitch_splitter.settings import RAW_SETTINGS, Settings
 
 
 def test_measure_lufs_short_silent_and_non_finite():
@@ -234,3 +234,26 @@ def test_with_the_real_tools(tmp_path: Path, capsys):
     slices = {entry["midi_note"]: entry
               for entry in json.loads(capsys.readouterr().out)["slices"]}
     assert [slices[pitch]["start_time_s"] for pitch in scale] == pytest.approx(starts, abs=0.002)
+
+
+def test_notes_that_are_filled_in_are_moved_once(monkeypatch):
+    moved, measured = [], []
+    monkeypatch.setattr(processing, "rubberband_shift", lambda x, _sr, semitones, _log: (
+        moved.append(semitones), x * 1.5)[1])
+    monkeypatch.setattr(processing, "estimate_offset_cents", lambda _x, _sr, midi: (
+        measured.append(midi), offset)[1])
+    take = make_take(63, 0, sine(261.63, amp=0.9))
+    take.shift = 3
+    s = Settings(normalize_lufs=None, compress=False)
+    for offset, expected in ((20.0, 2.8), (2.0, 3), (None, 3)):
+        process_take(take, 44100, s)
+        assert moved.pop() == pytest.approx(expected) and not moved
+        assert take.processing["pitch_shift_cents"] == (-20 if offset == 20 else 0)
+    assert measured == [60, 60, 60]  # at the pitch that it still has
+
+    # It's moved without pitch correction too, and what that does to the peaks is dealt with.
+    for s in (Settings(**RAW_SETTINGS), Settings(pitch_correct_stage="before")):
+        out = process_take(take, 44100, s)
+        assert moved.pop() == 3 and not moved
+        assert np.abs(out).max() <= 10 ** (-1 / 20) + 1e-6
+    assert len(measured) == 3

@@ -12,7 +12,9 @@ from . import config
 from .notes import parse_note_name
 
 UNCHANGED = object()  # see Option.raw
-NOTE_LIMITS = ("min_note", "max_note")  # settings that are MIDI notes, and can be given by name
+# Pairs of settings that are the lowest and the highest of some MIDI notes
+NOTE_RANGES = (("min_note", "max_note"), ("fill_low", "fill_high"))
+NOTE_LIMITS = tuple(name for pair in NOTE_RANGES for name in pair)  # these can be given by name
 
 
 @dataclass(frozen=True)
@@ -180,6 +182,42 @@ class Settings:
              "peak (default: {default})",
         info="What makes a take better than others. The score weighs up confidence, how much it "
              "sounds alone (isolation), loudness (RMS), length and peak.")
+    fill_missing: bool = option(
+        config.FILL_MISSING, "Fill in missing notes (Rubber Band)", step="Filling in missing notes",
+        needs=("rubberband",), raw=False,
+        help="fill in notes of the chromatic scale that have no slice, with pitch-shifted copies "
+             "of the nearest slices; needs the rubberband CLI (default: {default})",
+        info="Gives notes without a slice a copy of the nearest one, moved to their pitch with "
+             "Rubber Band. Whatever else sounds in that slice moves along. To see and hear them, "
+             "choose one of the views of the slices above the picture.")
+    fill_range: str = option(
+        config.FILL_RANGE, "Which notes to fill in", called="Fill range", part_of="fill_missing",
+        choices={"gaps": "Between the lowest and highest slice",
+                 "octaves": "Out to the nearest C at both ends"},
+        help="gaps: fill in between the lowest and highest slice; octaves: also on to the nearest "
+             "C below and above them (default: {default})",
+        info="Where the filled-in scale starts and stops: at the lowest and highest slice, or at "
+             "the nearest C below and above them. From and To can change either end.")
+    fill_low: int | None = option(
+        config.FILL_LOW, "From", called="Fill from", part_of="fill_missing", low=0, high=127,
+        slider=Slider(21, 108, 1, off="auto"), metavar="NOTE",
+        help="start filling in at this MIDI number or note name, instead of where --fill-range "
+             "says",
+        info="Starts filling in at this note instead. Type a name such as C1 or F#4, or a MIDI "
+             "number. Slices below it stay.")
+    fill_high: int | None = option(
+        config.FILL_HIGH, "To", called="Fill to", part_of="fill_missing", low=0, high=127,
+        slider=Slider(21, 108, 1, off="auto"), metavar="NOTE",
+        help="stop filling in at this MIDI number or note name, instead of where --fill-range "
+             "says",
+        info="Stops filling in at this note instead. Type a name such as C1 or F#4, or a MIDI "
+             "number. Slices above it stay.")
+    fill_max_shift: int = option(
+        config.FILL_MAX_SHIFT, "Max shift", called="Max fill shift", part_of="fill_missing", low=1,
+        slider=Slider(1, 24, 1, "semitones"), metavar="SEMITONES",
+        help="leave a note missing if every slice is further away than this (default: {default})",
+        info="Leaves a note missing if the nearest slice is further away than this. The further a "
+             "slice is moved, the less natural it sounds.")
     gate_threshold_db: float | None = option(
         config.GATE_THRESHOLD_DB, "Noise gate", high=0, raw=None, leaves_out="too quiet",
         slider=Slider(-100, 0, 1, "dBFS", off="off"), metavar="DB",
@@ -383,9 +421,15 @@ def check_settings(values: dict, label=setting_label) -> Settings:
               if name in NOTE_LIMITS and isinstance(value, str) else value
               for name, value in values.items()}
     s = Settings(**{name: check_setting(name, value, label) for name, value in values.items()})
-    if s.min_note is not None and s.max_note is not None and s.min_note > s.max_note:
-        raise ValueError(f"{label('min_note')} must be <= {label('max_note')}")
+    for low, high in NOTE_RANGES:
+        if is_backwards(getattr(s, low), getattr(s, high)):
+            raise ValueError(f"{label(low)} must be <= {label(high)}")
     return s
+
+
+def is_backwards(low: int | None, high: int | None) -> bool:
+    """Whether a range of notes ends before it starts. (None is no limit.)"""
+    return low is not None and high is not None and low > high
 
 
 def settings_from_dict(data: dict) -> Settings:

@@ -17,6 +17,7 @@ CSV_COLUMNS = [
     "confidence", "take_rank", "takes_at_pitch", "score", "rms_db", "peak_db",
     "lufs_before", "gain_db", "comp_max_gr_db", "comp_makeup_db", "pitch_offset_cents",
     "pitch_shift_cents", "peak_limit_db", "lufs_after", "overlap_ratio", "bend_range_cents",
+    "filled_from", "fill_shift_semitones",
 ]
 
 
@@ -127,6 +128,9 @@ def write_sampler_map(
                 "confidence": round(t.confidence, 4),
                 "overlap_ratio": round(t.overlap_ratio, 4),
             }
+            if t.shift:
+                entry["filled_from"] = t.filled_from
+                entry["fill_shift_semitones"] = t.shift
             if export_mode == "velocity":
                 entry["lovel"] = lovel
                 entry["hivel"] = hivel

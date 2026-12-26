@@ -128,6 +128,9 @@ def build_parser(json_mode: bool = False) -> argparse.ArgumentParser:
                         "or layers); same as --takes-per-pitch 1, and also applies with --raw")
     add_flags(g, "rank_by")
 
+    g = parser.add_argument_group("filling in missing notes")
+    add_flags(g, "fill_missing", "fill_range", "fill_low", "fill_high", "fill_max_shift")
+
     g = parser.add_argument_group(
         "processing (on by default with conservative settings)")
     g.add_argument("--raw", action="store_true",
@@ -188,6 +191,7 @@ def settings_from_args(args: argparse.Namespace,
 
     given = {name for name in OPTIONS if getattr(args, name) is not None}
     for step, what, why in (
+            ("fill_missing", "fill options", "filling in missing notes"),
             ("normalize_lufs", "--max-gain-db", "normalization"),
             ("compress", "compressor options", "compression"),
             ("pitch_correct", "pitch-correction options", "pitch correction")):

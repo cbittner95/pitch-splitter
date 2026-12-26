@@ -12,6 +12,7 @@ from ..config import NORMALIZE_LUFS, NOTE_NAMING
 from ..notes import midi_to_note_name, parse_note_name
 from ..settings import (
     NOTE_LIMITS,
+    NOTE_RANGES,
     OPTIONS,
     RAW_SETTINGS,
     TOOLS,
@@ -19,6 +20,7 @@ from ..settings import (
     Settings,
     check_setting,
     drop_unavailable_steps,
+    is_backwards,
     missing_tools,
     read_preset,
     setting_label,
@@ -37,7 +39,8 @@ TABS = {
     "Level": ("gate_threshold_db", "normalize_lufs", "max_gain_db", "compress",
               "comp_threshold_db", "comp_ratio", "comp_attack_ms", "comp_release_ms",
               "comp_makeup_db", "peak_ceiling_db", "true_peak"),
-    "Pitch": ("pitch_correct", "pitch_correct_stage", "pitch_tolerance_cents", "skip_bend_cents"),
+    "Pitch": ("pitch_correct", "pitch_correct_stage", "pitch_tolerance_cents", "skip_bend_cents",
+              "fill_missing", "fill_range", "fill_low", "fill_high", "fill_max_shift"),
     "Export": ("note_naming", "zone_mode", "export_mode", "ampeg_release_s", "write_metadata",
                "write_sampler_map", "write_sfz"),
 }
@@ -76,7 +79,7 @@ class SettingsPanel:
                      for name, option in OPTIONS.items()}
         self.normalize = tk.BooleanVar(self.window)  # whether normalize_lufs is on
         self.v_preset = tk.StringVar(self.window)
-        self.limits_naming = NOTE_NAMING  # what Min and Max note are written in
+        self.limits_naming = NOTE_NAMING  # what settings that are notes are written in
 
         self.frame.rowconfigure(1, weight=1)
         self._build_presets().grid(row=0, column=0, sticky="ew", pady=(0, 6))
@@ -260,7 +263,8 @@ class SettingsPanel:
             try:
                 return settings_from_dict(values), {}
             except ValueError as exc:  # each is fine, but not together
-                problems["min_note"] = str(exc)
+                problems[next(low for low, high in NOTE_RANGES
+                              if is_backwards(values[low], values[high]))] = str(exc)
         return None, problems
 
     def settings(self) -> Settings:
@@ -271,7 +275,7 @@ class SettingsPanel:
         return settings
 
     def _rename_limits(self, *_) -> None:
-        """Keep Min and Max note at the same notes when those get other names."""
+        """Keep settings that are notes at the same notes when those get other names."""
         before, self.limits_naming = self.limits_naming, self.naming
         if before == self.naming:  # which was chosen already
             return

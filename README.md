@@ -44,7 +44,7 @@ Optional system tools:
 | Tool | Needed for | macOS | Debian/Ubuntu |
 | --- | --- | --- | --- |
 | ffmpeg | M4A/AAC, Opus, WMA, video files, and anything else soundfile can't read | `brew install ffmpeg` | `sudo apt install ffmpeg` |
-| Rubber Band CLI | `--pitch-correct` (alongside `librosa`) | `brew install rubberband` | `sudo apt install rubberband-cli` |
+| Rubber Band CLI | `--pitch-correct` (alongside `librosa`) and `--fill-missing` | `brew install rubberband` | `sudo apt install rubberband-cli` |
 | tkinter | the GUI only | included with python.org Python | `sudo apt install python3-tk` |
 
 If `pyloudnorm`, `librosa`, or Rubber Band is missing, the default normalization
@@ -97,6 +97,11 @@ are blue, and the others gray. Hollow ones were left out by you.
     are in order of time. **With processing** applies to them too, so the first time
     takes a moment for each slice. Notes that are left out are hidden, but still in
     the **Left out** list, where you can add them.
+
+  Notes that are [filled in](#filling-in-missing-notes-off-by-default) are only in the
+  last two, in a paler blue, as they have no time of their own in the recording. The
+  **Slices** list has them too. They follow the settings and the other slices, so they
+  can't be left out one by one.
 
   This doesn't change what a run writes. While a sound plays, changes of the
   settings count from the next time on.
@@ -246,9 +251,32 @@ the metadata). `score` is a weighted mix of confidence (0.30), isolation
 `1 - overlap_ratio` (0.30), RMS (0.20), duration (0.15, capped at 4 s) and peak
 (0.05). The weights are `SCORE_WEIGHTS` in `pitch_splitter/config.py`.
 
+### Filling in missing notes (off by default)
+
+`--fill-missing` gives every note of the chromatic scale a WAV: notes without a slice
+get a copy of the nearest one, moved to their pitch with Rubber Band.
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--fill-missing` / `--no-fill-missing` | off | Fill in notes that have no slice. Needs the Rubber Band CLI. |
+| `--fill-range` | `gaps` | `gaps`: between the lowest and highest slice. `octaves`: also on to the nearest C below and above them. |
+| `--fill-low` / `--fill-high` | from `--fill-range` | Start or stop at this MIDI number or note name instead. Slices outside of that stay. |
+| `--fill-max-shift` | 12 | Leave a note missing, with a warning, if every slice is more than this many semitones away |
+
+- The copy is made of the best take of the nearest note. If two are equally near, it's
+  the one that other notes overlap less, because whatever else sounds in a slice is
+  moved along with it.
+- Copies get the same processing as other slices. Pitch correction and the move are
+  done in one go.
+- A note that you leave out by hand, or that a setting leaves out, counts as missing.
+- The `.sfz` instrument plays all keys in its range anyway (with `--zone-mode spread`), by
+  speeding slices up or slowing them down. Filling in keeps their length and timbre,
+  and is for everything that uses the WAVs themselves.
+
 ### Processing (on by default, conservative settings)
 
-Order: noise gate → loudness normalization → compression → pitch correction →
+Order: noise gate → loudness normalization → compression → pitch correction (and
+moving notes that are [filled in](#filling-in-missing-notes-off-by-default)) →
 peak ceiling → fades.
 
 | Option | Default | Meaning |
@@ -298,7 +326,8 @@ from a mix, overlapping notes can make the reading less precise.
 
 The JSON has `version`, `schema_version`, `dry_run`, `output_dir`, `decoder`,
 `metadata_csv`, `sfz`, `sampler_map`, `notes_detected`, `notes_passed_filters`,
-`notes_kept`, `estimated_key` (such as `"F# minor"`, or null when it isn't
+`notes_kept`, `notes_filled` (how many were filled in, which `notes_kept` leaves
+out), `estimated_key` (such as `"F# minor"`, or null when it isn't
 clear), `global_pitch_offset_cents`/`global_pitch_shift_cents` (set with
 `--pitch-correct-stage before`), `settings`, `warnings` (skipped steps, ignored
 flags, or empty-result notices) and a `slices` list. Its entries have the
@@ -327,7 +356,9 @@ is overwritten) containing:
   followed by `take_rank`, `takes_at_pitch`, `score`, `rms_db`, `peak_db`,
   the processing columns (`lufs_before`, `gain_db`, `comp_max_gr_db`,
   `comp_makeup_db`, `pitch_offset_cents`, `pitch_shift_cents`, `peak_limit_db`,
-  `lufs_after`), plus `overlap_ratio` and `bend_range_cents`.
+  `lufs_after`), plus `overlap_ratio` and `bend_range_cents`. For notes that were
+  filled in, `filled_from` and `fill_shift_semitones` say which note they are a copy of
+  and how far it was moved. All but their name, pitch and processing is about that note.
 - **`<input_stem>.sfz`**: one `<group>` per root note with `lokey`/`hikey`/
   `pitch_keycenter`. Several takes of a note become round robins
   (`seq_length`/`seq_position`, best take first) or velocity layers
@@ -373,7 +404,7 @@ music in one major or minor key.
 | `audio.py` | Finding and reading recordings |
 | `detection.py` | Finding notes with basic-pitch |
 | `listening.py` | What a listener would hear: overtones, split notes, chords |
-| `takes.py` | Rating the takes of each note |
+| `takes.py` | Rating the takes of each note, and filling in notes that have none |
 | `processing.py` | Noise gate, loudness, compression, pitch correction and fades |
 | `export.py` | Writing `metadata.csv`, `sampler_map.json` and the `.sfz` instrument |
 | `notes.py` | Names of notes and keys |
