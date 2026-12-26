@@ -417,12 +417,13 @@ def test_note_names_change_everywhere(live_gui):
     settle(gui)
     tab, ableton = panel.controls["note_naming"]
     standard = tab.winfo_children()[1]
-    for button, low in ((standard, "C4"), (ableton, "C3")):
-        button.invoke()
+    for button, low in ((standard, "C4"), (standard, "C4"), (ableton, "C3"), (ableton, "C3")):
+        button.invoke()  # a second click on the same one changes nothing
         settle(gui)
         assert (panel.vars["min_note"].get(), panel.vars["max_note"].get()) == (low, "72")
         assert panel.settings().min_note == 60
         assert rows_of(gui.slice_table)[0][2] == low
     # A preset brings its own names.
     panel.fill(Settings(min_note=60, note_naming="standard"))
+    standard.invoke()
     assert panel.vars["min_note"].get() == "C4" and panel.settings().min_note == 60

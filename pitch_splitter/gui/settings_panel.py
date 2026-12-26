@@ -72,6 +72,7 @@ class SettingsPanel:
                 self.window) for field in fields(Settings) if field.name != "dry_run"}
         self.normalize = tk.BooleanVar(self.window)  # whether normalize_lufs is on
         self.v_preset = tk.StringVar(self.window)
+        self.limits_naming = NOTE_NAMING  # what Min and Max note are written in
 
         self.frame.rowconfigure(1, weight=1)
         self._build_presets().grid(row=0, column=0, sticky="ew", pady=(0, 6))
@@ -273,6 +274,7 @@ class SettingsPanel:
         if s.normalize_lufs is None:  # off: offer the default target for when it's switched on
             s.normalize_lufs = NORMALIZE_LUFS if NORMALIZE_LUFS is not None else -18.0
         self.vars["note_naming"].set(s.note_naming)  # first, as notes are shown by name
+        self.limits_naming = s.note_naming
         for name, var in self.vars.items():
             var.set(self._text_of(name, getattr(s, name), s.note_naming))
         return warnings
@@ -338,7 +340,9 @@ class SettingsPanel:
 
     def _rename_limits(self) -> None:
         """Keep Min and Max note at the same notes when those get other names."""
-        before = "standard" if self.naming == "ableton" else "ableton"
+        before, self.limits_naming = self.limits_naming, self.naming
+        if before == self.naming:  # which was chosen already
+            return
         for var in (self.vars["min_note"], self.vars["max_note"]):
             with contextlib.suppress(ValueError):
                 if not var.get().strip().isdigit():
