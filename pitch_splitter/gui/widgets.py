@@ -272,6 +272,7 @@ class SliderRow:
                 note = self.read(self.var.get()) + step
                 self.var.set(self.show(min(127, max(0, note))))
                 self.field.selection_range(0, "end")  # as Tk does with numbers
+                self.field.icursor("end")
         return "break"
 
     def _reset(self, _event) -> str:
