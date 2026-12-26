@@ -77,6 +77,24 @@ The steps:
      more. A glide at the end of a question then hardly changes it.
 4. Move the whole word to the nearest note, or to a chosen key, keeping its formants.
 
+These should be options, not fixed one way or the other. As in this tool, each would be a
+setting with a default, on the command line, in the window and in presets. The defaults are
+only suggestions:
+
+| Option | Choices | Default |
+| --- | --- | --- |
+| What to cut by | word, phrase | word |
+| Tuning | off, nearest note, a chosen key for each word | nearest note |
+| How to find a word's pitch | weighted median, plain average, its longest steady part | weighted median |
+| Melody within a word | keep (sounds spoken), flatten (sounds sung), or anything between | keep |
+| Formants | keep, or let them move with the pitch | keep |
+| Several words on one note | take turns, move to free keys nearby, keep only the best | take turns |
+| Words without a clear pitch | put on spare keys untuned, tune anyway, leave out | spare keys |
+| Order of the keys | by pitch, or in the order spoken | by pitch |
+
+What a setting decides for all words should also be possible to change for a single one, as
+notes can be added or left out by hand here.
+
 Better as a tool of its own than as a mode of this one:
 
 - Nearly everything here is about pitch: a slice *is* a note, takes are ranked per pitch, the
@@ -97,9 +115,5 @@ To keep in mind:
   cut by phrase instead of by word.
 - `estimate_offset_cents()` can't do step 3 as it is: it only looks close to a note that is
   already known. `rubberband_shift()` can do step 4.
-- Moving a word as a whole keeps its melody, so it still sounds spoken. "Flatten pitch"
-  (above) would make it sound sung.
-- Many words will land on the same few notes, as a voice mostly stays within a small range.
-  They could take turns on that key, or move to free keys nearby.
-- Some words have no clear pitch, such as whispered or very short ones. They could keep
-  their sound and go on keys that are left, like a drum kit.
+- Many words will land on the same few notes, as a voice mostly stays within a small range,
+  so the option for several words on one note matters more than it seems.
