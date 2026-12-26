@@ -300,7 +300,7 @@ class Settings:
     write_metadata: bool = option(
         config.WRITE_METADATA, "Write metadata.csv", same_slices=True,
         help="write metadata.csv (default: {default})",
-        info="Where to write the details of every slice, as a table.")
+        info="The details of every slice, as a table.")
     write_sampler_map: bool = option(
         config.WRITE_SAMPLER_MAP, "Write sampler_map.json", same_slices=True,
         help="write sampler_map.json (default: {default})",
