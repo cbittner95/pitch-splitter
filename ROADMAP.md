@@ -117,3 +117,34 @@ To keep in mind:
   already known. `rubberband_shift()` can do step 4.
 - Many words will land on the same few notes, as a voice mostly stays within a small range,
   so the option for several words on one note matters more than it seems.
+
+### Another mode of it: a phrase as a sample
+
+Sometimes a word or a few words make a little melody of their own. Then the phrase itself is
+the sample, as a vocal hook or loop in electronic music, rather than material for an
+instrument. This mode keeps it whole, with its natural melody, and writes a clip that's ready
+to use.
+
+- **Find candidates:** cut by phrase, and list first those that sound most like a melody:
+  clearly pitched, with steady notes and a range that's wider than flat speech. The user
+  listens and chooses, or marks a phrase by hand.
+- **Find its key and tempo**, as far as it has any, and put them in the file name.
+
+As above, these should be options with a default:
+
+| Option | Choices | Default |
+| --- | --- | --- |
+| Melody | as spoken, move the phrase as a whole to fit a key, pull each note to a scale | as spoken |
+| How strongly to pull notes to the scale | 0-100% | to be found by ear |
+| Length | as spoken, or stretched to a number of beats at a chosen tempo | as spoken |
+| Loop | off, or on with a short crossfade | off |
+| Output | one clip, the clip cut at its syllables or words, or both | one clip |
+
+To keep in mind:
+
+- Stretching is the same work as under "Changing the length of slices", and would be shared.
+- Pulling each note to a scale needs a pitch shift that changes within the clip. The Rubber
+  Band command line has `--pitchmap` for that, and `--timemap` for moving syllables onto the
+  beat. Neither has been tried here.
+- Speech has no steady tempo, so an estimate will often be wrong. It has to be easy to
+  correct by hand.
