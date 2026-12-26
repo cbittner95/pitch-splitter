@@ -86,7 +86,20 @@ are blue, and the others gray. Hollow ones were left out by you.
   you hear the recording itself. (This uses a player that the system has:
   `afplay`, `pw-play`, `paplay`, `aplay`, `ffplay` or SoX, and nothing extra on
   Windows.)
-- **Click the waveform** to hear the recording from there.
+- **Click the waveform** to play from there. With no note selected, **Play** starts
+  at the left edge of the picture.
+- **The list next to Live preview** chooses what the picture shows, and what plays:
+  - **Whole recording**.
+  - **Mute all but slices**: the recording itself, but silent wherever there's no
+    slice. Those parts of the waveform are pale.
+  - **Slices, low to high** and **Slices, high to low**: nothing but the slices, one
+    after another by pitch, with a short pause between them. Takes of the same pitch
+    are in order of time. **With processing** applies to them too, so the first time
+    takes a moment for each slice. Notes that are left out are hidden, but still in
+    the **Left out** list, where you can add them.
+
+  This doesn't change what a run writes. While a sound plays, changes of the
+  settings count from the next time on.
 - **The mouse wheel** zooms, and with Shift it moves sideways. So does dragging.
 - **Slices** and **Left out** list the same notes. Click a heading to sort them,
   and a tick box to add a note or leave it out. **Show setting** goes to the
@@ -97,7 +110,7 @@ are blue, and the others gray. Hollow ones were left out by you.
 
 | Key | What it does |
 | --- | --- |
-| Space | Play the selected note, or else the recording. Stop with Space or Esc. |
+| Space | Play the selected note, or else what the picture shows. Stop with Space or Esc. |
 | Arrow keys | Go to the next note, or to a higher or lower one (after a click in the picture) |
 | Return, Delete | Leave the selected note out, or add it |
 | Ctrl+O, Ctrl+S, Ctrl+Return | Choose files, save a preset, export (on a Mac: Command) |

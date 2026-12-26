@@ -9,15 +9,15 @@ from ..config import NOTE_NAMING
 from ..notes import NOTE_NAMES, midi_to_note_name
 from ..settings import OPTIONS
 from ..takes import Take
-from .recording import Recording
 from .style import DARK, LIGHT
 from .texts import clock, count_of, describe_take
+from .track import Track
 
 
 class NoteMap:
-    """A picture of a recording: its waveform, and below that every note found in it, by
-    time and pitch. Notes that become slices are blue, the others gray, and those that the
-    user left out are hollow.
+    """A picture of a Track: its waveform, and below that every note in it, by time and
+    pitch. Notes that become slices are blue, the others gray, and those that the user left
+    out are hollow. If some of the track is muted, the waveform is blue where it isn't.
 
     It shows the seconds from `left` to `right`. Its callbacks are select(take) for a click
     on a note (or beside them: None), toggle(take) for a double click, and listen(seconds)
@@ -52,11 +52,12 @@ class NoteMap:
         self.drawn: list[Take] = []
         self.boxes = np.zeros((0, 4))
         self.pointed: Take | None = None
-        self.takes: list[Take] = []
+        self.track = Track(None, [])
+        self.left, self.right = 0.0, 0.0
         self.naming = NOTE_NAMING
         self.selected: tuple[int, float] | None = None  # a take's source
         self.message, self.progress, self.action = "", None, None
-        self.show_recording(None)
+        self.redraw()
         for event, action in (
                 ("<Configure>", lambda _event: self.redraw()),
                 ("<<LightAqua>>", lambda _event: self.redraw()),  # when a Mac's colors change
@@ -73,16 +74,24 @@ class NoteMap:
             self.canvas.bind(event, action)
 
     # -- what it shows
-    def show_recording(self, recording: Recording | None) -> None:
-        self.recording = recording
-        self.duration = recording.duration if recording else 0.0
-        self.takes = []
-        self.left, self.right = 0.0, self.duration
-        self.redraw()
+    @property
+    def takes(self) -> list[Take]:
+        return self.track.takes
 
-    def show_notes(self, takes: list[Take], naming: str, selected) -> None:
-        self.takes, self.naming, self.selected = takes, naming, selected
-        self.redraw()
+    @property
+    def duration(self) -> float:
+        return self.track.duration
+
+    def show(self, track: Track, naming: str, selected) -> None:
+        """Show a track: all of it, or the same part as before if it's still about the same."""
+        before, whole = self.track, (self.left, self.right) == (0.0, self.duration)
+        self.track, self.naming, self.selected = track, naming, selected
+        if whole or track.recording is not before.recording or (
+                track.view != before.view and (track.lined_up or before.lined_up)):
+            self.left, self.right = 0.0, self.duration
+            self.redraw()
+        else:
+            self.look_at(self.left, self.right - self.left)
 
     def say(self, message: str, progress: float | None = None, action=None) -> None:
         """Show a message while there are no notes, and how far finding them is. `action` is
@@ -98,7 +107,7 @@ class NoteMap:
             start, _y, end, _y = self._sides_of(take, 0, 0)
             if end < self.keys or start > self.width:
                 span = self.right - self.left
-                self.look_at(take.start_frame / self.recording.sr - span / 4, span)
+                self.look_at(self.track.start_of(take) - span / 4, span)
         self.redraw()
 
     def selected_take(self) -> Take | None:
@@ -233,8 +242,9 @@ class NoteMap:
 
     def _sides_of(self, take: Take, upper: float, lower: float) -> tuple[float, ...]:
         """The box that a take fills between two heights."""
-        return (self.x_of(take.start_frame / self.recording.sr), upper,
-                self.x_of(take.end_frame / self.recording.sr), lower)
+        start = self.track.start_of(take)
+        return (self.x_of(start), upper,
+                self.x_of(start + (take.end_frame - take.start_frame) / self.track.sr), lower)
 
     def _draw_times(self, colors: dict) -> None:
         step = next((step for step in self.TICKS if step * self.scale >= 60), self.TICKS[-1])
@@ -247,17 +257,25 @@ class NoteMap:
                                         font="TkSmallCaptionFont")
 
     def _draw_waveform(self, colors: dict) -> None:
-        peaks, peak_s = self.recording.peaks, self.recording.peak_s
+        if self.track.view == "all":
+            self._draw_peaks(self.track.peaks, colors["rest"])
+            return
+        if not self.track.lined_up:
+            self._draw_peaks(self.track.recording.peaks, colors["muted"])
+        self._draw_peaks(self.track.peaks, colors["slice"])
+
+    def _draw_peaks(self, peaks: np.ndarray, color: str) -> None:
+        loudest, peak_s = self.track.recording.peaks.max(), self.track.recording.peak_s
         shown = peaks[int(self.left / peak_s):math.ceil(self.right / peak_s)]
         columns = min(self.width - self.keys, shown.size)
         if columns < 2:
             return
         levels = np.maximum.reduceat(shown, np.arange(columns) * shown.size // columns)
-        reach = 0.5 + levels / max(1e-9, float(peaks.max())) * (self.wave / 2 - 5)
+        reach = 0.5 + levels / max(1e-9, float(loudest)) * (self.wave / 2 - 5)
         x, middle = np.linspace(self.keys, self.width, columns), self.ruler + self.wave / 2
         above, below = np.stack([x, middle - reach], axis=1), np.stack([x, middle + reach], axis=1)
         self.canvas.create_polygon(np.concatenate([above, below[::-1]]).ravel().tolist(),
-                                   fill=colors["rest"])
+                                   fill=color)
 
     def _draw_legend(self, y: float, colors: dict) -> None:
         """How many notes become slices, and why the others don't."""
@@ -270,10 +288,14 @@ class NoteMap:
             entries.append(("rest", "rest", f"{rest} left out: " + ", ".join(
                 f"{number} {OPTIONS[name].leaves_out}" for name, number in reasons.most_common())))
         x = self.keys
+        if self.track.hidden:
+            entries.append(("", "", f"{self.track.hidden} left out, which this view hides"))
         for fill, outline, text in entries:
-            self.canvas.create_rectangle(x, y - 4, x + 8, y + 4, fill=colors[fill],
-                                         outline=colors[outline])
-            label = self.canvas.create_text(x + 13, y, anchor="w", text=text, fill=colors["dim"],
+            if fill:
+                self.canvas.create_rectangle(x, y - 4, x + 8, y + 4, fill=colors[fill],
+                                             outline=colors[outline])
+                x += 13
+            label = self.canvas.create_text(x, y, anchor="w", text=text, fill=colors["dim"],
                                             font="TkSmallCaptionFont")
             x = self.canvas.bbox(label)[2] + 16
 
@@ -308,7 +330,7 @@ class NoteMap:
         box = next(box for other, box in zip(self.drawn, self.boxes) if other is take)
         self._draw_ring(box, 1, "pointed")
         label = self.canvas.create_text(
-            0, 0, anchor="nw", text=describe_take(take, self.recording.sr, "\n"), width=400,
+            0, 0, anchor="nw", text=describe_take(take, self.track.sr, "\n"), width=400,
             fill=self.colors["surface"], font="TkSmallCaptionFont", tags="pointed")
         _left, _upper, wide, tall = self.canvas.bbox(label)
         left = min(max(self.keys + 6, x - wide / 2), self.width - wide - 8)
@@ -376,16 +398,16 @@ class NoteMap:
         now = self.selected_take()
         if not self.takes:
             return
-        in_order = sorted(self.takes, key=lambda take: (take.start_frame, take.pitch))
+        start_of = self.track.start_of
+        in_order = sorted(self.takes, key=lambda take: (start_of(take), take.pitch))
         if now is None:
-            take = next((take for take in in_order
-                         if take.start_frame / self.recording.sr >= self.left), in_order[-1])
+            take = next((take for take in in_order if start_of(take) >= self.left), in_order[-1])
         elif later:
             place = next(i for i, take in enumerate(in_order) if take is now) + later
             take = in_order[min(max(place, 0), len(in_order) - 1)]
         else:
             def far(take: Take) -> tuple:
-                apart = abs(take.start_frame - now.start_frame) / self.recording.sr
+                apart = abs(start_of(take) - start_of(now))
                 return apart > 0.5, abs(take.pitch - now.pitch), apart
             take = min((take for take in self.takes if (take.pitch - now.pitch) * higher > 0),
                        key=far, default=now)

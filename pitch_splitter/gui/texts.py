@@ -4,7 +4,7 @@ from ..takes import Take
 
 # What the Info box says when there's nothing else to say
 TIPS = ("Click a note to hear it. Double-click it to add it or leave it out. Click the waveform "
-        "to hear the recording from there. The mouse wheel zooms, and dragging moves the "
+        "to play from there. The mouse wheel zooms, and dragging moves the "
         "picture.")
 
 

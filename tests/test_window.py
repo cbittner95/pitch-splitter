@@ -253,7 +253,7 @@ def test_files(live_gui, tmp_path: Path, monkeypatch):
 
     gui.file_box.current(1)
     gui.file_box.event_generate("<<ComboboxSelected>>")
-    assert gui.root.title() == "Pitch Splitter – second.wav" and gui.map.recording is None
+    assert gui.root.title() == "Pitch Splitter – second.wav" and gui.map.track.recording is None
     settle(gui)
     assert gui.recording.path.name == "second.wav" and "48 kHz stereo" in gui.v_about.get()
     assert (72, 2.1) not in slices_of(gui) and gui.undo_btn.instate(["disabled"])

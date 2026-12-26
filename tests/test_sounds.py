@@ -1,6 +1,7 @@
 import os
 import re
 import shutil
+import threading
 import time
 from pathlib import Path
 
@@ -148,3 +149,151 @@ def test_player(tmp_path: Path, monkeypatch):
     assert player.fault() == "no speakers" and player.fault() == ""
     monkeypatch.setattr(shutil, "which", lambda _name: None)
     assert os.name == "nt" or not Player().available
+
+
+def test_hearing_only_the_slices(live_gui, tmp_path: Path):
+    gui = live_gui
+    player, recording = gui.sounds.player, sf.read(str(tmp_path / "clip.wav"), always_2d=True)[0]
+    gui.panel.vars["takes_per_pitch"].set("0")
+    settle(gui)
+    takes = [gui.takes[source] for source in ((60, 0.1), (60, 1.1), (64, 0.6))]
+
+    def hear(start=0.0):
+        gui.listen(start)
+        pump(gui, until=lambda: gui.sounds.playing)
+        return player.played[-1]
+
+    # In their places, with silence instead of everything else
+    gui.switch_view("muted")
+    sound = hear()
+    assert sound.shape == recording.shape
+    silent = np.ones(len(sound), bool)
+    for take in takes:
+        silent[take.start_frame:take.end_frame] = False
+        middle = slice(take.start_frame + 500, take.end_frame - 500)  # away from the fades
+        assert np.allclose(sound[middle], recording[middle], atol=1e-4)
+        assert abs(sound[take.start_frame]) < 1e-4 and abs(sound[take.end_frame - 1]) < 1e-4
+    assert not sound[silent].any()
+    assert np.allclose(hear(0.7), sound[30870:], atol=1e-4)
+    assert not gui.sounds.ready  # nothing had to be processed
+
+    # Lined up by pitch, as a run would write them
+    gui.switch_view("up")
+    sound = hear()
+    settings = gui.panel.settings()
+    pause, first = np.zeros((4410, 1)), 0
+    for take in takes:
+        written = process_take(take, 44100, settings)
+        assert np.allclose(sound[first:first + len(written)], np.clip(written, -1, 1), atol=1e-4)
+        first += len(written)
+        assert np.array_equal(sound[first:first + 4410], pause[:len(sound) - first])
+        first += 4410
+    assert len(sound) == first - 4410 and len(gui.sounds.ready) == 3
+    # The playhead goes on to where the next slice is in the picture.
+    pump(gui, until=lambda: gui.map.playhead and gui.map.playhead > 0.55)
+    assert gui.sounds.spot[0] == (60, 1.1) and gui.sounds.spot[1] > 1.1
+    assert np.allclose(hear(0.7), sound[30870:], atol=1e-4)  # from the middle of one
+    gui.switch_view("down")
+    pump(gui, until=lambda: gui.sounds.playing)
+    assert len(hear()) == len(sound) and len(gui.sounds.ready) == 3  # they were ready
+    last = takes[2].end_frame - takes[2].start_frame
+    assert np.array_equal(player.played[-1][:last], sound[-last:])
+
+    # Without processing. Clicking one plays only that.
+    gui.v_processed.set(False)
+    middle = slice(500, 10000)
+    assert np.allclose(hear()[middle], takes[2].audio[middle], atol=1e-4)
+    gui.select(takes[0])
+    pump(gui, until=lambda: gui.sounds.playing)
+    assert len(player.played[-1]) == len(takes[0].audio) and gui.sounds.spot is None
+    pump(gui, until=lambda: gui.map.playhead)
+    assert gui.map.playhead >= gui.track.start_of(takes[0])
+
+
+def test_changing_the_view_while_it_plays(live_gui):
+    gui = live_gui
+    player = gui.sounds.player
+    gui.listen(0.7)
+    pump(gui, until=lambda: gui.sounds.playing)
+    gui.switch_view("muted")  # goes on from there
+    pump(gui, until=lambda: gui.sounds.playing)
+    assert len(player.played) == 2 and 0.7 < gui.sounds.playing[0] < 2
+    assert len(player.played[1]) == round((3 - gui.sounds.playing[0]) * 44100)
+    gui.switch_view("up")  # where the same moment can be in several slices, or in none
+    assert not gui.sounds.busy
+
+    gui.listen(0.6)
+    pump(gui, until=lambda: gui.sounds.playing)
+    assert gui.sounds.spot[0] == (64, 0.6)
+    gui.switch_view("all")
+    pump(gui, until=lambda: gui.sounds.playing)
+    assert 0.6 < gui.sounds.playing[0] < 1.2  # where that slice comes from
+
+    # A note that's left out by now is no longer in the picture, but its sound goes on.
+    gui.switch_view("up")
+    gui.listen(0.0)
+    pump(gui, until=lambda: gui.sounds.playing)
+    gui.toggle(gui.takes[60, 0.1])
+    count = len(player.played)
+    settle(gui)
+    assert gui.track.find(((60, 0.1), 0.2)) is None and gui.track.find(((60, 1.1), 1.2)) < 0.2
+    assert gui.sounds.latest[0] is not gui.track and len(player.played) == count
+
+
+def test_preparing_many_slices(live_gui, monkeypatch):
+    gui = live_gui
+    gui.panel.vars["takes_per_pitch"].set("0")
+    settle(gui)
+    gui.switch_view("up")
+    begun, go_on = [], threading.Event()
+
+    def slowly(take, *args):
+        begun.append(take.source)
+        assert go_on.wait(20)
+        return process_take(take, *args)
+
+    monkeypatch.setattr(processing, "process_take", slowly)
+    gui.play_or_stop()
+    pump(gui, until=lambda: "slice 1 of 3" in gui.v_details.get())
+    assert gui.play_btn["text"] == "Stop"
+    gui.play_or_stop()  # no need for the others then
+    assert "Preparing" not in gui.v_details.get()
+    go_on.set()
+    settle(gui)
+    assert begun == [(60, 0.1)] and not gui.sounds.player.played
+    gui.play_or_stop()  # and that one is ready by now
+    pump(gui, until=lambda: gui.sounds.playing)
+    assert begun == [(60, 0.1), (60, 1.1), (64, 0.6)]
+    # More are kept than usual if they're all needed, and those that aren't go first.
+    gui.sounds.KEEP = 1
+    gui.panel.vars["compress"].set(False)
+    for _ in range(2):
+        gui.listen(0.0)
+        pump(gui, until=lambda: gui.sounds.playing)
+    assert len(begun) == 6
+    gui.select(gui.takes[67, 1.6])
+    pump(gui, until=lambda: gui.sounds.playing)
+    assert len(gui.sounds.ready) == 2
+    assert len(list(Path(gui.temp.name).glob("take *.wav"))) == 2
+
+
+def test_closing_does_not_wait_for_every_slice(live_gui, monkeypatch):
+    gui = live_gui
+    begun, go_on, destroyed = [], threading.Event(), []
+
+    def slowly(take, *_args):
+        begun.append(take.source)
+        assert go_on.wait(20)
+        return take.audio
+
+    monkeypatch.setattr(processing, "process_take", slowly)
+    gui.switch_view("up")
+    gui.listen(0.0)
+    pump(gui, until=lambda: begun)
+    destroy = gui.root.destroy
+    monkeypatch.setattr(gui.root, "destroy", lambda: destroyed.append(1))
+    gui.close()
+    go_on.set()
+    pump(gui, until=lambda: destroyed)
+    assert len(begun) == 1
+    monkeypatch.setattr(gui.root, "destroy", destroy)

@@ -289,6 +289,13 @@ def correct_whole_recording(
     return rubberband_shift(audio, sr, -offset / 100.0, log), offset, -offset
 
 
+def fade(x: np.ndarray, sr: int, s: Settings) -> np.ndarray:
+    """Fade a slice in and out."""
+    fade_in = int(round(s.fade_in_ms / 1000.0 * sr))
+    fade_out = int(round(s.fade_out_ms / 1000.0 * sr))
+    return apply_fades(x, fade_in, fade_out, curve=s.fade_curve)
+
+
 def process_take(take: Take, sr: int, s: Settings, log=print) -> np.ndarray:
     """Gate -> normalize -> compress -> pitch-correct (stage=after) -> peak ceiling -> fades."""
     x, info = take.audio, take.processing
@@ -308,9 +315,7 @@ def process_take(take: Take, sr: int, s: Settings, log=print) -> np.ndarray:
         if peak > ceiling:
             info["peak_limit_db"] = round(to_db(ceiling / peak), 2)
             x = (x * (ceiling / peak)).astype(np.float32)
-    fade_in = int(round(s.fade_in_ms / 1000.0 * sr))
-    fade_out = int(round(s.fade_out_ms / 1000.0 * sr))
-    out = apply_fades(x, fade_in, fade_out, curve=s.fade_curve)
+    out = fade(x, sr, s)
     if (s.normalize_lufs is not None or s.compress) and importlib.util.find_spec("pyloudnorm"):
         lufs_after = measure_lufs(out, sr)
         info["lufs_after"] = round(lufs_after, 2) if math.isfinite(lufs_after) else None
