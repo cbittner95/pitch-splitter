@@ -179,13 +179,13 @@ class InfoBox:
 class SliderRow:
     """One setting of the form: a slider, and a field for typing an exact value.
 
-    A setting that can be off has a tick box for its label. While it's off, its field is
-    blank. suggest() is the text to start with when it's switched on, if that isn't always
-    the same. For whoever switches the whole step on and off, a row works like a ttk
-    widget: see state()."""
+    default() is the text that a double click on the slider brings back. A setting that can
+    be off has a tick box for its label. While it's off, its field is blank. suggest() is
+    the text to start with when it's switched on, if that isn't always the same. For whoever
+    switches the whole step on and off, a row works like a ttk widget: see state()."""
 
-    def __init__(self, parent, label: str, var, spec: Slider, default: str = "",
-                 suggest=None, notes=None, indent: int = 0):
+    def __init__(self, parent, label: str, var, spec: Slider, default, suggest=None,
+                 notes=None, indent: int = 0):
         import tkinter as tk
         from tkinter import ttk
         self.var, self.default = var, default
@@ -196,7 +196,7 @@ class SliderRow:
         # Notes are shown by name, everything else as a number
         self.read, self.show = notes or (float, format_number)
         self.allowed = True  # whether the step that it belongs to is on
-        self.before = ""     # its value before it was switched off
+        self.before = None   # its value before it was switched off
         self.ticked = tk.BooleanVar(parent)
         self.position = tk.DoubleVar(parent)
         self.label = (ttk.Checkbutton(parent, text=label, variable=self.ticked, command=self._tick)
@@ -205,9 +205,9 @@ class SliderRow:
         self.field = ttk.Spinbox(parent, textvariable=var, width=7, increment=spec.step,
                                  from_=spec.low,
                                  to=spec.high * 10 if spec.high > 1 else spec.high)
-        if notes:
-            self.field.configure(values=[self.show(pitch)
-                                         for pitch in range(spec.low, spec.high + 1)])
+        if notes:  # Tk can't count with their names
+            for change, step in (("<<Increment>>", 1), ("<<Decrement>>", -1)):
+                self.field.bind(change, functools.partial(self._next_note, step))
         self.note = ttk.Label(parent, width=6, style="Dim.TLabel")
         self.widgets = (self.label, self.slider, self.field, self.note)
         row = parent.grid_size()[1]
@@ -266,14 +266,24 @@ class SliderRow:
         self.field.event_generate(change)
         return "break"
 
+    def _next_note(self, step: int, _event) -> str:
+        with contextlib.suppress(ValueError):
+            if self.field.instate(["!disabled"]):
+                note = self.read(self.var.get()) + step
+                self.var.set(self.show(min(127, max(0, note))))
+                self.field.selection_range(0, "end")  # as Tk does with numbers
+        return "break"
+
     def _reset(self, _event) -> str:
         if self.slider.instate(["!disabled"]):
-            self.var.set(self.default)
+            self.var.set(self.default())
         return "break"
 
     def _tick(self) -> None:
         if self.ticked.get():
-            self.var.set(self.before or self.suggest())
+            self.var.set(self.suggest() if self.before is None else self.show(self.before))
         else:
-            self.before = self.var.get().strip()
+            self.before = None
+            with contextlib.suppress(ValueError):
+                self.before = self.read(self.var.get())
             self.var.set("")

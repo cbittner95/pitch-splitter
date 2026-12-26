@@ -696,8 +696,9 @@ class PitchSplitterGUI:
                 try:
                     progress(0.0)
                     parent = Path(output).expanduser() if output else path.parent
-                    summaries.append(pipeline.process(path, parent, settings, log=self.log,
-                                             progress=progress, picks=picks.get(path)))
+                    summaries.append(pipeline.process(
+                        path, parent, settings, log=self.log, progress=progress,
+                        picks=picks.get(path)))
                 except Cancelled:
                     stopped = True
                     break

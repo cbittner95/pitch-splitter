@@ -1,3 +1,4 @@
+import functools
 import json
 from dataclasses import asdict, fields, replace
 from pathlib import Path
@@ -6,6 +7,7 @@ import pytest
 import soundfile as sf
 
 from helpers import CUSTOM, pump, settle, sine, slices_of
+from pitch_splitter.gui import settings_panel
 from pitch_splitter.gui.settings_panel import STARTING_POINTS
 from pitch_splitter.gui.texts import TIPS
 from pitch_splitter.gui.widgets import InfoBox
@@ -126,6 +128,29 @@ def test_gui_validation(make_gui, tmp_path: Path, name, text, message):
     gui.run()
     assert not gui.running
     assert len(gui.errors) == 1 and gui.errors[0].startswith(message)
+
+
+def test_note_limits_under_other_names(make_gui, monkeypatch):
+    monkeypatch.setattr(settings_panel, "Settings", functools.partial(Settings, min_note=64))
+    panel = make_gui().panel
+    row, text, names = (panel.controls["min_note"][1], panel.vars["min_note"],
+                        panel.vars["note_naming"])
+    assert text.get() == row.default() == "E3"
+    row.label.invoke()  # off
+    names.set("standard")
+    row.label.invoke()  # and on again
+    assert text.get() == row.default() == "E4"
+    assert panel.settings().min_note == 64
+
+    # The arrows go on from any note, however it's written.
+    names.set("ableton")
+    for before, higher, lower in (("C0", "C#0", "B-1"), ("eb3", "E3", "D3"), ("60", "C#3", "B2"),
+                                  ("G8", "G8", "F#8"), ("C-2", "C#-2", "C-2"),
+                                  ("H1", "H1", "H1")):
+        for change, after in (("<<Increment>>", higher), ("<<Decrement>>", lower)):
+            text.set(before)
+            row.field.event_generate(change)
+            assert text.get() == after, before
 
 
 def test_gui_error_in_switched_off_step_names_the_step(make_gui):

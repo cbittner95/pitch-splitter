@@ -137,9 +137,10 @@ class SettingsPanel:
         if name in NOTE_LIMITS:
             notes = (lambda text: parse_note_name(text, self.naming),
                      lambda pitch: midi_to_note_name(pitch, self.naming))
-        row = SliderRow(tab, option.label, self.vars[name], option.slider,
-                        default=self._text_of(name, getattr(Settings(), name)),
-                        suggest=self.suggest.get(name), notes=notes, indent=indent)
+        row = SliderRow(
+            tab, option.label, self.vars[name], option.slider,
+            default=lambda: self._text_of(name, getattr(Settings(), name), self.naming),
+            suggest=self.suggest.get(name), notes=notes, indent=indent)
         self.info.explain(row.widgets, option.label, option.info)
         return row
 
