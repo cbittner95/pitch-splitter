@@ -63,7 +63,7 @@ CUSTOM = Settings(
     compress=False, comp_threshold_db=-20.25, comp_ratio=4.0, comp_attack_ms=3.0,
     comp_release_ms=250.0, comp_makeup_db=-1.5, pitch_correct=False, pitch_tolerance_cents=7.0,
     skip_bend_cents=66.7, peak_ceiling_db=-0.3, true_peak=True, zone_mode="root",
-    export_mode="velocity", ampeg_release_s=0.4, pitch_correct_stage="before",
+    export_mode="velocity", ampeg_release_s=0.4,
     note_naming="standard", write_metadata=False, write_sampler_map=False, write_sfz=False,
 )
 

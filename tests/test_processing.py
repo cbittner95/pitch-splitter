@@ -10,10 +10,9 @@ import pytest
 import soundfile as sf
 
 from helpers import hz, make_take, plucks, sine
-from pitch_splitter import detection, processing
+from pitch_splitter import processing
 from pitch_splitter.audio import peak_of, true_peak_of
 from pitch_splitter.cli import main
-from pitch_splitter.pipeline import process
 from pitch_splitter.processing import (
     apply_gate,
     estimate_offset_cents,
@@ -176,36 +175,6 @@ def test_pitch_correct_skips_wide_bend(monkeypatch):
     assert info["pitch_shift_cents"] == 0.0
 
 
-def test_pitch_correct_before_slicing_shifts_recording_once(tmp_path: Path, monkeypatch):
-    wav_path = tmp_path / "clip.wav"
-    sf.write(str(wav_path), sine(261.63, duration_s=1.5), 44100)
-    monkeypatch.setattr(detection, "detect_notes", lambda *_: [
-        (0.0, 0.4, 60, 0.9, []),
-        (0.5, 0.9, 64, 0.9, []),
-        (1.0, 1.4, 67, 0.9, [-3, 3]),  # bent: excluded from the tuning estimate
-    ])
-    offsets = {60: 20.0, 64: 30.0, 67: -45.0}
-    monkeypatch.setattr(processing, "estimate_offset_cents", lambda _x, _sr, midi: offsets[midi])
-    shifts = []
-
-    def fake_shift(x, _sr, semitones, _log=print):
-        shifts.append((x.shape[0], semitones))
-        return x
-
-    monkeypatch.setattr(processing, "rubberband_shift", fake_shift)
-    s = Settings(normalize_lufs=None, compress=False, pitch_correct=True,
-                    pitch_correct_stage="before", skip_bend_cents=100.0)
-    summary = process(wav_path, tmp_path / "out", s)
-    assert shifts == [(66150, pytest.approx(-0.25))]
-    assert summary["global_pitch_offset_cents"] == 25.0
-    assert summary["global_pitch_shift_cents"] == -25.0
-
-    # A dry run never processes audio
-    s.dry_run = True
-    assert process(wav_path, tmp_path / "out", s)["global_pitch_shift_cents"] is None
-    assert len(shifts) == 1
-
-
 @pytest.mark.skipif(not all(map(importlib.util.find_spec, ("basic_pitch", "librosa")))
                     or shutil.which("rubberband") is None,
                     reason="needs basic-pitch, librosa and the Rubber Band CLI")
@@ -252,7 +221,7 @@ def test_notes_that_are_filled_in_are_moved_once(monkeypatch):
     assert measured == [60, 60, 60]  # at the pitch that it still has
 
     # It's moved without pitch correction too, and what that does to the peaks is dealt with.
-    for s in (Settings(**RAW_SETTINGS), Settings(pitch_correct_stage="before")):
+    for s in (Settings(**RAW_SETTINGS), Settings(pitch_correct=False)):
         out = process_take(take, 44100, s)
         assert moved.pop() == 3 and not moved
         assert np.abs(out).max() <= 10 ** (-1 / 20) + 1e-6

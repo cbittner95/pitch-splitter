@@ -293,8 +293,7 @@ peak ceiling → fades.
 | `--comp-release-ms` | 100 | Release |
 | `--comp-makeup-db` | auto | Gain after compression. Auto restores each slice's loudness from before compression, so a normalization target still holds. |
 | `--pitch-correct` / `--no-pitch-correct` | on | Snap each slice to the nearest semitone with Rubber Band, preserving formants |
-| `--pitch-correct-stage` | `after` | `after`: correct each slice separately. `before`: measure the whole recording's overall tuning (median of all kept notes) and correct it once, then slice. |
-| `--pitch-tolerance-cents` | 5 | Leave slices (or, with `before`, the recording) this close to the semitone untouched |
+| `--pitch-tolerance-cents` | 5 | Leave slices this close to the semitone untouched |
 | `--skip-bend-cents` | off | Skip pitch correction when basic-pitch's pitch-bend range reaches this many cents (1/3-semitone bin resolution) |
 | `--peak-ceiling-db` | -1 | When any processing is on, lower slices whose peak exceeds this |
 | `--true-peak` / `--no-true-peak` | off | Use 4×-oversampled inter-sample peak measurement for `--peak-ceiling-db` (needs `scipy`) |
@@ -328,8 +327,7 @@ The JSON has `version`, `schema_version`, `dry_run`, `output_dir`, `decoder`,
 `metadata_csv`, `sfz`, `sampler_map`, `notes_detected`, `notes_passed_filters`,
 `notes_kept`, `notes_filled` (how many were filled in, which `notes_kept` leaves
 out), `estimated_key` (such as `"F# minor"`, or null when it isn't
-clear), `global_pitch_offset_cents`/`global_pitch_shift_cents` (set with
-`--pitch-correct-stage before`), `settings`, `warnings` (skipped steps, ignored
+clear), `settings`, `warnings` (skipped steps, ignored
 flags, or empty-result notices) and a `slices` list. Its entries have the
 columns of `metadata.csv`, plus `gated_ms` (how much the noise gate silenced)
 when that's on. On failure (including exit code 2 argument/tool errors) it is

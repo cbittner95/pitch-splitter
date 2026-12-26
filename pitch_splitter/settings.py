@@ -319,15 +319,6 @@ class Settings:
         help="SFZ ampeg_release time (default: {default})",
         info="How long a note takes to fade out in the .sfz instrument after you let go of its "
              "key.")
-    pitch_correct_stage: str = option(
-        config.PITCH_CORRECT_STAGE, "Pitch correction stage", part_of="pitch_correct",
-        choices={"after": "After slicing (each slice)",
-                 "before": "Before slicing (whole recording)"}, same_slices=True,
-        help="after: correct each slice separately; before: measure the whole recording's overall "
-             "tuning and correct it once, then slice (default: {default})",
-        info="After slicing, each slice is measured and corrected. Before slicing, the whole "
-             "recording is, by its overall tuning. That's too slow to do here, so what you hear "
-             "in this window isn't corrected then.")
     note_naming: str = option(
         config.NOTE_NAMING, "Note naming",
         choices={"ableton": "Ableton note names (MIDI 60 = C3)",

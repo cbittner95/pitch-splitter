@@ -121,14 +121,14 @@ def test_note_naming_applies_to_names_and_filters(tmp_path: Path):
     assert s.min_note == 60
 
 
-def test_best_only_and_stage_flags():
+def test_best_only_and_ignored_flags():
     parser = build_parser()
     s, _ = settings_from_args(parser.parse_args(["x.wav", "--raw", "--best-only"]), parser)
     assert s.takes_per_pitch == 1
 
-    args = parser.parse_args(["x.wav", "--raw", "--pitch-correct-stage", "before"])
+    args = parser.parse_args(["x.wav", "--raw", "--pitch-tolerance-cents", "9"])
     s, warnings = settings_from_args(args, parser)
-    assert s.pitch_correct_stage == "before"
+    assert s.pitch_tolerance_cents == 9
     assert any("pitch-correction options ignored" in w for w in warnings)
 
     args = parser.parse_args(["x.wav", "--best-only", "--takes-per-pitch", "3"])
