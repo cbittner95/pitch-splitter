@@ -1,10 +1,9 @@
 """A whole run, from a recording to its slices: see process().
 
 Pipeline: decode -> detect notes -> join split notes and leave out overtones ->
-[strongest note of each chord] -> filter -> estimate the key -> [pitch-correct
-whole recording, if stage=before] -> slice -> rank/select takes per pitch ->
-[copy takes to the pitches that have none] -> [noise gate] -> normalize ->
-compress -> [pitch-correct each slice, if stage=after, and move copies to their
+[strongest note of each chord] -> filter -> estimate the key -> slice ->
+rank/select takes per pitch -> [copy takes to the pitches that have none] ->
+[noise gate] -> normalize -> compress -> [pitch-correct, and move copies to their
 pitch] -> peak ceiling -> fades -> write WAVs, metadata.csv, <stem>.sfz and
 sampler_map.json.
 """
@@ -40,7 +39,6 @@ from .listening import (
     strongest_of_chords,
 )
 from .notes import estimate_key, midi_to_note_name
-from .processing import correct_whole_recording
 from .settings import Settings
 from .takes import (
     Take,
@@ -363,12 +361,7 @@ def process(input_path: Path, parent_dir: Path, settings: Settings | None = None
     log(f"Notes detected: {len(note_events)}")
 
     choice = choose_notes(note_events, Listener(audio, sr), s, log, warn, picks)
-    global_offset, global_shift = None, None
     slicing = stage(0.4, 1.0)
-    if s.pitch_correct and s.pitch_correct_stage == "before" and choice.notes and not s.dry_run:
-        audio, global_offset, global_shift = correct_whole_recording(
-            audio, sr, choice.notes, s, log, stage(0.4, 0.8))
-        slicing = stage(0.8, 1.0)
     takes, others = cut_takes(choice, audio, sr, s, log, warn)
     if not takes:
         msg = (
@@ -397,8 +390,6 @@ def process(input_path: Path, parent_dir: Path, settings: Settings | None = None
         "notes_kept": sum(not take.shift for take in takes),
         "notes_filled": sum(take.shift != 0 for take in takes),
         "estimated_key": choice.keys[0] if choice.key_is_clear else None,
-        "global_pitch_offset_cents": None if global_offset is None else round(global_offset, 1),
-        "global_pitch_shift_cents": None if global_shift is None else round(global_shift, 1),
         "settings": asdict(s),
         "warnings": warnings,
         "slices": slices,

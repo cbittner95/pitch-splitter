@@ -91,7 +91,7 @@ def test_presets(live_gui, tmp_path: Path, monkeypatch):
 def test_gui_toggles_disable_children(make_gui):
     gui = make_gui()
     count = {step: len(controls) for step, controls in gui.panel.parts.items()}
-    assert (count["normalize_lufs"], count["compress"], count["pitch_correct"]) == (2, 5, 4)
+    assert (count["normalize_lufs"], count["compress"], count["pitch_correct"]) == (2, 5, 2)
     for step, controls in gui.panel.parts.items():
         for on in (False, True):
             gui.panel.switch(step).set(on)

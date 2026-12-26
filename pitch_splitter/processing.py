@@ -253,41 +253,6 @@ def pitch_correct(
     return rubberband_shift(x, sr, semitones + correction / 100.0, log)
 
 
-def correct_whole_recording(
-    audio: np.ndarray, sr: int, notes: list, s: Settings, log=print,
-    progress=lambda _fraction: None,
-) -> tuple[np.ndarray, float | None, float]:
-    """Pitch-correct the entire recording once, before slicing.
-
-    Estimates the detuning of every kept note (except those --skip-bend-cents
-    excludes), takes the median as the recording's overall tuning offset, and
-    shifts the whole recording by the opposite amount (a pitch shift doesn't move
-    the notes in time, so the detected note positions stay valid). Returns
-    (audio, offset, shift) in cents.
-    """
-    offsets = []
-    for n, (start_s, end_s, pitch, _conf, _overlap, bend_cents, *_source) in enumerate(notes):
-        progress(n / len(notes))
-        if _bends_too_much(bend_cents, s):
-            continue
-        seg = audio[int(start_s * sr):int(end_s * sr)]
-        if seg.shape[0]:
-            off = estimate_offset_cents(seg, sr, pitch)
-            if off is not None:
-                offsets.append(off)
-    if not offsets:
-        log("Pitch correction (before slicing): no stable pitch found; skipped")
-        return audio, None, 0.0
-    offset = float(np.median(offsets))
-    if abs(offset) < s.pitch_tolerance_cents:
-        log(f"Pitch correction (before slicing): recording is {offset:+.1f} cents "
-            f"from the nearest semitones (within tolerance); unchanged")
-        return audio, offset, 0.0
-    log(f"Pitch correction (before slicing): recording is {offset:+.1f} cents off "
-        f"(median of {len(offsets)} notes); shifting by {-offset:+.1f} cents")
-    return rubberband_shift(audio, sr, -offset / 100.0, log), offset, -offset
-
-
 def fade(x: np.ndarray, sr: int, s: Settings) -> np.ndarray:
     """Fade a slice in and out."""
     fade_in = int(round(s.fade_in_ms / 1000.0 * sr))
@@ -296,7 +261,7 @@ def fade(x: np.ndarray, sr: int, s: Settings) -> np.ndarray:
 
 
 def process_take(take: Take, sr: int, s: Settings, log=print) -> np.ndarray:
-    """Gate -> normalize -> compress -> pitch-correct (stage=after) and move to the pitch that
+    """Gate -> normalize -> compress -> pitch-correct and move to the pitch that
     it fills in -> peak ceiling -> fades."""
     x, info = take.audio, take.processing
     if s.gate_threshold_db is not None:
@@ -305,7 +270,7 @@ def process_take(take: Take, sr: int, s: Settings, log=print) -> np.ndarray:
         x = normalize_loudness(x, sr, s.normalize_lufs, info, max_gain_db=s.max_gain_db)
     if s.compress:
         x = compress(x, sr, s, info)
-    if s.pitch_correct and s.pitch_correct_stage == "after":
+    if s.pitch_correct:
         x = pitch_correct(x, sr, take.pitch - take.shift, s, info,
                           bend_range_cents=take.bend_range_cents, log=log, semitones=take.shift)
     elif take.shift:

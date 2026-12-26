@@ -39,8 +39,8 @@ TABS = {
     "Level": ("gate_threshold_db", "normalize_lufs", "max_gain_db", "compress",
               "comp_threshold_db", "comp_ratio", "comp_attack_ms", "comp_release_ms",
               "comp_makeup_db", "peak_ceiling_db", "true_peak"),
-    "Pitch": ("pitch_correct", "pitch_correct_stage", "pitch_tolerance_cents", "skip_bend_cents",
-              "fill_missing", "fill_range", "fill_low", "fill_high", "fill_max_shift"),
+    "Pitch": ("pitch_correct", "pitch_tolerance_cents", "skip_bend_cents", "fill_missing",
+              "fill_range", "fill_low", "fill_high", "fill_max_shift"),
     "Export": ("note_naming", "zone_mode", "export_mode", "ampeg_release_s", "write_metadata",
                "write_sampler_map", "write_sfz"),
 }

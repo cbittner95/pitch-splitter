@@ -75,8 +75,7 @@ def build_parser(json_mode: bool = False) -> argparse.ArgumentParser:
             "  python pitch_splitter.py song.mp3 -o ./out --min-confidence 0.2 --tail-ms 30\n"
             "  python pitch_splitter.py keys.m4a -o ./out --takes-per-pitch 3 --no-pitch-correct\n"
             "  python pitch_splitter.py song.wav -o ./out --raw   # every take, no processing\n"
-            "  python pitch_splitter.py song.wav -o ./out --raw --best-only --pitch-correct \\\n"
-            "      --pitch-correct-stage before\n"
+            "  python pitch_splitter.py song.wav -o ./out --raw --best-only --pitch-correct\n"
             "  python pitch_splitter.py ./recordings -o ./out --preset my-preset.json\n"
             "  python pitch_splitter.py song.wav -o ./out --json > result.json\n"
             "\n"
@@ -141,7 +140,7 @@ def build_parser(json_mode: bool = False) -> argparse.ArgumentParser:
     g.add_argument("--no-normalize", action="store_true",
                    help="skip loudness normalization")
     add_flags(g, "compress", "comp_threshold_db", "comp_ratio", "comp_attack_ms",
-              "comp_release_ms", "comp_makeup_db", "pitch_correct", "pitch_correct_stage",
+              "comp_release_ms", "comp_makeup_db", "pitch_correct",
               "pitch_tolerance_cents", "skip_bend_cents", "peak_ceiling_db", "true_peak")
 
     g = parser.add_argument_group("naming and export")
