@@ -1,0 +1,216 @@
+What the experiments measured, 26 December 2026. "Recording 0-6" are real recordings, which aren't in the repo.
+Of the scripts named here, only those in this folder were kept. repair2.py is now rebuild_overtones.py.
+
+== longer.py: longer takes, with and without isolation
+-- longer
+recording 0: 22 slices; level where they are cut off, against their loudest moment: median -6.2 dB, louder than -12 dB 95%
+   today, as is       median 0.45 s, over 0.5 s  41%, covered>=60%  36% | replay 0.464 (+0.000±0.000)
+   today + isolate    median 0.45 s, over 0.5 s  41%, covered>=60%  36% | replay 0.464 (-0.000±0.005)
+   mix + isolate      median 0.56 s, over 0.5 s  68%, covered>=60%  77% | replay 0.550 (+0.085±0.082)
+   longest + isolate  median 0.56 s, over 0.5 s  68%, covered>=60%  77% | replay 0.554 (+0.089±0.080)
+recording 1: 8 slices; level where they are cut off, against their loudest moment: median -2.3 dB, louder than -12 dB 88%
+   today, as is       median 0.56 s, over 0.5 s  62%, covered>=60%   0% | replay 0.581 (+0.000±0.000)
+   today + isolate    median 0.56 s, over 0.5 s  62%, covered>=60%   0% | replay 0.581 (+0.000±0.000)
+   mix + isolate      median 0.56 s, over 0.5 s  62%, covered>=60%  12% | replay 0.582 (+0.001±0.001)
+   longest + isolate  median 0.56 s, over 0.5 s  62%, covered>=60%  12% | replay 0.582 (+0.001±0.001)
+piano0: 15 slices; level where they are cut off, against their loudest moment: median -5.5 dB, louder than -12 dB 93%
+   today, as is       median 0.48 s, over 0.5 s  40%, covered>=60% 100% | replay 0.725 (+0.000±0.000) | against the true note -3.8 dB, right pitch most of the time 93%
+   today + isolate    median 0.48 s, over 0.5 s  40%, covered>=60% 100% | replay 0.814 (+0.089±0.028) | against the true note +5.9 dB, right pitch most of the time 93%
+   mix + isolate      median 0.49 s, over 0.5 s  40%, covered>=60% 100% | replay 0.814 (+0.089±0.028) | against the true note +5.9 dB, right pitch most of the time 93%
+   longest + isolate  median 0.49 s, over 0.5 s  40%, covered>=60% 100% | replay 0.798 (+0.074±0.034) | against the true note +6.9 dB, right pitch most of the time 93%
+piano1: 15 slices; level where they are cut off, against their loudest moment: median -7.1 dB, louder than -12 dB 67%
+   today, as is       median 0.63 s, over 0.5 s  67%, covered>=60%  93% | replay 0.560 (+0.000±0.000) | against the true note -7.9 dB, right pitch most of the time 100%
+   today + isolate    median 0.63 s, over 0.5 s  67%, covered>=60%  93% | replay 0.701 (+0.141±0.063) | against the true note +6.6 dB, right pitch most of the time 100%
+   mix + isolate      median 1.07 s, over 0.5 s  80%, covered>=60% 100% | replay 0.743 (+0.183±0.096) | against the true note +7.7 dB, right pitch most of the time 100%
+   longest + isolate  median 1.07 s, over 0.5 s  80%, covered>=60% 100% | replay 0.752 (+0.192±0.103) | against the true note +8.2 dB, right pitch most of the time 100%
+recording 3: 29 slices; level where they are cut off, against their loudest moment: median -2.8 dB, louder than -12 dB 90%
+   today, as is       median 0.21 s, over 0.5 s  34%, covered>=60%  41% | replay 0.409 (+0.000±0.000)
+   today + isolate    median 0.21 s, over 0.5 s  34%, covered>=60%  41% | replay 0.412 (+0.003±0.013)
+   mix + isolate      median 0.51 s, over 0.5 s  52%, covered>=60%  62% | replay 0.506 (+0.097±0.051)
+   longest + isolate  median 0.51 s, over 0.5 s  52%, covered>=60%  59% | replay 0.536 (+0.127±0.061)
+recording 5: 30 slices; level where they are cut off, against their loudest moment: median -1.4 dB, louder than -12 dB 100%
+   today, as is       median 0.22 s, over 0.5 s   0%, covered>=60%   0% | replay 0.743 (+0.000±0.000)
+   today + isolate    median 0.22 s, over 0.5 s   0%, covered>=60%   0% | replay 0.743 (+0.000±0.000)
+   mix + isolate      median 0.22 s, over 0.5 s   0%, covered>=60%   0% | replay 0.743 (+0.000±0.000)
+   longest + isolate  median 0.22 s, over 0.5 s   0%, covered>=60%   0% | replay 0.743 (+0.000±0.000)
+band0: 18 slices; level where they are cut off, against their loudest moment: median -7.5 dB, louder than -12 dB 100%
+   today, as is       median 0.49 s, over 0.5 s  44%, covered>=60% 100% | replay 0.575 (+0.000±0.000) | against the true note -7.8 dB, right pitch most of the time 94%
+   today + isolate    median 0.49 s, over 0.5 s  44%, covered>=60% 100% | replay 0.669 (+0.094±0.038) | against the true note +4.3 dB, right pitch most of the time 94%
+   mix + isolate      median 0.59 s, over 0.5 s  50%, covered>=60% 100% | replay 0.671 (+0.096±0.034) | against the true note +4.3 dB, right pitch most of the time 94%
+   longest + isolate  median 0.59 s, over 0.5 s  50%, covered>=60% 100% | replay 0.671 (+0.095±0.034) | against the true note +4.3 dB, right pitch most of the time 94%
+band1: 17 slices; level where they are cut off, against their loudest moment: median -9.6 dB, louder than -12 dB 76%
+   today, as is       median 0.61 s, over 0.5 s  82%, covered>=60% 100% | replay 0.487 (+0.000±0.000) | against the true note -7.1 dB, right pitch most of the time 88%
+   today + isolate    median 0.61 s, over 0.5 s  82%, covered>=60% 100% | replay 0.619 (+0.132±0.066) | against the true note +3.0 dB, right pitch most of the time 88%
+   mix + isolate      median 0.65 s, over 0.5 s  88%, covered>=60% 100% | replay 0.630 (+0.143±0.056) | against the true note +3.1 dB, right pitch most of the time 94%
+   longest + isolate  median 0.66 s, over 0.5 s  88%, covered>=60% 100% | replay 0.628 (+0.141±0.058) | against the true note +3.0 dB, right pitch most of the time 94%
+solo0: 8 slices; level where they are cut off, against their loudest moment: median -1.4 dB, louder than -12 dB 88%
+   today, as is       median 0.57 s, over 0.5 s  62%, covered>=60%   0% | replay 0.604 (+0.000±0.000) | against the true note +6.6 dB, right pitch most of the time 88%
+   today + isolate    median 0.57 s, over 0.5 s  62%, covered>=60%   0% | replay 0.604 (+0.000±0.000) | against the true note +6.6 dB, right pitch most of the time 88%
+   mix + isolate      median 0.57 s, over 0.5 s  62%, covered>=60%   0% | replay 0.604 (+0.000±0.000) | against the true note +6.6 dB, right pitch most of the time 88%
+   longest + isolate  median 0.57 s, over 0.5 s  62%, covered>=60%   0% | replay 0.604 (+0.000±0.000) | against the true note +6.6 dB, right pitch most of the time 88%
+recording 6: 33 slices; level where they are cut off, against their loudest moment: median -6.4 dB, louder than -12 dB 76%
+   today, as is       median 0.28 s, over 0.5 s  24%, covered>=60%  42% | replay 0.344 (+0.000±0.000)
+   today + isolate    median 0.28 s, over 0.5 s  24%, covered>=60%  42% | replay 0.357 (+0.013±0.020)
+   mix + isolate      median 0.49 s, over 0.5 s  48%, covered>=60%  70% | replay 0.450 (+0.107±0.054)
+   longest + isolate  median 0.51 s, over 0.5 s  52%, covered>=60%  70% | replay 0.462 (+0.119±0.054)
+strings0: 14 slices; level where they are cut off, against their loudest moment: median -2.5 dB, louder than -12 dB 100%
+   today, as is       median 0.99 s, over 0.5 s  79%, covered>=60%  93% | replay 0.579 (+0.000±0.000) | against the true note -6.0 dB, right pitch most of the time 93%
+   today + isolate    median 0.99 s, over 0.5 s  79%, covered>=60%  93% | replay 0.595 (+0.015±0.056) | against the true note +4.1 dB, right pitch most of the time 93%
+   mix + isolate      median 0.99 s, over 0.5 s  79%, covered>=60%  93% | replay 0.595 (+0.015±0.056) | against the true note +4.1 dB, right pitch most of the time 93%
+   longest + isolate  median 0.99 s, over 0.5 s  79%, covered>=60%  93% | replay 0.595 (+0.015±0.056) | against the true note +4.1 dB, right pitch most of the time 93%
+strings1: 15 slices; level where they are cut off, against their loudest moment: median -4.4 dB, louder than -12 dB 100%
+   today, as is       median 2.11 s, over 0.5 s  93%, covered>=60% 100% | replay 0.592 (+0.000±0.000) | against the true note -5.7 dB, right pitch most of the time 100%
+   today + isolate    median 2.11 s, over 0.5 s  93%, covered>=60% 100% | replay 0.694 (+0.102±0.064) | against the true note +5.3 dB, right pitch most of the time 100%
+   mix + isolate      median 2.11 s, over 0.5 s  93%, covered>=60% 100% | replay 0.694 (+0.102±0.064) | against the true note +5.3 dB, right pitch most of the time 100%
+   longest + isolate  median 2.11 s, over 0.5 s  93%, covered>=60% 100% | replay 0.694 (+0.102±0.064) | against the true note +5.3 dB, right pitch most of the time 100%
+solo1: 7 slices; level where they are cut off, against their loudest moment: median -2.6 dB, louder than -12 dB 86%
+   today, as is       median 0.71 s, over 0.5 s  71%, covered>=60%  14% | replay 0.619 (+0.000±0.000) | against the true note +6.5 dB, right pitch most of the time 86%
+   today + isolate    median 0.71 s, over 0.5 s  71%, covered>=60%  14% | replay 0.645 (+0.026±0.035) | against the true note +9.6 dB, right pitch most of the time 86%
+   mix + isolate      median 0.74 s, over 0.5 s  86%, covered>=60%  14% | replay 0.645 (+0.026±0.035) | against the true note +6.5 dB, right pitch most of the time 86%
+   longest + isolate  median 0.74 s, over 0.5 s  86%, covered>=60%  14% | replay 0.645 (+0.026±0.035) | against the true note +6.5 dB, right pitch most of the time 86%
+-- control
+recording 0: 22 slices; level where they are cut off, against their loudest moment: median -6.2 dB, louder than -12 dB 95%
+   today, as is       median 0.45 s, over 0.5 s  41%, covered>=60%  36% | replay 0.464 (+0.000±0.000)
+   mix, as is         median 0.56 s, over 0.5 s  68%, covered>=60%  77% | replay 0.557 (+0.093±0.084)
+   longest, as is     median 0.56 s, over 0.5 s  68%, covered>=60%  77% | replay 0.564 (+0.099±0.083)
+   mix + isolate      median 0.56 s, over 0.5 s  68%, covered>=60%  77% | replay 0.550 (+0.085±0.082)
+piano1: 15 slices; level where they are cut off, against their loudest moment: median -7.1 dB, louder than -12 dB 67%
+   today, as is       median 0.63 s, over 0.5 s  67%, covered>=60%  93% | replay 0.560 (+0.000±0.000) | against the true note -7.9 dB, right pitch most of the time 100%
+   mix, as is         median 1.07 s, over 0.5 s  80%, covered>=60% 100% | replay 0.576 (+0.016±0.087) | against the true note -5.8 dB, right pitch most of the time 100%
+   longest, as is     median 1.07 s, over 0.5 s  80%, covered>=60% 100% | replay 0.584 (+0.024±0.083) | against the true note -6.8 dB, right pitch most of the time 100%
+   mix + isolate      median 1.07 s, over 0.5 s  80%, covered>=60% 100% | replay 0.743 (+0.183±0.096) | against the true note +7.7 dB, right pitch most of the time 100%
+recording 3: 29 slices; level where they are cut off, against their loudest moment: median -2.8 dB, louder than -12 dB 90%
+   today, as is       median 0.21 s, over 0.5 s  34%, covered>=60%  41% | replay 0.409 (+0.000±0.000)
+   mix, as is         median 0.51 s, over 0.5 s  52%, covered>=60%  62% | replay 0.436 (+0.027±0.053)
+   longest, as is     median 0.51 s, over 0.5 s  52%, covered>=60%  59% | replay 0.508 (+0.099±0.074)
+   mix + isolate      median 0.51 s, over 0.5 s  52%, covered>=60%  62% | replay 0.506 (+0.097±0.051)
+band1: 17 slices; level where they are cut off, against their loudest moment: median -9.6 dB, louder than -12 dB 76%
+   today, as is       median 0.61 s, over 0.5 s  82%, covered>=60% 100% | replay 0.487 (+0.000±0.000) | against the true note -7.1 dB, right pitch most of the time 88%
+   mix, as is         median 0.65 s, over 0.5 s  88%, covered>=60% 100% | replay 0.489 (+0.002±0.021) | against the true note -8.5 dB, right pitch most of the time 94%
+   longest, as is     median 0.66 s, over 0.5 s  88%, covered>=60% 100% | replay 0.490 (+0.003±0.024) | against the true note -8.5 dB, right pitch most of the time 94%
+   mix + isolate      median 0.65 s, over 0.5 s  88%, covered>=60% 100% | replay 0.630 (+0.143±0.056) | against the true note +3.1 dB, right pitch most of the time 94%
+recording 6: 33 slices; level where they are cut off, against their loudest moment: median -6.4 dB, louder than -12 dB 76%
+   today, as is       median 0.28 s, over 0.5 s  24%, covered>=60%  42% | replay 0.344 (+0.000±0.000)
+   mix, as is         median 0.49 s, over 0.5 s  48%, covered>=60%  70% | replay 0.384 (+0.040±0.060)
+   longest, as is     median 0.51 s, over 0.5 s  52%, covered>=60%  70% | replay 0.395 (+0.051±0.060)
+   mix + isolate      median 0.49 s, over 0.5 s  48%, covered>=60%  70% | replay 0.450 (+0.107±0.054)
+strings1: 15 slices; level where they are cut off, against their loudest moment: median -4.4 dB, louder than -12 dB 100%
+   today, as is       median 2.11 s, over 0.5 s  93%, covered>=60% 100% | replay 0.592 (+0.000±0.000) | against the true note -5.7 dB, right pitch most of the time 100%
+   mix, as is         median 2.11 s, over 0.5 s  93%, covered>=60% 100% | replay 0.592 (+0.000±0.000) | against the true note -5.7 dB, right pitch most of the time 100%
+   longest, as is     median 2.11 s, over 0.5 s  93%, covered>=60% 100% | replay 0.592 (+0.000±0.000) | against the true note -5.7 dB, right pitch most of the time 100%
+   mix + isolate      median 2.11 s, over 0.5 s  93%, covered>=60% 100% | replay 0.694 (+0.102±0.064) | against the true note +5.3 dB, right pitch most of the time 100%
+piano0: 15 slices; level where they are cut off, against their loudest moment: median -5.5 dB, louder than -12 dB 93%
+   today, as is       median 0.48 s, over 0.5 s  40%, covered>=60% 100% | replay 0.725 (+0.000±0.000) | against the true note -3.8 dB, right pitch most of the time 93%
+   mix, as is         median 0.49 s, over 0.5 s  40%, covered>=60% 100% | replay 0.725 (+0.000±0.000) | against the true note -3.8 dB, right pitch most of the time 93%
+   longest, as is     median 0.49 s, over 0.5 s  40%, covered>=60% 100% | replay 0.681 (-0.043±0.051) | against the true note -3.8 dB, right pitch most of the time 93%
+   mix + isolate      median 0.49 s, over 0.5 s  40%, covered>=60% 100% | replay 0.814 (+0.089±0.028) | against the true note +5.9 dB, right pitch most of the time 93%
+
+== lengths.py: detected against true note ends, and the length of takes
+recording 0  163 notes, median 0.31 s, 22 pitches with 6 takes each
+     score: median 0.42 s, over 0.5 s 36%, covered>=60% 27%, same note again within 80 ms 18%, rings on 0.88 s (before the next note starts: 0.05 s) -> 1.36 s
+     duration: median 0.59 s, over 0.5 s 82%, covered>=60% 77%, same note again within 80 ms 9%, rings on 1.17 s (before the next note starts: 0.03 s) -> 1.89 s
+recording 1   69 notes, median 0.25 s, 15 pitches with 5 takes each
+     score: median 0.60 s, over 0.5 s 67%, covered>=60% 0%, same note again within 80 ms 67%, rings on 0.91 s (before the next note starts: 0.00 s) -> 1.63 s
+     duration: median 0.64 s, over 0.5 s 67%, covered>=60% 7%, same note again within 80 ms 60%, rings on 0.87 s (before the next note starts: 0.00 s) -> 1.58 s
+solo0       17 matched notes | detected end - true end: median +157 ms, more than 100 ms early 0%, late 88%; detected length / true length 1.43 | with a measured tail: median +191 ms, early 0%, late 100%
+solo1       27 matched notes | detected end - true end: median +142 ms, more than 100 ms early 4%, late 78%; detected length / true length 1.25 | with a measured tail: median +212 ms, early 0%, late 96%
+recording 3  300 notes, median 0.40 s, 34 pitches with 4 takes each
+     score: median 0.36 s, over 0.5 s 47%, covered>=60% 53%, same note again within 80 ms 3%, rings on 0.11 s (before the next note starts: 0.05 s) -> 0.64 s
+     duration: median 0.99 s, over 0.5 s 65%, covered>=60% 74%, same note again within 80 ms 3%, rings on 0.13 s (before the next note starts: 0.05 s) -> 1.69 s
+recording 5   66 notes, median 0.21 s, 34 pitches with 2 takes each
+     score: median 0.22 s, over 0.5 s 0%, covered>=60% 0%, same note again within 80 ms 0%, rings on 0.18 s (before the next note starts: 0.00 s) -> 0.36 s
+     duration: median 0.23 s, over 0.5 s 3%, covered>=60% 0%, same note again within 80 ms 0%, rings on 0.14 s (before the next note starts: 0.00 s) -> 0.44 s
+piano0      64 matched notes | detected end - true end: median +21 ms, more than 100 ms early 27%, late 19%; detected length / true length 1.02 | with a measured tail: median +606 ms, early 2%, late 81%
+piano1      62 matched notes | detected end - true end: median +25 ms, more than 100 ms early 35%, late 29%; detected length / true length 1.04 | with a measured tail: median +808 ms, early 6%, late 71%
+recording 6  354 notes, median 0.22 s, 40 pitches with 6 takes each
+     score: median 0.31 s, over 0.5 s 28%, covered>=60% 28%, same note again within 80 ms 28%, rings on 0.52 s (before the next note starts: 0.02 s) -> 0.87 s
+     duration: median 0.58 s, over 0.5 s 62%, covered>=60% 70%, same note again within 80 ms 18%, rings on 0.33 s (before the next note starts: 0.07 s) -> 1.16 s
+band0       62 matched notes | detected end - true end: median +47 ms, more than 100 ms early 29%, late 15%; detected length / true length 1.05 | with a measured tail: median +957 ms, early 0%, late 85%
+band1       62 matched notes | detected end - true end: median +27 ms, more than 100 ms early 35%, late 18%; detected length / true length 1.02 | with a measured tail: median +920 ms, early 3%, late 82%
+strings0    28 matched notes | detected end - true end: median +67 ms, more than 100 ms early 7%, late 36%; detected length / true length 1.07 | with a measured tail: median +259 ms, early 0%, late 93%
+strings1    21 matched notes | detected end - true end: median +2 ms, more than 100 ms early 24%, late 10%; detected length / true length 1.00 | with a measured tail: median +303 ms, early 0%, late 81%
+
+== no_rubberband.py: small corrections, 24 real slices, 10 / 25 / 45 cents
+Rubber Band 46 / 45 / 40 ms, spectra differ by 2.28 / 2.32 / 2.44 dB after shifting there and back; resampling 1.2 / 0.9 / 1.2 ms, 0.00 dB, length x0.994 / 0.986 / 0.974
+
+== file_end.py: is the end of a recording searched?
+30 s and 60 s: no difference. 143 s: notes reach -0.97 s from the end as now, -0.49 s with silence added; notes of the last 2 s found 1 of 3 as now, 2 of 3 with silence.
+
+== simpler_multisample.py: Simplers in Live 12 Lite's own library that hold several samples
+371 in all; in 16 of the 88 found under the Core Library racks and presets the samples have keys of their own, among them Grand Piano (24 samples, 24 key ranges, 24 root notes)
+
+== note_map.py: size of the note map
+default window: 857x286 pixels of the 592 it shares with the tables, 174 s with 874 notes: a semitone is 2.8 pixels high, a box 3. Brightness of slices against left-out notes: Muse 1.07 (dark), 2.04 (light); today 1.67 and 1.74
+
+== live_check.py, live_inside.py: a test in Live 12 Lite, 26 December 2026
+Keys 48-84 played from the Simpler file: on 37 of 37 the expected slice fits best of all 17, similarity 0.975-1.000. The key map works.
+The sound was bad because of the slices: own note 5-37% of the energy in 11 of 17 (48-65 and 72), and slice 85 is a note that isn't in the piece.
+
+== clean_instrument.py, clean_check.py: the same piece with cleaned, longer, retuned slices and a 40 ms fade
+Against the true notes: -9.8..+5.3 dB before, +3.8..+21.8 dB after, better on all 16. Weakest: 53, 55, 57 (about +4 dB). Slice 85 was removed by hand, knowing the true notes. Not yet played in Live.
+
+== artifacts.py, try_repair.py, try_final.py, build_scales.py: why the cleaned slices sound glitchy, flat and muffled
+The listener on the cleaned scale: pitches clear, no tuning issues, but digitally altered: glitchy, flat, muffled, like a cheap digital piano. (The test piano is TimGM6mb, a 6 MB sound set.)
+piano1 16 slices: distance to the true note in dB | same, worst slice | flicker (true 0.09 ) | first 30 ms dB | 2-8 kHz dB | SDR
+  uncleaned            11.81 | 15.57 | 0.90 | +5.3 | +8.7 | -4.6
+  as you heard          5.57 |  8.66 | 0.38 | -2.9 | -3.0 | +7.8
+  no pitch chasing      5.14 |  7.97 | 0.36 | -2.9 | -3.0 | +8.1
+  rebuilt               5.58 |  7.36 | 0.17 | -1.3 | -4.6 | +4.1
+  rebuilt, rest .5      6.17 |  7.99 | 0.11 | -1.3 | -6.1 | +4.1
+  rebuilt, rest .25     6.51 |  8.31 | 0.08 | -1.3 | -6.6 | +4.1
+  no smoothing          5.57 |  7.41 | 0.24 | -1.2 | -4.4 | +4.0
+  not from mix          6.07 |  8.40 | 0.20 | -2.9 | -5.1 | +3.8
+  window .1             5.01 |  7.50 | 0.23 | -0.5 | -2.6 | +6.2
+  limit 4               5.73 |  7.74 | 0.18 | -1.4 | -4.8 | +4.2
+  rebuilt attack 0.35   6.08 |  7.95 | 0.11 | -1.2 | -3.4 | +4.1
+  rebuilt attack 0.7    6.05 |  7.94 | 0.12 | -1.0 | -2.2 | +4.1
+piano0 19 slices: distance to the true note in dB | same, worst slice | flicker (true 0.17 ) | first 30 ms dB | 2-8 kHz dB | SDR
+  uncleaned            12.74 | 19.35 | 0.87 | +5.3 | +6.3 | -4.2
+  as you heard          6.17 |  7.80 | 0.42 | -3.8 | -4.3 | +7.2
+  no pitch chasing      5.86 |  7.65 | 0.39 | -3.8 | -4.3 | +8.1
+  rebuilt               5.99 |  9.10 | 0.20 | -0.2 | -4.5 | +4.6
+  rebuilt, rest .5      6.60 |  9.91 | 0.12 | -0.2 | -5.7 | +4.6
+  rebuilt, rest .25     6.93 | 10.31 | 0.08 | -0.2 | -6.0 | +4.6
+  no smoothing          5.98 |  9.11 | 0.26 | -0.2 | -4.3 | +4.6
+  not from mix          6.48 |  9.16 | 0.24 | -1.8 | -6.4 | +4.6
+  window .1             5.65 |  8.87 | 0.27 | -0.8 | -3.4 | +4.9
+  limit 4               6.12 |  9.10 | 0.21 | -0.2 | -5.4 | +5.2
+  rebuilt attack 0.35   6.48 |  9.56 | 0.12 | -0.3 | -4.1 | +4.6
+  rebuilt attack 0.7    6.44 |  9.27 | 0.13 | +0.1 | -1.9 | +4.5
+piano2 14 slices: distance to the true note in dB | same, worst slice | flicker (true 0.12 ) | first 30 ms dB | 2-8 kHz dB | SDR
+  uncleaned            10.97 | 15.24 | 0.74 | +7.2 | +6.0 | -5.6
+  as you heard          5.76 |  7.40 | 0.35 | -1.9 | -4.8 | +5.9
+  no pitch chasing      5.53 |  6.93 | 0.37 | -1.6 | -4.2 | +6.0
+  rebuilt               5.37 |  6.08 | 0.18 | +2.5 | -3.8 | +5.1
+  rebuilt, rest .5      5.94 |  6.65 | 0.10 | +2.5 | -4.9 | +5.1
+  rebuilt, rest .25     6.26 |  7.06 | 0.08 | +2.5 | -5.3 | +5.1
+  no smoothing          5.36 |  6.06 | 0.20 | +2.5 | -3.8 | +5.1
+  not from mix          5.98 |  6.87 | 0.25 | -0.5 | -5.5 | +5.1
+  window .1             5.16 |  6.56 | 0.24 | +1.9 | -3.8 | +6.0
+  limit 4               5.57 |  6.22 | 0.18 | +1.8 | -4.1 | +5.1
+  rebuilt attack 0.35   5.88 |  6.63 | 0.10 | +2.5 | -4.2 | +5.1
+  rebuilt attack 0.7    5.87 |  6.63 | 0.10 | +2.6 | -3.2 | +5.0
+Finished scales against the true notes:
+1 cleaned distance 4.39 | flicker 0.42 | 2-8 kHz +0.3 dB | first 30 ms +0.0 dB
+2 rebuilt distance 4.28 | flicker 0.26 | 2-8 kHz +0.0 dB | first 30 ms +0.3 dB
+3 true notes distance 0.00 | flicker 0.11 | 2-8 kHz +0.0 dB | first 30 ms +0.0 dB
+
+== replay_final.py: the replay score of isolated slices
+band0        18 slices, 100% covered>=60%, 0 without their note,  39 notes | chance 0.243 now 0.575/0.471 isolated +0.094±0.038 / +0.114±0.025 rule +0.094±0.038 / +0.114±0.025 true note +0.144±0.049 / +0.180±0.033
+band1        17 slices, 100% covered>=60%, 0 without their note,  36 notes | chance 0.193 now 0.487/0.412 isolated +0.132±0.066 / +0.186±0.080 rule +0.132±0.066 / +0.186±0.080 true note +0.124±0.129 / +0.178±0.140
+band2        15 slices,  93% covered>=60%, 0 without their note,  35 notes | chance 0.187 now 0.441/0.319 isolated +0.153±0.036 / +0.209±0.038 rule +0.150±0.038 / +0.206±0.039 true note +0.217±0.041 / +0.287±0.022
+piano0       15 slices, 100% covered>=60%, 0 without their note,  29 notes | chance 0.332 now 0.725/0.641 isolated +0.089±0.028 / +0.116±0.022 rule +0.089±0.028 / +0.116±0.022 true note +0.044±0.073 / +0.085±0.048
+piano1       15 slices,  93% covered>=60%, 0 without their note,  29 notes | chance 0.276 now 0.560/0.495 isolated +0.141±0.062 / +0.172±0.058 rule +0.141±0.063 / +0.173±0.057 true note +0.169±0.075 / +0.203±0.078
+piano2       11 slices, 100% covered>=60%, 0 without their note,  21 notes | chance 0.247 now 0.604/0.542 isolated +0.205±0.046 / +0.209±0.044 rule +0.205±0.046 / +0.209±0.044 true note +0.234±0.049 / +0.247±0.050
+recording 0  22 slices,  36% covered>=60%, 0 without their note,  71 notes | chance 0.289 now 0.464/0.425 isolated -0.011±0.012 / +0.001±0.013 rule -0.000±0.005 / +0.003±0.006
+recording 1   8 slices,   0% covered>=60%, 0 without their note,  33 notes | chance 0.246 now 0.581/0.537 isolated -0.005±0.006 / -0.001±0.006 rule +0.000±0.000 / +0.000±0.000
+recording 2  12 slices,   0% covered>=60%, 0 without their note,  11 notes | chance -0.139 now 0.145/0.205 isolated -0.002±0.003 / -0.001±0.001 rule +0.000±0.000 / +0.000±0.000
+recording 3  29 slices,  41% covered>=60%, 0 without their note, 199 notes | chance 0.175 now 0.409/0.391 isolated +0.002±0.013 / +0.014±0.015 rule +0.003±0.013 / +0.015±0.015
+recording 5  30 slices,   0% covered>=60%, 0 without their note,  35 notes | chance -0.033 now 0.743/0.735 isolated +0.025±0.026 / +0.025±0.025 rule +0.000±0.000 / +0.000±0.000
+recording 6  33 slices,  42% covered>=60%, 0 without their note, 165 notes | chance 0.155 now 0.344/0.331 isolated +0.024±0.021 / +0.037±0.025 rule +0.013±0.020 / +0.025±0.025
+solo0         8 slices,   0% covered>=60%, 0 without their note,   9 notes | chance 0.062 now 0.604/0.577 isolated +0.016±0.023 / +0.018±0.025 rule +0.000±0.000 / +0.000±0.000 true note +0.016±0.022 / +0.019±0.024
+solo1         7 slices,  14% covered>=60%, 0 without their note,  10 notes | chance 0.408 now 0.619/0.618 isolated +0.046±0.022 / +0.050±0.023 rule +0.026±0.035 / +0.028±0.037 true note +0.048±0.021 / +0.051±0.021
+solo2         7 slices,  29% covered>=60%, 0 without their note,  10 notes | chance 0.129 now 0.621/0.587 isolated +0.012±0.004 / +0.021±0.004 rule -0.001±0.002 / +0.002±0.005 true note +0.034±0.035 / +0.036±0.032
+strings0     14 slices,  93% covered>=60%, 0 without their note,  22 notes | chance 0.209 now 0.579/0.514 isolated +0.014±0.057 / +0.095±0.078 rule +0.015±0.056 / +0.095±0.077 true note +0.004±0.111 / +0.076±0.129
+strings1     15 slices, 100% covered>=60%, 0 without their note,  21 notes | chance 0.277 now 0.592/0.505 isolated +0.102±0.064 / +0.138±0.070 rule +0.102±0.064 / +0.138±0.070 true note +0.101±0.053 / +0.135±0.064
+strings2     12 slices,  92% covered>=60%, 0 without their note,  17 notes | chance 0.141 now 0.489/0.432 isolated +0.136±0.140 / +0.172±0.148 rule +0.138±0.139 / +0.176±0.145 true note +0.101±0.182 / +0.124±0.197

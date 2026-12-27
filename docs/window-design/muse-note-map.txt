@@ -1,0 +1,86 @@
+1. Piano-roll ledger
+
+The DAW piano roll, taken seriously. Pitch lanes run horizontally, with a real keyboard strip on the left: white keys, black keys, C labels. Octave bands alternate subtly so your eye can find C4 without reading. The waveform shrinks to a thin strip at the top, sharing the time axis, instead of sitting behind the notes competing with them.
+
+0:00    0:10    0:20    0:30    0:40
+wave    ──╱╲──╱╲╲──╱╲───╱╲╲╲──╱╲──╱╲╲──
+C5  ░░░ │              ▓▓
+B4  ███ │        ▒▒▒▒
+C4  ░░░ │  ██        ████      ▒▒
+B3  ███ │      ▒▒           ██
+C3  ░░░ │            ██████
+██ slice   ▒▒ left out (hatched)   ▓▓ overtone
+
+At rest: Slices are solid blue blocks with a white 2px border. Left-out notes are grey with a diagonal hatch, and the hatch direction encodes the reason: rising hatch for overtones, falling hatch for too short, cross-hatch for unsure, plain grey for lower-ranked. Under each slice, a short orange underline bar shows overlap: its length is the percentage of the note covered by other notes, so a half-covered note gets a half-length bar. At 1,000 notes and full zoom-out, blocks under 3px wide merge into a solid lane segment with a count, and split apart as you zoom.
+
+On hover: The note gets a thick white outline and two square handles appear on its left and right edges. Its overtones light up as small orange ticks in the lanes an octave and a fifth-plus-octave above, connected by a thin vertical line at the note's start. A text label follows the cursor: A#2 · 2:03.37 · 0.29s · 53% · overlap 12% · overtone of A#1. No tooltip box needed, just text with a solid background plate.
+
+When selected: The note turns orange, handles stay visible for dragging, and the waveform strip shows solid bracket lines marking exactly the slice region. Arrow keys nudge edges. Double-click toggles slice/left-out, same as now.
+
+Future features: Spectrogram replaces the lane banding as a solid image behind the blocks; blocks keep their borders so they stay readable, and a toggle flips between lanes and spectrogram rather than layering both. Before/after clean-up is a hold-to-compare key: hold B and the picture swaps to pre-clean-up state, release to return, with changed notes outlined in orange in both states.
+
+Colours, dark: background #111418, lane A #1B2129, lane B #151A20, slice #0072B2, selected #E69F00, left-out #6B7280, text #F2F4F7, muted text #9CA3AF, waveform #D1D5DB, overlap bar #E69F00.
+Colours, light: background #FFFFFF, lane A #F3F4F6, lane B #E5E7EB, slice #0072B2, selected #D55E00, left-out #9CA3AF, text #111418, muted text #4B5563, waveform #374151, overlap bar #D55E00.
+
+Left out on purpose: The big waveform behind the notes. It looks lovely in your screenshot and it tells you almost nothing once notes are drawn over it. It demotes to a strip. Also left out: confidence as colour intensity, because solid-colour limits plus colour-blindness make intensity ramps unreadable. Confidence lives in the hover label and the table.
+
+2. Before/after tape
+
+Two stacked tapes sharing one time axis. Top tape is the raw detection, bottom tape is after clean-up. A vertical playhead line crosses both. This makes the clean-up step the hero of the picture instead of a checkbox.
+
+BEFORE   ▒▒  ▓▓▓    ▒▒▒▒     ▓▓      ▒▒▒
+              │ playhead
+AFTER    ████        ████     █████   ███
+         0:00    0:10    0:20    0:30
+
+At rest: Top tape notes are all grey or orange, small and dense. Bottom tape slices are blue, larger, sparse. Notes that clean-up removed appear on the bottom tape as hollow outlines in their old position, so you see what vanished and where. Pitch is still vertical within each tape, compressed.
+
+On hover: Hovering a note on either tape outlines its counterpart on the other tape. If it was merged, lines connect the two original boxes to the one surviving box. If it was dropped as an overtone, a line connects it down to the fundamental that absorbed it. Overtones on hover work the same way, ticks above the note.
+
+When selected: Selection only really lives on the bottom tape, since that is what exports. Draggable edges, overlap underline, same as concept 1. Selecting a top-tape-only note shows why it died and offers "restore" in the inspector.
+
+Future features: Spectrogram can replace the background of either tape, most usefully the top one, since that is where you judge whether detection missed something. Overlap bars on the bottom tape. This concept is the only one where before/after needs no toggle or hold-key, it is always visible.
+
+Colours, dark: background #0F1115, top tape #1F242E, bottom tape #151A20, slice #56B4E9, removed outline #E69F00, raw note #9CA3AF, playhead #E69F00, text #F2F4F7.
+Colours, light: background #FFFFFF, top tape #E5E7EB, bottom tape #F9FAFB, slice #0072B2, removed outline #D55E00, raw note #6B7280, playhead #D55E00, text #111418.
+
+Left out on purpose: Vertical pitch precision. Two tapes means each gets half the height, so pitch lanes get cramped and neighbouring semitones blur together at 1,000 notes. You trade pitch readability for process readability. Also left out: the keyboard strip, there is no room.
+
+3. Triage board
+
+Abandon pitch as the vertical axis. Rows are reasons: Slice, Overtone, Too short, Unsure, Lower-ranked. Each note is a block in its reason row, positioned by time, labelled with its pitch as text inside the block. It reads like a kanban board for notes.
+
+SLICE       [D2]    [F2]      [G2]     [A#2]
+OVERTONE       [D3]     [F3]       [A3]
+TOO SHORT  [C4]   [E4]     [G4]
+UNSURE          [B3]    [D4]
+LOWER RANK [F2] [F2]  [A2]   [A2] [C3]
+
+At rest: Each row has its own colour and symbol: blue square for slice, orange triangle for overtone, pink circle for too short, yellow question mark for unsure, grey dash for lower-ranked. This is the Okabe-Ito colour-blind-safe palette, and the symbols make colour redundant anyway. Row headers show counts. Clicking a row header solos that row and collapses the others to thin strips.
+
+On hover: The block outlines in white, and related notes highlight across rows: the fundamental of an overtone, the better take of a lower-ranked note, the notes overlapping it. Overtones appear as triangle markers in the overtone row at the right time. The label shows full details.
+
+When selected: Selected block turns white with black text, handles appear for edge dragging, and buttons in the inspector move it between rows: "Make slice", "Leave out", which is really just changing its row. Overlap shows as a segmented bar inside the block: solid portion is clean, striped portion is covered by other notes.
+
+Future features: Spectrogram does not fit naturally, it would be a separate strip at the top sharing the time axis. Before/after is a row-count comparison: hold B and blocks animate, well, jump, between their before and after rows. Draggable edges work but feel odd, because block width is duration while row position is category.
+
+Colours, dark: background #111418, slice #0072B2, overtone #E69F00, too short #CC79A7, unsure #F0E442, lower-ranked #6B7280, text #F2F4F7, selected fill #FFFFFF with text #111418.
+Colours, light: background #FFFFFF, slice #0072B2, overtone #D55E00, too short #CC79A7, unsure #B58900, lower-ranked #9CA3AF, text #111418, selected fill #111418 with text #FFFFFF.
+
+Left out on purpose: The musical picture. You cannot see a melody, a chord, or a bassline in this view, and for a musician that is a real loss. What you gain is instant understanding of what the clean-up did and why. This is an audit view, not a composing view.
+
+Which one a musician understands in five seconds
+
+Concept 1, the piano-roll ledger, and it is not close. Every musician who has touched a DAW already reads a piano roll fluently: up is higher, right is later, block length is duration, keyboard on the left confirms it. Your current screenshot is already 80 percent of a piano roll. The only things missing are the keyboard, the lane banding, and status encoding that does not rely on blue versus grey alone. Concepts 2 and 3 both require learning a new metaphor, and concept 3 actively hides the music.
+
+Concept 2 is the best second view, as a toggle, for the specific moment of judging clean-up. Concept 3 is what you build if support questions keep asking "why was my note left out", because it answers that at a glance.
+
+Smallest first step from your screenshot
+
+Three changes, no restructuring:
+
+1. Add the keyboard strip on the left and alternate the lane background by octave. Pure rectangles, and it instantly anchors pitch.
+2. Give left-out notes hatch patterns by reason instead of flat grey, and put the legend in the strip where "23 slices, 77 left out" already sits. This fixes colour-blindness and answers "why" without a click.
+3. Add the orange overlap underline under blue slices. One rectangle per note, length proportional to overlap percentage, which you already compute for the table.
+
+Those three get you concept 1's readability with your existing layout, table, and interactions untouched. The waveform demotion and spectrogram toggle can come later, when the spectrogram actually lands.

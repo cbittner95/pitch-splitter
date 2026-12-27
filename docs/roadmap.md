@@ -1,0 +1,97 @@
+# Roadmap
+
+What to build next, and why. It comes from a [study of four similar tools](similar-tools/README.md) in December 2026. More detail on the ideas marked *(ideas)* is in [ideas.md](ideas.md). Working experiments for many steps are in [prototypes/](../prototypes/README.md).
+
+Do one item at a time, and check each with `python -m quality` and by ear.
+
+Sizes: **S** is a small change in one or two files, **M** a new module with tests, **L** touches most of the app. Two terms:
+
+- **Covered:** how much of a slice has other notes sounding over it.
+- **Replay score:** how close an instrument, cut from the first half of a recording, comes to playing the second half. 1 is a perfect match.
+
+## 1. Stop harming the sound
+
+- [x] **Test pieces and scores** that ship with the project: `python -m quality`.
+- [x] **New pitch reader** (`tuning.py`). It takes two readings, and leaves a slice alone if they differ by more than 10 cents. Known limit: notes with strong vibrato, about ±25 cents or more, are left alone.
+- [ ] **Retune by plain resampling instead of Rubber Band** (S). About 1 ms per slice instead of 45. Shifting a slice and back changes its spectrum by 2.3 dB with Rubber Band, and by nothing measurable this way. Slices get at most 3% longer or shorter. The prototype was one line: `soxr.resample(x, sr, sr * 2 ** (cents / 1200), quality="VHQ")`. Filled-in notes are moved much further, so they keep Rubber Band.
+- [ ] **Add a little silence before looking for notes** (S). basic-pitch 0.4.0 skips the end of a recording, about 0.4 s per minute. In a 143-second test, the last second was never searched. Prototype: `file_end.py`.
+- [ ] **Turn off basic-pitch's "melodia trick"**, with a fix so the strongest note isn't lost (S). On 48 single-note files, 49 false notes became 32, for one more real note missed. Prototype: `melodia_off.py`.
+- [ ] **Turn on `snap_edges`**, after a listen (S). Slices starting over 30 ms late: solo 22% → 9%, strings 35% → 27%. The cost: about 10% of piano and band slices start over 30 ms early.
+- [ ] **A "one note at a time" setting** for bass, voice and solo lines (S). StemDeck reports bass accuracy going from 0.54 to 0.77 with its bass preset, mostly thanks to this rule.
+- [ ] **A speech recording in the tests** (S). Gliding speech may often make the two pitch readings differ. If so, speech needs a reader that follows a moving pitch: `moving_pitch.py`.
+- [ ] **A "Speech / glitch" preset** *(ideas)* (S), in `STARTING_POINTS` in `gui/settings_panel.py`. Choose its settings after the changes above, as those alter which notes are found, and start from the ones in ideas.md. First judge the 110-slice version by ear.
+
+## 2. Clean heavily covered slices, then pick longer ones
+
+- [ ] **Clean slices that are at least 60% covered** (M). Keep only what sits on the note's own overtones. In a blind test, the cleaned version won for 7 of 8 of these. Leave cleaner slices alone: there was nothing to gain. Prototype: `isolate.py`, 0.05 to 0.2 s per slice.
+  - Use full strength, without a slider. The gentle version was never picked.
+  - Follow a moving pitch only when it's certain (`isolate_moving.py` isn't careful enough yet).
+  - Use the same filter on both stereo channels.
+  - Find out why low notes do worse.
+  - Don't call it "isolation" in the code: `takes.py` uses that word for a score.
+  - Before it becomes the default, it should pass a second blind test: 16 new heavily covered slices, "as now" against "cleaned", with at least 12 wins.
+- [ ] **Two ways to listen** (S): a switch on each note, "In the song" / "On its own", and a button that plays the song with its own samples, "Hear it play itself".
+- [ ] **Rebuild what cleaning damages** (M). Cleaned notes were in tune, but glitchy, flat and muffled. Copying an overtone straight from the recording whenever no other note shares it cut the flicker by about a third on three piano pieces. Overall, those slices came only slightly closer to the true notes. Try it on real recordings first. Prototype: `rebuild_overtones.py`.
+- [ ] **Let length count more in picking the best take** (S). Today's score prefers uncovered takes, and those are short. On three dense recordings, typical slices went from 0.21–0.45 s to about 0.5 s, and the replay score rose by about 0.1 together with cleaning. The weights tried: confidence 0.30, isolation 0, loudness 0.20, length 0.45, peak 0.05. The replay score favours length, so ears should decide.
+
+After that, let people change the length of slices *(ideas)*:
+
+- [ ] **Make all slices the same length** (M): cut the end off longer ones, stretch shorter ones. Needs a limit or a warning, since 0.2 s to 1 s is five times as long.
+- [ ] **All longer or shorter by the same factor** (S).
+- [ ] **Flatten the pitch within a slice** (M), so speech sounds more like a melody. Rubber Band has `--pitchmap`. Not tried yet.
+
+Do stretching and large pitch shifts in one pass. `rubberband_shift()` cuts or pads its result to the original length, which has to change.
+
+## 3. The last step into a sampler
+
+Cleaning has to come first. In the test below, every key played the right slice at the right pitch, but it sounded wrong, because in 11 of 17 slices the note itself was only 5 to 37% of the sound.
+
+- [ ] **One description of the instrument, shared by all writers** (S). `write_sfz` and `write_sampler_map` each work out zones themselves, and `pipeline.py` has one `if` per file. Do this before adding a format.
+- [ ] **One Ableton Simpler file (`.adv`) that plays every slice** (S). Live's own Grand Piano works this way, in what its documentation calls [multisample mode](https://docs.cycling74.com/apiref/lom/simplerdevice/). Tested in Live 12 Lite on 37 keys. Prototype: `live_simpler.py`.
+- [ ] **Fade slices out over 30 to 80 ms instead of 10** (S). On real recordings, a typical slice stops while it's only 1 to 6 dB below its loudest moment.
+- [ ] **Velocity ranges from measured loudness**, and an envelope that suits plucks (S).
+- [ ] **Random takes:** each key press plays any of a note's takes *(ideas)* (S). SFZ can play at random, and Simpler files have round-robin and random settings. Neither is tested.
+- [ ] **A check of the finished export** (S). Do all files exist, and do roots and zones agree?
+
+## 4. Editing
+
+- [ ] **Write the notes to a MIDI file, and read one back** (S). Notes could be corrected in any piano roll before an editor exists here.
+- [ ] **Project and edits in plain Python modules, saved to a file** (M). Picks are lost when the window closes. Keeping this out of the window also makes a later switch to Qt easier.
+- [ ] **Drag note edges, click to split, undo** (M). PitchNet shows a simple way: a 6-pixel grab zone and a cut line on hover.
+- [ ] **Playback through `sounddevice`** (M), for an instant before/after and an instant stop.
+- [ ] **Set the length of a single slice by hand** *(ideas)* (S). Needs the stretching from step 2.
+- [ ] **Choose a time range to sample from** (S).
+
+## 5. Picture and guidance
+
+The [mock-up](window-design/note-map.png) shows the first three. The sketches and texts next to it are suggestions by Muse, another AI model.
+
+- [ ] **Give the notes more room** (S). In the default window a box was 3 pixels high. Let the map take two thirds of the space it shares with the tables, and fit it to the pitches in view.
+- [ ] **Hollow boxes for rejected notes** (S). Pointing at a reason in the legend lights up its notes.
+- [ ] **A clearer keyboard, and orange along the covered part of a slice** (S). Show the orange only once zoomed in: across a whole song it made slices harder to find.
+- [ ] **A note's overtones on hover** (S).
+- [ ] **Preview while dragging a slider** (M). Only the colours change until you let go.
+- [ ] **Spectrogram behind the notes** (M). In Tkinter: 0.4 s for three minutes of audio, then 10 ms per zoom step.
+- [ ] **Guide mode:** click anything and it explains itself (S).
+- [ ] **Error messages with a next step** (S). A failed file only says "failed (see log)" today.
+- [ ] **"Export 23 slices" instead of "Export"** (S), with "Hear it play itself" as the biggest button after a run.
+
+## Later
+
+- **Sustain loops** *(ideas)*. Try stretching first: at most 18% of the slices from three music recordings looped smoothly, even after cleaning. Speech is untested.
+- **A newer note detector**, or stem separation. Try either by hand first. Never bundle Demucs's weights: [their licence is unclear](https://github.com/adefossez/demucs#license).
+- **An app bundle**, if other people are to use it, and **Qt**.
+- **Root notes in the WAVs, and a DecentSampler file**, only if someone asks. DecentSampler can import SFZ itself.
+- **Slicing by words** *(ideas)*, as a separate tool. Smallest version first: one WAV per word, without tuning.
+
+## Not worth doing
+
+- **A web interface.** StemDeck's has about 132,000 lines of JavaScript. All of pitch-splitter had 5,200 lines.
+- **Rewriting the window now.** Tkinter is fast enough.
+- **Files for Ableton's Sampler.** It needs Live Suite, and Simpler does the job in Lite.
+- **Smarter take ranking or blending detector windows.** The first is close to its limit, and the second gained nothing.
+
+## Loose ends
+
+- **There is no licence file**, so nobody else may legally reuse the code. MIT would fit.
+- **The automatic tests only run on Linux**, while the project is developed on a Mac.
