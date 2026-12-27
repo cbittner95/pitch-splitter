@@ -6,7 +6,6 @@ Run them from the project folder, with its environment active. They use the test
 
 | File | For step | What it does |
 |---|---|---|
-| `file_end.py` | 1 | Shows that basic-pitch misses the end of long recordings, and that added silence helps |
 | `melodia_off.py` | 1 | Switches off basic-pitch's "melodia trick" without losing the strongest note |
 | `isolate.py` | 2 | Cleans one note out of the mix. This is the version to build |
 | `isolate_moving.py` | 2 | The same for a note whose pitch moves. Follows too eagerly: wrong in 9 of 49 piano slices |
