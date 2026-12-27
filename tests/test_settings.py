@@ -23,9 +23,9 @@ from pitch_splitter.settings import (
 )
 
 
-def test_drop_unavailable_steps_checks_librosa_and_rubberband(monkeypatch):
+def test_drop_unavailable_steps_checks_libraries_and_rubberband(monkeypatch):
     def fake_find_spec(name: str):
-        return None if name in ("pyloudnorm", "librosa") else importlib.util.find_spec(name)
+        return None if name == "pyloudnorm" else importlib.util.find_spec(name)
 
     monkeypatch.setattr(importlib.util, "find_spec", fake_find_spec)
     monkeypatch.setattr(shutil, "which", lambda _cmd: None)
@@ -36,11 +36,10 @@ def test_drop_unavailable_steps_checks_librosa_and_rubberband(monkeypatch):
     assert s.pitch_correct is False
     assert len(warnings) == 2
     assert "pyloudnorm" in warnings[0]
-    assert "librosa" in warnings[1]
     assert "rubberband" in warnings[1].lower() or "Rubber Band" in warnings[1]
 
     s_explicit = Settings(pitch_correct=True)
-    with pytest.raises(ToolMissing, match="librosa"):
+    with pytest.raises(ToolMissing, match="Rubber Band"):
         drop_unavailable_steps(s_explicit, explicit={"pitch_correct"})
 
 

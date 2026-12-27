@@ -57,8 +57,8 @@ COMP_MAKEUP_DB = None       # dB after compression; None = auto (restore pre-com
 PITCH_CORRECT = True        # snap slices to the nearest semitone (formant-preserving)
 PITCH_TOLERANCE_CENTS = 5.0 # leave slices this close to the semitone untouched
 SKIP_BEND_CENTS = None      # skip pitch correction if basic-pitch bend range >= this (cents)
-MAX_PITCH_ANALYSIS_S = 3.0  # cap audio window sent to pYIN so long pads stay fast
-MIN_PITCH_PERIOD_SAMPLES = 16  # upsample before pYIN when a note's period is shorter than this
+MAX_PITCH_ANALYSIS_S = 3.0  # how much of a long note is read, from its middle
+MAX_READING_GAP_CENTS = 10.0  # leave a slice alone if two readings of its pitch differ by more
 PEAK_CEILING_DB = -1.0      # peak limit applied after any processing (dBFS)
 TRUE_PEAK = False           # measure 4x-oversampled inter-sample peak for ceiling (needs scipy)
 

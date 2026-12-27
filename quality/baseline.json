@@ -1,0 +1,134 @@
+{
+ "band0": {
+  "cents": 4.911,
+  "clean": -7.15,
+  "false": 22,
+  "ghosts": 1,
+  "late": 10.0,
+  "length": 0.9052,
+  "missed": 16,
+  "replay": 0.5636,
+  "slices": 21
+ },
+ "band1": {
+  "cents": 5.8509,
+  "clean": -7.5665,
+  "false": 27,
+  "ghosts": 1,
+  "late": 15.7895,
+  "length": 1.0794,
+  "missed": 19,
+  "replay": 0.4908,
+  "slices": 20
+ },
+ "band2": {
+  "cents": 4.6242,
+  "clean": -5.6897,
+  "false": 20,
+  "ghosts": 1,
+  "late": 12.0,
+  "length": 0.8814,
+  "missed": 14,
+  "replay": 0.4494,
+  "slices": 26
+ },
+ "piano0": {
+  "cents": 3.758,
+  "clean": -4.167,
+  "false": 11,
+  "ghosts": 0,
+  "late": 0.0,
+  "length": 0.8588,
+  "missed": 2,
+  "replay": 0.7183,
+  "slices": 19
+ },
+ "piano1": {
+  "cents": 4.4329,
+  "clean": -4.383,
+  "false": 8,
+  "ghosts": 1,
+  "late": 0.0,
+  "length": 1.0317,
+  "missed": 0,
+  "replay": 0.5548,
+  "slices": 17
+ },
+ "piano2": {
+  "cents": 4.4504,
+  "clean": -5.9884,
+  "false": 0,
+  "ghosts": 0,
+  "late": 0.0,
+  "length": 0.9452,
+  "missed": 7,
+  "replay": 0.5558,
+  "slices": 14
+ },
+ "solo0": {
+  "cents": 1.84,
+  "clean": 7.7142,
+  "false": 3,
+  "ghosts": 2,
+  "late": 0.0,
+  "length": 0.673,
+  "missed": 1,
+  "replay": 0.575,
+  "slices": 11
+ },
+ "solo1": {
+  "cents": 1.5424,
+  "clean": 8.0499,
+  "false": 1,
+  "ghosts": 0,
+  "late": 37.5,
+  "length": 0.7704,
+  "missed": 0,
+  "replay": 0.5897,
+  "slices": 8
+ },
+ "solo2": {
+  "cents": 1.5771,
+  "clean": 8.8707,
+  "false": 8,
+  "ghosts": 2,
+  "late": 33.3333,
+  "length": 0.5847,
+  "missed": 5,
+  "replay": 0.5796,
+  "slices": 8
+ },
+ "strings0": {
+  "cents": 3.5828,
+  "clean": -7.8094,
+  "false": 28,
+  "ghosts": 1,
+  "late": 31.5789,
+  "length": 1.5715,
+  "missed": 24,
+  "replay": 0.5513,
+  "slices": 20
+ },
+ "strings1": {
+  "cents": 4.1329,
+  "clean": -5.2111,
+  "false": 34,
+  "ghosts": 2,
+  "late": 47.619,
+  "length": 2.3113,
+  "missed": 29,
+  "replay": 0.5695,
+  "slices": 23
+ },
+ "strings2": {
+  "cents": 5.9615,
+  "clean": -5.717,
+  "false": 33,
+  "ghosts": 1,
+  "late": 47.3684,
+  "length": 1.665,
+  "missed": 37,
+  "replay": 0.4787,
+  "slices": 20
+ }
+}

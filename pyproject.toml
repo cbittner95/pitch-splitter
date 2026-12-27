@@ -13,7 +13,6 @@ requires-python = ">=3.10"
 # pkg_resources (setuptools<81).
 dependencies = [
     "basic-pitch",
-    "librosa",
     "numpy<2",
     "pyloudnorm",
     "setuptools<81",

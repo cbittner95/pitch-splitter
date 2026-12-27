@@ -14,17 +14,17 @@ Install (use Python 3.10 or 3.11; on 3.12+ pip fails trying to compile
 NumPy, because basic-pitch's dependencies have no builds for it):
     python3.11 -m venv ~/pitch-splitter-env
     source ~/pitch-splitter-env/bin/activate
-    pip install basic-pitch soundfile librosa "numpy<2" "setuptools<81" pyloudnorm
+    pip install basic-pitch soundfile "numpy<2" "setuptools<81" pyloudnorm
 
 Why the pins: basic-pitch installs TensorFlow 2.15 (or TensorFlow Lite, with
 Python 3.10 on Linux), which fails with NumPy 2.x, and its `resampy` dependency
 still imports `pkg_resources`, which setuptools 81+ no longer provides.
 
-Optional system tools (if pyloudnorm, librosa, or Rubber Band is missing, the
-default normalization or pitch correction is skipped with a warning):
+Optional system tools (if pyloudnorm or Rubber Band is missing, the default
+normalization or pitch correction is skipped with a warning):
   - ffmpeg: reads formats soundfile can't (M4A/AAC, Opus, WMA, video files...).
       macOS: brew install ffmpeg   Debian/Ubuntu: sudo apt install ffmpeg
-  - Rubber Band CLI: needed for --pitch-correct (alongside librosa).
+  - Rubber Band CLI: needed for --pitch-correct.
       macOS: brew install rubberband   Debian/Ubuntu: sudo apt install rubberband-cli
   - tkinter: needed only for the GUI (Debian/Ubuntu: sudo apt install python3-tk).
       To drop files on its window, also: pip install tkinterdnd2

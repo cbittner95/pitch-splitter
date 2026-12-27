@@ -271,11 +271,11 @@ class Settings:
         info="Gain after compression. Automatic makes a slice as loud as it was before.")
     pitch_correct: bool = option(
         config.PITCH_CORRECT, "Pitch correction (Rubber Band)", step="Pitch correction",
-        needs=("librosa", "rubberband"), raw=False, same_slices=True,
+        needs=("rubberband",), raw=False, same_slices=True,
         help="snap each slice to the nearest semitone with Rubber Band, preserving formants; "
-             "needs librosa and the rubberband CLI (default: {default})",
+             "needs the rubberband CLI (default: {default})",
         info="Moves each slice to the nearest semitone with Rubber Band, and keeps its timbre "
-             "(formants).")
+             "(formants). Leaves a slice alone if its pitch can't be told for sure.")
     pitch_tolerance_cents: float = option(
         config.PITCH_TOLERANCE_CENTS, "Tolerance", called="Pitch tolerance",
         part_of="pitch_correct", low=0, same_slices=True, slider=Slider(0, 50, 1, "cents"),
@@ -455,7 +455,7 @@ class ToolMissing(Exception):
 # What some steps need: what to say if it's missing, in short and in full
 TOOLS = {
     **{library: (f"{library} not installed", f"{library} is not installed (pip install {library})")
-       for library in ("pyloudnorm", "librosa", "scipy")},
+       for library in ("pyloudnorm", "scipy")},
     "rubberband": ("Rubber Band CLI not found",
                    "the Rubber Band CLI is not on PATH "
                    "(brew install rubberband / sudo apt install rubberband-cli)"),
