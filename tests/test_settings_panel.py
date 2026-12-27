@@ -44,7 +44,7 @@ def test_gui_preset_round_trip(make_gui, monkeypatch, tmp_path: Path, settings):
 
 
 def test_gui_preset_with_missing_tools(make_gui, monkeypatch, tmp_path: Path):
-    gui = make_gui("rubberband", "pyloudnorm", "scipy")
+    gui = make_gui("soxr", "pyloudnorm", "scipy")
     panel = gui.panel
     preset = tmp_path / "preset.json"
     preset.write_text(json.dumps({"pitch_correct": True, "normalize_lufs": -20,

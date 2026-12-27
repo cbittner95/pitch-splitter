@@ -1,7 +1,6 @@
 import importlib.util
 import json
 import math
-import shutil
 import subprocess
 from pathlib import Path
 
@@ -20,6 +19,7 @@ from pitch_splitter.processing import (
     normalize_loudness,
     pitch_correct,
     process_take,
+    retune,
 )
 from pitch_splitter.settings import RAW_SETTINGS, Settings
 
@@ -157,9 +157,7 @@ def test_pitch_correct_skips_wide_bend(monkeypatch):
     assert info["pitch_shift_cents"] == 0.0
 
 
-@pytest.mark.skipif(importlib.util.find_spec("basic_pitch") is None
-                    or shutil.which("rubberband") is None,
-                    reason="needs basic-pitch and the Rubber Band CLI")
+@pytest.mark.skipif(importlib.util.find_spec("basic_pitch") is None, reason="needs basic-pitch")
 def test_with_the_real_tools(tmp_path: Path, capsys):
     """Everything together, on a D major scale played 30 cents sharp."""
     scale = [50, 52, 54, 55, 57, 59, 61, 62]
@@ -187,9 +185,35 @@ def test_with_the_real_tools(tmp_path: Path, capsys):
     assert [slices[pitch]["start_time_s"] for pitch in scale] == pytest.approx(starts, abs=0.002)
 
 
+@pytest.mark.parametrize("sr, channels", [(44100, 2), (48000, 1), (8000, 2)])
+@pytest.mark.parametrize("cents", [-49, -5.5, 12, 49])
+def test_retune(sr, channels, cents):
+    pytest.importorskip("soxr")
+    audio = sine(hz(60 - cents / 100), sr=sr, amp=0.5, channels=channels)
+    out = retune(audio, sr, cents)
+    assert out.dtype == np.float32 and out.shape[1] == channels
+    assert out.shape[0] == pytest.approx(len(audio) / 2 ** (max(cents, 0) / 1200), abs=2)
+    assert estimate_offset_cents(out, sr, 60) == pytest.approx(0, abs=0.5)
+    # As loud as before, away from the edges
+    middle = slice(len(out) // 4, len(out) // 2)
+    assert np.abs(out[middle]).max() == pytest.approx(0.5, abs=0.01)
+    assert retune(audio[:3], sr, cents).shape[0] <= 3
+
+
+def test_pitch_correction_does_not_use_rubber_band(monkeypatch):
+    pytest.importorskip("soxr")
+    monkeypatch.setattr(processing, "rubberband_shift", None)  # fails if it's called
+    take = make_take(60, 0, sine(hz(60.3), duration_s=1.0))
+    out = process_take(take, 44100, Settings(normalize_lufs=None, compress=False))
+    assert take.processing["pitch_shift_cents"] == pytest.approx(-30, abs=1)
+    assert out.shape == take.audio.shape  # it's slowed down, and what's too long is cut off
+    assert estimate_offset_cents(out, 44100, 60) == pytest.approx(0, abs=1)
+    assert np.abs(out[-1]).max() < 1e-3  # and it still fades out
+
+
 def test_a_slice_whose_pitch_is_unsure_is_left_alone(monkeypatch):
     monkeypatch.setattr(processing, "estimate_offset_cents", lambda *_args: None)
-    monkeypatch.setattr(processing, "rubberband_shift", None)  # fails if it's called
+    monkeypatch.setattr(processing, "retune", None)  # fails if it's called
     audio, info = sine(440.0), {}
     assert pitch_correct(audio, 44100, 69, Settings(), info) is audio
     assert info == {"pitch_offset_cents": None, "pitch_shift_cents": 0.0}

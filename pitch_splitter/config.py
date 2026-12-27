@@ -54,7 +54,7 @@ COMP_RATIO = 2.0
 COMP_ATTACK_MS = 10.0       # slow enough to let each note's attack through
 COMP_RELEASE_MS = 100.0
 COMP_MAKEUP_DB = None       # dB after compression; None = auto (restore pre-comp loudness)
-PITCH_CORRECT = True        # snap slices to the nearest semitone (formant-preserving)
+PITCH_CORRECT = True        # snap slices to the nearest semitone
 PITCH_TOLERANCE_CENTS = 5.0 # leave slices this close to the semitone untouched
 SKIP_BEND_CENTS = None      # skip pitch correction if basic-pitch bend range >= this (cents)
 MAX_PITCH_ANALYSIS_S = 3.0  # how much of a long note is read, from its middle

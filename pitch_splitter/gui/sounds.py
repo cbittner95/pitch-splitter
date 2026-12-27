@@ -227,7 +227,8 @@ class Sounds:
             part = sf.read(str(path), dtype="float32", always_2d=True)[0]
             if part.shape[1] > sound.shape[1]:
                 sound = np.zeros((last - first, part.shape[1]), np.float32)
-            sound[there] = part[here]
+            part = part[here]  # which pitch correction can have made a bit shorter
+            sound[there][:len(part)] = part
         return sound
 
     @staticmethod

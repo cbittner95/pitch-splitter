@@ -210,6 +210,22 @@ def test_hearing_only_the_slices(live_gui, tmp_path: Path):
     assert gui.map.playhead >= gui.track.start_of(takes[0])
 
 
+def test_slices_that_pitch_correction_made_shorter(live_gui, monkeypatch):
+    """They can still be lined up: there's a bit more silence after them."""
+    gui, player = live_gui, live_gui.sounds.player
+    monkeypatch.setattr(processing, "process_take", lambda take, *_: take.audio[:-900] * 0 + 0.5)
+    gui.switch_view("up")
+    gui.listen(0.0)
+    pump(gui, until=lambda: gui.sounds.playing)
+    first = min(gui.track.slices, key=gui.track.start_of)
+    end = first.end_frame - first.start_frame
+    sound = player.played[-1]
+    assert np.allclose(sound[:end - 900], 0.5, atol=1e-4) and not sound[end - 900:end].any()
+    assert len(sound) == gui.track.frames
+    gui.select(first)  # by itself
+    pump(gui, until=lambda: gui.sounds.playing and len(player.played[-1]) == end - 900)
+
+
 def test_changing_the_view_while_it_plays(live_gui):
     gui = live_gui
     player = gui.sounds.player

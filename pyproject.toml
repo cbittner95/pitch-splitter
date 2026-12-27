@@ -17,6 +17,7 @@ dependencies = [
     "pyloudnorm",
     "setuptools<81",
     "soundfile",
+    "soxr",
 ]
 
 [project.optional-dependencies]
