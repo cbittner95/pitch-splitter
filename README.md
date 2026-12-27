@@ -4,7 +4,7 @@ Detects polyphonic notes in an audio clip with [basic-pitch](https://github.com/
 and slices the clip into one 24-bit WAV per note, named for Ableton's browser
 (`060_C3_001.wav`, MIDI 60 = C3). By default it leaves out overtones that a
 listener wouldn't hear as notes, keeps the best take of each pitch and applies
-conservative loudness normalization, compression and formant-preserving pitch
+conservative loudness normalization, compression and pitch
 correction (`--raw` turns all of that off). It also writes `metadata.csv`, an SFZ
 instrument and a JSON sampler map.
 
@@ -19,7 +19,7 @@ projects:
 ```bash
 python3.11 -m venv ~/pitch-splitter-env
 source ~/pitch-splitter-env/bin/activate     # Windows: %USERPROFILE%\pitch-splitter-env\Scripts\activate
-pip install basic-pitch soundfile "numpy<2" "setuptools<81" pyloudnorm
+pip install basic-pitch soundfile "numpy<2" "setuptools<81" pyloudnorm soxr
 # Or install this repo in editable mode (also adds the `pitch-splitter` CLI):
 pip install -e ".[gui,dev]"
 ```
@@ -37,17 +37,17 @@ Getting Python 3.11:
 `resampy` dependency working. On macOS, basic-pitch runs its model with Apple's
 CoreML instead of TensorFlow, and with Python 3.10 it uses TensorFlow Lite
 (Linux) or ONNX Runtime (Windows). `pyloudnorm` is used for loudness
-normalization.
+normalization, and `soxr` for pitch correction.
 
 Optional system tools:
 
 | Tool | Needed for | macOS | Debian/Ubuntu |
 | --- | --- | --- | --- |
 | ffmpeg | M4A/AAC, Opus, WMA, video files, and anything else soundfile can't read | `brew install ffmpeg` | `sudo apt install ffmpeg` |
-| Rubber Band CLI | `--pitch-correct` and `--fill-missing` | `brew install rubberband` | `sudo apt install rubberband-cli` |
+| Rubber Band CLI | `--fill-missing` | `brew install rubberband` | `sudo apt install rubberband-cli` |
 | tkinter | the GUI only | included with python.org Python | `sudo apt install python3-tk` |
 
-If `pyloudnorm` or Rubber Band is missing, the default normalization
+If `pyloudnorm` or `soxr` is missing, the default normalization
 or pitch correction is skipped with a warning and the rest of the run goes ahead.
 Asking for that step with a flag (`--normalize-lufs`, `--pitch-correct`)
 exits with an error instead.
@@ -292,7 +292,7 @@ peak ceiling → fades.
 | `--comp-attack-ms` | 10 | Attack (slow enough to let each note's attack through) |
 | `--comp-release-ms` | 100 | Release |
 | `--comp-makeup-db` | auto | Gain after compression. Auto restores each slice's loudness from before compression, so a normalization target still holds. |
-| `--pitch-correct` / `--no-pitch-correct` | on | Snap each slice to the nearest semitone with Rubber Band, preserving formants |
+| `--pitch-correct` / `--no-pitch-correct` | on | Snap each slice to the nearest semitone, by playing it slightly faster or slower |
 | `--pitch-tolerance-cents` | 5 | Leave slices this close to the semitone untouched |
 | `--skip-bend-cents` | off | Skip pitch correction when basic-pitch's pitch-bend range reaches this many cents (1/3-semitone bin resolution) |
 | `--peak-ceiling-db` | -1 | When any processing is on, lower slices whose peak exceeds this |
@@ -304,7 +304,10 @@ a gate on, the log says how loud the recording's quietest parts are, and about
 10 dB above that is a good start. Try it with `--dry-run`, or in the GUI, which starts there.
 
 Pitch correction measures how far the overtones of a slice's own note are off
-pitch, up to ±50 cents, then shifts the slice by the opposite amount. Other notes
+pitch, up to ±50 cents, then plays the slice faster or slower to make up for it.
+The WAV gets up to 3% shorter than `duration_s` says, or loses as much of its end.
+Notes that are filled in are moved much further, so Rubber Band does both in one go
+for them. Other notes
 in the slice can mislead it, so it takes two different readings. If they differ
 by more than 10 cents, as with strong vibrato, or there's no clear reading, it
 leaves the slice alone (empty `pitch_offset_cents`).

@@ -7,7 +7,7 @@
   "late": 10.0,
   "length": 0.9052,
   "missed": 16,
-  "replay": 0.5636,
+  "replay": 0.5632,
   "slices": 21
  },
  "band1": {
@@ -18,7 +18,7 @@
   "late": 15.7895,
   "length": 1.0794,
   "missed": 19,
-  "replay": 0.4908,
+  "replay": 0.4823,
   "slices": 20
  },
  "band2": {
@@ -29,7 +29,7 @@
   "late": 12.0,
   "length": 0.8814,
   "missed": 14,
-  "replay": 0.4494,
+  "replay": 0.4488,
   "slices": 26
  },
  "piano0": {
@@ -40,7 +40,7 @@
   "late": 0.0,
   "length": 0.8588,
   "missed": 2,
-  "replay": 0.7183,
+  "replay": 0.7156,
   "slices": 19
  },
  "piano1": {
@@ -51,7 +51,7 @@
   "late": 0.0,
   "length": 1.0317,
   "missed": 0,
-  "replay": 0.5548,
+  "replay": 0.5538,
   "slices": 17
  },
  "piano2": {
@@ -62,7 +62,7 @@
   "late": 0.0,
   "length": 0.9452,
   "missed": 7,
-  "replay": 0.5558,
+  "replay": 0.5563,
   "slices": 14
  },
  "solo0": {
@@ -73,7 +73,7 @@
   "late": 0.0,
   "length": 0.673,
   "missed": 1,
-  "replay": 0.575,
+  "replay": 0.5751,
   "slices": 11
  },
  "solo1": {
@@ -84,7 +84,7 @@
   "late": 37.5,
   "length": 0.7704,
   "missed": 0,
-  "replay": 0.5897,
+  "replay": 0.5878,
   "slices": 8
  },
  "solo2": {
@@ -95,7 +95,7 @@
   "late": 33.3333,
   "length": 0.5847,
   "missed": 5,
-  "replay": 0.5796,
+  "replay": 0.5765,
   "slices": 8
  },
  "strings0": {
@@ -106,7 +106,7 @@
   "late": 31.5789,
   "length": 1.5715,
   "missed": 24,
-  "replay": 0.5513,
+  "replay": 0.5504,
   "slices": 20
  },
  "strings1": {
@@ -117,7 +117,7 @@
   "late": 47.619,
   "length": 2.3113,
   "missed": 29,
-  "replay": 0.5695,
+  "replay": 0.5697,
   "slices": 23
  },
  "strings2": {
@@ -128,7 +128,7 @@
   "late": 47.3684,
   "length": 1.665,
   "missed": 37,
-  "replay": 0.4787,
+  "replay": 0.4739,
   "slices": 20
  }
 }

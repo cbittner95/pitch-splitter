@@ -23,23 +23,23 @@ from pitch_splitter.settings import (
 )
 
 
-def test_drop_unavailable_steps_checks_libraries_and_rubberband(monkeypatch):
+def test_drop_unavailable_steps_checks_libraries_and_programs(monkeypatch):
     def fake_find_spec(name: str):
-        return None if name == "pyloudnorm" else importlib.util.find_spec(name)
+        return None if name in ("pyloudnorm", "soxr") else importlib.util.find_spec(name)
 
     monkeypatch.setattr(importlib.util, "find_spec", fake_find_spec)
     monkeypatch.setattr(shutil, "which", lambda _cmd: None)
 
-    s = Settings(normalize_lufs=-18.0, pitch_correct=True)
+    s = Settings(normalize_lufs=-18.0, pitch_correct=True, fill_missing=True)
     warnings = drop_unavailable_steps(s)
     assert s.normalize_lufs is None
-    assert s.pitch_correct is False
-    assert len(warnings) == 2
-    assert "pyloudnorm" in warnings[0]
-    assert "rubberband" in warnings[1].lower() or "Rubber Band" in warnings[1]
+    assert s.pitch_correct is s.fill_missing is False
+    assert len(warnings) == 3
+    for tool in ("pyloudnorm", "soxr", "Rubber Band"):
+        assert sum(tool in warning for warning in warnings) == 1
 
     s_explicit = Settings(pitch_correct=True)
-    with pytest.raises(ToolMissing, match="Rubber Band"):
+    with pytest.raises(ToolMissing, match="soxr"):
         drop_unavailable_steps(s_explicit, explicit={"pitch_correct"})
 
 

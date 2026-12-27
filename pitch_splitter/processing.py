@@ -147,7 +147,7 @@ def rubberband_shift(x: np.ndarray, sr: int, semitones: float, log=print) -> np.
     pyrubberband wraps), using 32-bit float temp files to keep full resolution."""
     exe = shutil.which("rubberband")
     if exe is None:
-        raise ToolMissing("Pitch correction needs the Rubber Band CLI on PATH")
+        raise ToolMissing("Filling in missing notes needs the Rubber Band CLI on PATH")
     engine = _rubberband_engine_args(exe)
     with tempfile.TemporaryDirectory() as td:
         src, dst = Path(td, "in.wav"), Path(td, "out.wav")
@@ -177,6 +177,18 @@ def rubberband_shift(x: np.ndarray, sr: int, semitones: float, log=print) -> np.
     return np.pad(y, ((0, n - y.shape[0]), (0, 0)))
 
 
+def retune(x: np.ndarray, sr: int, cents: float) -> np.ndarray:
+    """Move a sound's pitch by playing it a little faster or slower. For such small steps
+    that's cleaner than Rubber Band: nothing is smeared, and by less than 50 cents it's too
+    little to hear in the timbre. The result is up to 3% shorter, and never longer, as the
+    end of a sound that's slowed down is cut off."""
+    import soxr
+
+    moved = soxr.resample(np.ascontiguousarray(x, np.float32), sr * 2 ** (cents / 1200), sr,
+                          quality="VHQ")
+    return moved[:x.shape[0]]
+
+
 def _bends_too_much(bend_range_cents: float | None, s: Settings) -> bool:
     return (
         s.skip_bend_cents is not None
@@ -190,14 +202,14 @@ def pitch_correct(
     bend_range_cents: float | None = None, log=print, semitones: int = 0,
 ) -> np.ndarray:
     """Move a slice of the note `midi` to that note's exact pitch, and by `semitones` from
-    there. That's done in one go, as every pitch shift costs some quality."""
+    there. Both are done in one go, as a shift by semitones costs some quality."""
     offset = (None if _bends_too_much(bend_range_cents, s)
               else estimate_offset_cents(x, sr, midi))
     info["pitch_offset_cents"] = round(offset, 1) if offset is not None else None
     correction = 0.0 if offset is None or abs(offset) < s.pitch_tolerance_cents else -offset
     info["pitch_shift_cents"] = round(correction, 1)
-    if not correction and not semitones:
-        return x
+    if not semitones:
+        return retune(x, sr, correction) if correction else x
     return rubberband_shift(x, sr, semitones + correction / 100.0, log)
 
 
