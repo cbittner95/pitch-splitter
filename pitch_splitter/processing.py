@@ -14,9 +14,10 @@ import numpy as np
 import soundfile as sf
 
 from .audio import apply_fades, peak_of, rms_of, to_db, true_peak_of
-from .config import MAX_GAIN_DB, MAX_PITCH_ANALYSIS_S, MIN_PITCH_PERIOD_SAMPLES
+from .config import MAX_GAIN_DB
 from .settings import Settings, ToolMissing
 from .takes import Take
+from .tuning import estimate_offset_cents
 
 
 def apply_gate(x: np.ndarray, sr: int, threshold_db: float, info: dict) -> np.ndarray:
@@ -123,59 +124,6 @@ def compress(x: np.ndarray, sr: int, s: Settings, info: dict) -> np.ndarray:
     info["comp_max_gr_db"] = round(float(gr.max()) if n_blocks else 0.0, 2)
     info["comp_makeup_db"] = round(makeup, 2)
     return (y * 10 ** (makeup / 20)).astype(np.float32)
-
-
-def estimate_offset_cents(x: np.ndarray, sr: int, midi: int) -> float | None:
-    """Median detuning (cents) of the slice from its MIDI note, via librosa's pYIN.
-
-    pYIN searches +/-2 semitones around the detected note (real notes drift and
-    wobble, so a tighter search misses them), and only frames within +/-50 cents
-    of the note are used. That keeps other notes in the mixed slice, and
-    overtones basic-pitch reported as notes, from steering the estimate.
-    Returns None when fewer than 3 frames qualify.
-    """
-    if midi < 12 or midi > 127:
-        return None
-    import librosa
-
-    note_hz = float(librosa.midi_to_hz(midi))
-    if note_hz > 0.45 * sr:
-        return None  # within 10% of the highest frequency this sample rate holds, or above
-    mono = x.mean(axis=1)
-    if sr / note_hz < MIN_PITCH_PERIOD_SAMPLES:
-        # pYIN's lag resolution is too coarse for such short periods (it can be
-        # tens of cents off, or refuse the frequency outright), so upsample.
-        from scipy.signal import resample_poly  # librosa depends on scipy
-
-        factor = math.ceil(2 * MIN_PITCH_PERIOD_SAMPLES * note_hz / sr)
-        mono = resample_poly(mono, factor, 1)
-        sr *= factor
-    fmin = float(librosa.midi_to_hz(midi - 2))
-    fmax = float(librosa.midi_to_hz(midi + 2))
-    # About four periods of the lowest searched pitch per analysis frame.
-    frame_length = max(2048, 1 << math.ceil(math.log2(4 * sr / fmin)))
-    # Trim brief attack/release edges so sharp transients or noisy tails don't skew the median.
-    trim = min(int(round(0.030 * sr)), mono.shape[0] // 10)
-    if trim > 0 and mono.shape[0] - 2 * trim >= frame_length // 2:
-        mono = mono[trim:mono.shape[0] - trim]
-    max_samples = int(round(MAX_PITCH_ANALYSIS_S * sr))
-    if mono.shape[0] > max_samples:
-        offset = (mono.shape[0] - max_samples) // 2
-        mono = mono[offset:offset + max_samples]
-    if mono.shape[0] < frame_length // 2:
-        return None
-    resolution, hop = 0.01, frame_length // 4  # 1-cent bins
-    # pyin's default transition limit spans more bins than this window holds;
-    # allow at most 1 semitone of movement per frame instead.
-    max_rate = sr / (12 * hop)  # octaves per second
-    f0, voiced, _ = librosa.pyin(mono, fmin=fmin, fmax=fmax, sr=sr,
-                                 frame_length=frame_length, hop_length=hop,
-                                 resolution=resolution, max_transition_rate=max_rate)
-    cents = 1200 * np.log2(f0[voiced & np.isfinite(f0)] / librosa.midi_to_hz(midi))
-    cents = cents[np.abs(cents) < 50]
-    if cents.size < 3:
-        return None
-    return float(np.median(cents))
 
 
 @functools.lru_cache(maxsize=4)

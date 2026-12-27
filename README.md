@@ -19,7 +19,7 @@ projects:
 ```bash
 python3.11 -m venv ~/pitch-splitter-env
 source ~/pitch-splitter-env/bin/activate     # Windows: %USERPROFILE%\pitch-splitter-env\Scripts\activate
-pip install basic-pitch soundfile librosa "numpy<2" "setuptools<81" pyloudnorm
+pip install basic-pitch soundfile "numpy<2" "setuptools<81" pyloudnorm
 # Or install this repo in editable mode (also adds the `pitch-splitter` CLI):
 pip install -e ".[gui,dev]"
 ```
@@ -37,17 +37,17 @@ Getting Python 3.11:
 `resampy` dependency working. On macOS, basic-pitch runs its model with Apple's
 CoreML instead of TensorFlow, and with Python 3.10 it uses TensorFlow Lite
 (Linux) or ONNX Runtime (Windows). `pyloudnorm` is used for loudness
-normalization, and `librosa` is used for pitch-correction detuning analysis.
+normalization.
 
 Optional system tools:
 
 | Tool | Needed for | macOS | Debian/Ubuntu |
 | --- | --- | --- | --- |
 | ffmpeg | M4A/AAC, Opus, WMA, video files, and anything else soundfile can't read | `brew install ffmpeg` | `sudo apt install ffmpeg` |
-| Rubber Band CLI | `--pitch-correct` (alongside `librosa`) and `--fill-missing` | `brew install rubberband` | `sudo apt install rubberband-cli` |
+| Rubber Band CLI | `--pitch-correct` and `--fill-missing` | `brew install rubberband` | `sudo apt install rubberband-cli` |
 | tkinter | the GUI only | included with python.org Python | `sudo apt install python3-tk` |
 
-If `pyloudnorm`, `librosa`, or Rubber Band is missing, the default normalization
+If `pyloudnorm` or Rubber Band is missing, the default normalization
 or pitch correction is skipped with a warning and the rest of the run goes ahead.
 Asking for that step with a flag (`--normalize-lufs`, `--pitch-correct`)
 exits with an error instead.
@@ -303,11 +303,11 @@ the noise under it. It should sit between the noise and the quietest notes: with
 a gate on, the log says how loud the recording's quietest parts are, and about
 10 dB above that is a good start. Try it with `--dry-run`, or in the GUI, which starts there.
 
-Pitch correction measures each slice's detuning with librosa's pYIN (trimming
-brief attack/release edges when possible), using only readings within ±50 cents
-of the detected note, then shifts by the opposite amount. Slices with no stable
-reading are left unchanged (empty `pitch_offset_cents`). Because slices come
-from a mix, overlapping notes can make the reading less precise.
+Pitch correction measures how far the overtones of a slice's own note are off
+pitch, up to ±50 cents, then shifts the slice by the opposite amount. Other notes
+in the slice can mislead it, so it takes two different readings. If they differ
+by more than 10 cents, as with strong vibrato, or there's no clear reading, it
+leaves the slice alone (empty `pitch_offset_cents`).
 
 ### Naming, export and JSON output
 
@@ -404,6 +404,7 @@ music in one major or minor key.
 | `listening.py` | What a listener would hear: overtones, split notes, chords |
 | `takes.py` | Rating the takes of each note, and filling in notes that have none |
 | `processing.py` | Noise gate, loudness, compression, pitch correction and fades |
+| `tuning.py` | Measuring how far a slice is out of tune |
 | `export.py` | Writing `metadata.csv`, `sampler_map.json` and the `.sfz` instrument |
 | `notes.py` | Names of notes and keys |
 | `gui/window.py` | The window. Its parts, such as the settings and the picture, are in the other files in `gui/`. |
@@ -432,3 +433,31 @@ it, say so with `needs`. Also add it to `any_processing` in `settings.py`.
 
 To check a change, run `pip install -e ".[dev]"` once, then `ruff check .` and
 `pytest`.
+
+### Did it get better?
+
+`python -m quality` scores the slices, which takes about a minute. It makes 12 short
+pieces of music whose notes are all known (solo, piano, band and strings), runs
+pitch-splitter on them, and compares the scores with those in `quality/baseline.json`.
+Behind a change, `+` means better and `!` worse.
+
+| Score | What it says |
+| --- | --- |
+| missed, false | Real notes that weren't found, and found notes that aren't real |
+| slices, ghosts | How many slices there are, and how many hold no real note of their pitch |
+| late % | How many slices start more than 30 ms late, so without some of the attack |
+| cents off | How far the slices are out of tune, on average |
+| clean dB | How much louder the slice's own note is than everything else in it |
+| length s | How long a typical slice is |
+| replay | How much the second half of a piece, played with slices of the first half, sounds like the original (1 is a perfect match) |
+
+```bash
+python -m quality piano                       # only the piano pieces
+python -m quality --no-pitch-correct          # with other settings
+python -m quality song.mp3 --baseline my.json --update   # save the scores of a recording
+python -m quality --update                    # save the new scores, along with a change
+```
+
+Your own recordings only get the scores that need no right answers: slices, length and
+replay. The pieces use a small, simple soundfont, so also listen to real music before you
+trust a gain. Small differences in the scores between computers are normal.

@@ -143,24 +143,6 @@ def test_rubberband_engine_probe_cached(monkeypatch):
     processing._rubberband_engine_args.cache_clear()
 
 
-def test_estimate_offset_cents_rejects_extreme_midi():
-    audio = sine(440.0, sr=44100, duration_s=0.5)
-    assert estimate_offset_cents(audio, 44100, 0) is None
-    assert estimate_offset_cents(audio, 44100, 128) is None
-
-
-@pytest.mark.parametrize("sr, midi", [(8000, 90), (8000, 105), (44100, 108), (44100, 69)])
-def test_estimate_offset_cents_is_accurate_for_high_notes(sr, midi):
-    """Periods of only a few samples used to be read tens of cents off, or to crash."""
-    pytest.importorskip("librosa")
-    freq = 440 * 2 ** ((midi - 69 + 0.20) / 12)  # 20 cents sharp
-    offset = estimate_offset_cents(sine(freq, sr=sr, duration_s=0.6), sr, midi)
-    assert offset == pytest.approx(20, abs=3)
-    # Too close to what the sample rate can hold, or above it: no reading, no error
-    for too_high in (106, 108):
-        assert estimate_offset_cents(sine(3700, sr=8000), 8000, too_high) is None
-
-
 def test_pitch_correct_skips_wide_bend(monkeypatch):
     def should_not_run(*_args, **_kwargs):
         raise AssertionError("estimate_offset_cents should be skipped for bent note")
@@ -175,9 +157,9 @@ def test_pitch_correct_skips_wide_bend(monkeypatch):
     assert info["pitch_shift_cents"] == 0.0
 
 
-@pytest.mark.skipif(not all(map(importlib.util.find_spec, ("basic_pitch", "librosa")))
+@pytest.mark.skipif(importlib.util.find_spec("basic_pitch") is None
                     or shutil.which("rubberband") is None,
-                    reason="needs basic-pitch, librosa and the Rubber Band CLI")
+                    reason="needs basic-pitch and the Rubber Band CLI")
 def test_with_the_real_tools(tmp_path: Path, capsys):
     """Everything together, on a D major scale played 30 cents sharp."""
     scale = [50, 52, 54, 55, 57, 59, 61, 62]
@@ -203,6 +185,14 @@ def test_with_the_real_tools(tmp_path: Path, capsys):
     slices = {entry["midi_note"]: entry
               for entry in json.loads(capsys.readouterr().out)["slices"]}
     assert [slices[pitch]["start_time_s"] for pitch in scale] == pytest.approx(starts, abs=0.002)
+
+
+def test_a_slice_whose_pitch_is_unsure_is_left_alone(monkeypatch):
+    monkeypatch.setattr(processing, "estimate_offset_cents", lambda *_args: None)
+    monkeypatch.setattr(processing, "rubberband_shift", None)  # fails if it's called
+    audio, info = sine(440.0), {}
+    assert pitch_correct(audio, 44100, 69, Settings(), info) is audio
+    assert info == {"pitch_offset_cents": None, "pitch_shift_cents": 0.0}
 
 
 def test_notes_that_are_filled_in_are_moved_once(monkeypatch):
