@@ -1,10 +1,13 @@
+import importlib.util
+import sys
 from dataclasses import replace
 from pathlib import Path
 
+import numpy as np
 import pytest
 import soundfile as sf
 
-from helpers import sine
+from helpers import hz, plucks, sine
 from pitch_splitter import detection
 from pitch_splitter.detection import detect_notes
 from pitch_splitter.pipeline import Cancelled
@@ -84,3 +87,35 @@ def test_other_thresholds_need_no_new_answers_from_the_network(
     monkeypatch.setattr(detection, "MAX_CACHED_WINDOWS", 1)  # not even enough for one file
     detection._ANSWERS.clear()
     assert listens_to(clip, 0.6) == [0, 1, 2] and listens_to(clip, 0.7) == [1, 2]
+
+
+def test_the_detector_gets_silence_after_the_recording(
+        fake_basic_pitch, tmp_path: Path, monkeypatch):
+    clip, heard = tmp_path / "clip.wav", []
+    audio = sine(440, duration_s=2.0, channels=2) * np.float32([1, 0.5])
+    sf.write(str(clip), audio, 48000, subtype="FLOAT")
+    duration = len(audio) / 48000
+
+    def predict(path, _model, **_options):
+        heard.append(sf.read(path, dtype="float32"))
+        return {}, None, [(0.1, 0.5, 60, 0.9, None), (0.5, duration + 0.2, 62, 0.8, None),
+                          (duration + 0.1, duration + 0.4, 64, 0.7, None)]
+
+    monkeypatch.setattr(sys.modules["basic_pitch.inference"], "predict", predict)
+    found = detect_notes(clip, Settings())
+    sound, sr = heard[0]
+    assert sr == 48000 and sound.ndim == 1
+    assert np.allclose(sound[:len(audio)], audio.mean(axis=1))
+    assert len(sound) > len(audio) + 0.5 * sr and not sound[len(audio):].any()
+    # Notes end with the recording, and there are none in the silence.
+    assert [event[:3] for event in found] == [(0.1, 0.5, 60), (0.5, duration, 62)]
+
+
+@pytest.mark.skipif(importlib.util.find_spec("basic_pitch") is None, reason="needs basic-pitch")
+def test_notes_at_the_very_end_are_found(tmp_path: Path):
+    """basic-pitch by itself leaves out the last 0.6 s of this."""
+    clip = tmp_path / "clip.wav"
+    sf.write(str(clip), plucks([(1.0, hz(60)), (89.6, hz(60))], duration_s=90.0), 44100)
+    start, end, pitch, *_rest = max(detect_notes(clip, Settings()))
+    assert (start, pitch) == (pytest.approx(89.6, abs=0.05), 60)
+    assert 89.9 < end <= 90

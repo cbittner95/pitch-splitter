@@ -6,6 +6,7 @@ import hashlib
 import itertools
 import math
 import os
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -48,6 +49,21 @@ def _digest(path: Path, _size: int, _modified_ns: int) -> str:
     return digest.hexdigest()
 
 
+def _with_silence(audio_path: Path, folder: str) -> Path:
+    """A mono copy of a recording, with silence after it.
+
+    basic-pitch 0.4.0 makes 86.6 time steps per second, but counts on 86 and leaves out as
+    many at the end as that seems too much: 0.4 s per minute. This way, that's silence."""
+    copy = Path(folder, f"{audio_path.stem}.wav")
+    with sf.SoundFile(str(audio_path)) as source, sf.SoundFile(
+            str(copy), "w", source.samplerate, 1, subtype="FLOAT") as target:
+        for block in source.blocks(1 << 18, dtype="float32", always_2d=True):
+            target.write(block.mean(axis=1))
+        seconds = 0.5 + 0.01 * source.frames / source.samplerate
+        target.write(np.zeros(int(seconds * source.samplerate), np.float32))
+    return copy
+
+
 def detect_notes(audio_path: Path, s: Settings, progress=lambda _fraction: None) -> list:
     """Run basic-pitch and return its note events.
 
@@ -72,10 +88,11 @@ def detect_notes(audio_path: Path, s: Settings, progress=lambda _fraction: None)
         from basic_pitch.inference import predict  # imported late because it's slow
 
         model = _detector_model()
+        duration = sf.info(str(audio_path)).duration
         if hasattr(model, "predict"):
             # basic-pitch has no progress callback, but it calls model.predict once per
             # window (of about 1.6 s). Count those on a copy that shares the weights.
-            windows = math.ceil(sf.info(str(audio_path)).duration * 22050 / DETECTOR_WINDOW)
+            windows = math.ceil(duration * 22050 / DETECTOR_WINDOW)
             started = itertools.count()
             plain_predict = model.predict
             answers = _ANSWERS.pop(digest, [])
@@ -95,12 +112,15 @@ def detect_notes(audio_path: Path, s: Settings, progress=lambda _fraction: None)
 
             model = copy.copy(model)
             model.predict = counted_predict
-        model_output, _midi_data, note_events = predict(str(audio_path), model, **options)
+        with tempfile.TemporaryDirectory() as folder:
+            model_output, _midi_data, note_events = predict(
+                str(_with_silence(audio_path, folder)), model, **options)
         while len(_DETECTIONS) >= MAX_CACHED_DETECTIONS:
             del _DETECTIONS[next(iter(_DETECTIONS))]
         onsets = model_output.get("onset")  # per time step, for the 88 piano keys
-        _DETECTIONS[key] = [(*event[:5], onset_near(onsets, event[0], int(event[2])))
-                            for event in note_events]
+        _DETECTIONS[key] = [
+            (start, min(end, duration), pitch, *rest[:2], onset_near(onsets, start, int(pitch)))
+            for start, end, pitch, *rest in note_events if start < duration]
     return _DETECTIONS[key]
 
 
