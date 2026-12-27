@@ -1,0 +1,146 @@
+This is really a product-design problem disguised as two features. The “play the song with its own samples” button is the moment people understand the tool. The “as recorded / cleaned up” switch is the moment they trust it. Everything should build toward those two moments.
+
+Here is a bold and a safe version of each part, and what I would ship.
+
+1. The two minutes from drop to playback
+Safe version: a guided three-step flow
+
+State 1: Empty window, 0:00
+The whole window is one large drop target. Centre text: “Drop a recording. Get an instrument made from it.” Underneath, smaller: “WAV, MP3, M4A. Nothing leaves your computer.” A button below says “Choose a file” for people who do not drag.
+
+What moves: when a file drags over the window, the border thickens and the centre text changes to “Let go to slice it.”
+
+Where people get lost: almost nowhere. The risk is boredom. It looks like every converter tool.
+
+State 2: Listening, 0:05 to 0:40
+The waveform draws itself left to right as analysis runs. Note blocks appear in the piano roll in time order, grey first, then turning blue as clean-up decides which become samples. A single line of status text cycles: “Finding notes…”, “Removing overtones…”, “Choosing the best take of each note…” A progress bar is unnecessary if the picture itself is filling in.
+
+What moves: blocks pop in, some grey out, duplicates collapse into one blue block. The counter ticks up: “23 notes found.”
+
+Where people get lost: if analysis takes more than about 20 seconds with no visible change, they assume it froze. The filling picture prevents that. Never show a spinner alone.
+
+State 3: The instrument, 0:40 to 1:30
+Analysis ends. The screen settles into the piano roll, a playable keyboard strip at the bottom, and one large button, already focused: “Play it back with its own samples.” Smaller controls sit around it: export, settings, note list.
+
+What moves: nothing, deliberately. Stillness signals “done, your move.” The play button pulses once, gently, then stops.
+
+Where people get lost: if export is visually louder than play, they export before hearing anything and judge the tool on files instead of sound. Play must be the biggest thing on screen.
+
+State 4: Playback, 1:30 to 2:00
+They press play. The original song’s timing and pitches are performed by the cut samples. The playhead crosses the piano roll, each block flashes as its sample sounds, and the keyboard lights up. A toggle appears during playback: “Original / Samples” so they can A/B mid-song. At the end, one line appears: “That was 23 samples. Export them?” with the export button now highlighted.
+
+Where people get lost: if the reconstruction sounds rough and there is no original to compare, they blame the samples. The A/B toggle turns roughness into honesty: “close, but made of pieces.”
+
+Bold version: no steps, the song performs itself
+
+Drop the file and the window immediately starts playing the original while analysis runs underneath. Note blocks appear in sync with what you hear, as if the tool is transcribing live. When analysis finishes, without stopping, playback crossfades from the original recording into the sample reconstruction at the next bar. The screen shows one word change: “Original” becomes “Its own samples.”
+
+It is a magic trick. It is also risky: analysis time varies, crossfade timing is hard, and if detection is poor the trick exposes it instantly.
+
+What I would ship: the safe flow, with one bold theft: during State 2, play the original quietly with a mute button, so waiting feels like listening rather than loading. Keep the deliberate press-play moment. People remember what they chose to hear.
+
+2. The words
+The before/after switch on each note
+
+Safe:
+
+- Labels: “As recorded” / “Cleaned up”
+- Tooltip: “Cleaned up removes other notes ringing underneath this one.” (9 words)
+
+Bold:
+
+- Labels: “In the song” / “On its own”
+- Tooltip: “Hear this note alone, with the rest of the song removed.” (11 words)
+
+Ship: “In the song / On its own.” Musicians think in context versus isolation. “Cleaned up” implies the recording was dirty and invites disappointment when removal is imperfect. “On its own” promises separation, not perfection.
+
+For the global default, same words, with a third option only if needed: “Ask each time” is clutter. Skip it.
+
+The play button
+
+Safe:
+
+- Button: “Play the song with its own samples”
+- Tooltip: “Rebuilds the song using only the samples cut from it.” (10 words)
+
+Bold:
+
+- Button: “Hear it play itself”
+- Tooltip: “The song, performed entirely by samples cut from itself.” (9 words)
+
+Ship: the bold button with the safe tooltip. “Hear it play itself” is the whole product in four words and people will repeat it to friends. The tooltip does the explaining. But keep the safe wording in the README and export screen, where clarity beats charm.
+
+One more piece of microcopy that matters: the export button should say what happens next. “Export 23 samples” beats “Export.” Count included, always.
+
+3. Making short notes feel like a style
+
+The honest frame: this tool makes a plucked, percussive instrument, closer to a music box, kalimba, or chopped sample kit than to a piano. Say so early, then design so shortness reads as articulation.
+
+Safe approach: name the character, set the expectation.
+
+- In the empty state and README: “Best for plucks, stabs, bells, voices, and textures. Long sustained notes stay short.”
+- In the note list, show length plainly, and sort the “best take” choice partly by length so the longest clean version wins.
+- Add a gentle release fade on export so notes end like a pluck decaying, not a door slamming. A 30 to 80ms fade is honest finishing, not fake sustain.
+
+Bold approach: lean all the way into the chop.
+
+- Call the output a “chop kit” in the UI. Presets named by feel: “Plucks”, “Stabs”, “Texture”, “Everything”.
+- Add an optional “ring out” that loops the tail of each sample with a crossfade to extend decay, labelled exactly that: “Ring out: loops the tail so notes decay longer. Can sound artificial.” Off by default.
+- In playback reconstruction, short notes already sound right because the original rhythm carries them. Use that: the demo proves short is fine in context.
+
+What not to do: do not stretch, pad with reverb by default, or call samples “full notes.” One disappointed user who expected a piano costs more than ten who knew they were getting a music box.
+
+Ship: safe framing plus the bold preset names. “Plucks / Stabs / Texture” turns a limitation into a menu. Add ring-out later, only if users ask, and label it as a trick.
+
+4. Visual identity and README first screen
+Safe identity
+- Icon: a waveform sliced by vertical cuts into piano keys.
+- Colours: deep navy #14213D and warm amber #FCA311.
+- Type: a clean grotesque for UI, something like Inter; monospace for note names and timings.
+- Feel: trustworthy audio utility.
+Bold identity
+- Icon: a single note block cut out of a waveform, slightly rotated, like a piece lifted from a puzzle. The hole it left stays visible.
+- Colours: ink black #111418 and signal blue #0072B2, with orange #E69F00 reserved only for selection and the play moment. This matches your piano roll and is colour-blind safe.
+- Type: a characterful display face for the name and headings, such as Fraunces or Space Grotesk, paired with Inter for UI. Musicians trust tools that look like instruments, not dashboards.
+- Feel: a small instrument maker’s workshop.
+
+Ship: bold. Free tools spread by screenshots. Black, blue, one orange moment, and a lifted puzzle piece will be recognisable in a thumbnail. The safe version looks like a bank.
+
+README first screen
+
+One line, safe: “Turn any recording into a playable instrument made from its own notes.”
+One line, bold: “Drop a song. It hands you back its own notes as an instrument.”
+Ship the bold line, with the safe line as the subheading. Both audiences served.
+
+One picture: not a screenshot of settings. The piano roll mid-playback, playhead crossing, three blocks lit orange, keyboard below, and the button “Hear it play itself” visible. Caption: “The song, playing itself.” If it is a GIF, five seconds, looped, silent-safe.
+
+Three sound examples, each with original first, reconstruction second, same length:
+
+1. A solo voice or yodel: shows character and charm. Short notes sound intentional.
+2. A piano or guitar phrase: shows musical usefulness, the “I could write with this” case.
+3. Something absurd, a cartoon theme or a kitchen recording: shows range and gets shared. Your Monty Python “Spam” slice is exactly this. Lead with absurd if you are brave; it is the one people forward.
+
+Each example labelled with sample count and length: “23 samples, most under half a second.” Honesty as a feature.
+
+5. Thirty-second demo, no voice
+Safe storyboard
+- 0:00 to 0:03: Black screen, one line of text: “Drop a song.” A file drags in.
+- 0:03 to 0:10: Waveform draws, note blocks appear, counter rises. Text: “It finds the notes.”
+- 0:10 to 0:15: Grey blocks fade, blue blocks remain. Text: “It keeps the best of each.”
+- 0:15 to 0:25: Cursor clicks “Hear it play itself.” Playhead crosses, blocks flash, keyboard lights. Text: “Then the song plays itself.”
+- 0:25 to 0:30: Export click, sampler opens, keys pressed, notes sound. Text: “Free. Your recordings never leave your computer.”
+Bold storyboard
+- 0:00 to 0:02: A familiar, funny recording starts immediately, full screen waveform. No title.
+- 0:02 to 0:08: While it plays, note blocks carve themselves out of the waveform in time with the music.
+- 0:08 to 0:10: Music stops dead. Silence. One button on screen: “Hear it play itself.” Cursor hovers.
+- 0:10 to 0:22: Click. The same music returns, recognisably itself but plucked and chopped, blocks flashing. Halfway, a toggle flips “Original / Its own samples” twice so ears catch the difference.
+- 0:22 to 0:27: Hands on a MIDI keyboard play a new little melody with the samples. It is now an instrument, not a trick.
+- 0:27 to 0:30: Name, icon, one line: “Drop a song. Get its notes.” End on a single plucked note ringing out.
+
+Ship: bold. The two seconds of silence before the click are the whole ad. Safe explains; bold makes people lean in. Record the audio honestly, no sweetening, because the slight roughness is the proof it is real.
+
+Summary of what I would ship
+
+Safe flow with original audio during analysis. “In the song / On its own” for the switch. “Hear it play itself” for the button. Shortness framed as plucks, stabs, and textures, with preset names to match. Bold black-and-blue identity with orange saved for the play moment. Bold README line, playback screenshot, absurd example included. Bold demo with the silence before the click.
+
+The pattern: be safe wherever trust is at stake, be bold wherever memory is at stake.

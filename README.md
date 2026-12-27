@@ -431,6 +431,9 @@ it, say so with `needs`. Also add it to `any_processing` in `settings.py`.
 **An export format** is a setting that's on or off too, and a function in
 `export.py`. `process()` in `pipeline.py` calls it next to the others.
 
+What to build next is in [docs/roadmap.md](docs/roadmap.md), and experiments for it are
+in [prototypes/](prototypes/README.md).
+
 To check a change, run `pip install -e ".[dev]"` once, then `ruff check .` and
 `pytest`.
 

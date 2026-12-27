@@ -42,6 +42,7 @@ pythonpath = ["."]
 line-length = 100
 target-version = "py310"
 src = [".", "tests"]
+extend-exclude = ["prototypes"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "W"]
