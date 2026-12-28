@@ -183,7 +183,7 @@ are overridden by the preset, then by `--raw`, then by any other flag. With
 | `--min-note` / `--max-note` | none | Drop notes outside this MIDI number or note name (e.g. `C1`, `96`). Octaves follow `--note-naming`. |
 | `--max-overlap` | none | Drop notes overlapped by other detected notes more than this fraction (0–1) |
 | `--merge-gap-ms` | none | Merge overlapping or closely spaced detections of the same pitch (ms) |
-| `--snap-edges` / `--no-snap-edges` | off | Start each slice where its attack becomes audible, and end it before the next note's attack (see below) |
+| `--snap-edges` / `--no-snap-edges` | on (off with `--raw`) | Start each slice where its attack becomes audible, and end it before the next note's attack (see below) |
 | `--pre-roll-ms` | 5 | Padding before each note onset |
 | `--tail-ms` | 5 | Padding after each note end |
 | `--fade-in-ms` | 2 (5 with `--raw`) | Fade-in length to prevent clicks while preserving transients |
@@ -237,10 +237,10 @@ click of the next note. `--snap-edges` corrects the times from the audio itself:
   swells, the start moves 15 ms earlier.
 - A slice ends before the attack of a note that starts in its last 0.25 s (and
   in its second half).
-- Split notes are rejoined, as with `--audible-only`.
+- Split notes are rejoined, even with `--no-audible-only`.
 
 In fast strums, the strings are too close together to tell apart, so slices
-often start at the strum's first string.
+often start at the strum's first string. `--no-snap-edges` keeps basic-pitch's times.
 
 ### Take selection (per pitch, before any processing)
 
@@ -285,7 +285,7 @@ peak ceiling → fades.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `--raw` | off | Keep every detected note and take, use 5 ms linear fades, and skip normalization, compression and pitch correction: slices just as they were cut. Flags given alongside it still apply (e.g. `--raw --compress`). |
+| `--raw` | off | Keep every detected note and take, cut at basic-pitch's own times, use 5 ms linear fades, and skip normalization, compression and pitch correction: slices just as they were cut. Flags given alongside it still apply (e.g. `--raw --compress`). |
 | `--gate-threshold-db DB` | off | Noise gate: silence whatever stays below this level (dBFS), and drop notes that never reach it. |
 | `--normalize-lufs LUFS` | -18 | Normalize each slice to this integrated loudness. Slices shorter than 400 ms are measured with a shortened gating block. |
 | `--max-gain-db DB` | 24 | Cap positive normalization boost so very quiet bleed doesn't amplify noise |

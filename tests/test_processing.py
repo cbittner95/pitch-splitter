@@ -179,7 +179,7 @@ def test_with_the_real_tools(tmp_path: Path, capsys):
         assert abs(estimate_offset_cents(audio, sr, pitch)) < 5  # corrected
         assert measure_lufs(audio, sr) == pytest.approx(-18, abs=1)
 
-    assert main([str(clip), "--json", "--dry-run", "--snap-edges", "--pre-roll-ms", "0"]) == 0
+    assert main([str(clip), "--json", "--dry-run", "--pre-roll-ms", "0"]) == 0
     slices = {entry["midi_note"]: entry
               for entry in json.loads(capsys.readouterr().out)["slices"]}
     assert [slices[pitch]["start_time_s"] for pitch in scale] == pytest.approx(starts, abs=0.002)
