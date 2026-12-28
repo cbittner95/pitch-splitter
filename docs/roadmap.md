@@ -25,7 +25,8 @@ Sizes: **S** is a small change in one or two files, **M** a new module with test
 
 This comes before cleaning because it makes the later steps easier to judge: on parts of real songs, and by playing.
 
-- [ ] **Trim a recording, and ignore sections of it** *(ideas)* (M). Drag over the waveform to mark a section that gives no slices, or to keep only that part. The recording itself never changes, and every section can be moved, switched off or removed at any time.
+- [x] **Trim a recording, and ignore sections of it** (M). Drag over the waveform to mark a section that gives no slices, or to keep only that part. The recording itself never changes, and every section can be changed, switched off or removed at any time.
+- [ ] **Listen only to the part that's kept, in long recordings** *(ideas)* (S). The whole recording is still searched for notes, which takes 6 s for 6 minutes but 81 s for 20.
 - [ ] **Playback through `sounddevice`** (M), for several sounds at once, an instant start and stop, and an instant before/after. Today, an outside program plays one sound at a time, which rules out chords.
 - [ ] **One description of the instrument, shared by all writers** (S). `write_sfz` and `write_sampler_map` each work out zones themselves, and `pipeline.py` has one `if` per file. The keyboard needs the same answer to which slice a key plays, and so does every new export format.
 - [ ] **Play the slices with the computer keyboard** *(ideas)* (S), laid out as in Ableton Live. It should sound like the exported instrument. Needs the two items above.
@@ -65,7 +66,7 @@ Cleaning has to come first. In the test below, every key played the right slice 
 ## 5. Editing
 
 - [ ] **Write the notes to a MIDI file, and read one back** (S). Notes could be corrected in any piano roll before an editor exists here.
-- [ ] **Project and edits in plain Python modules, saved to a file** (M). Picks, and ignored sections once they exist, are lost when the window closes. Keeping this out of the window also makes a later switch to Qt easier.
+- [ ] **Project and edits in plain Python modules, saved to a file** (M). Picks and ignored sections are lost when the window closes. Keeping this out of the window also makes a later switch to Qt easier.
 - [ ] **Drag note edges, click to split, undo** (M). PitchNet shows a simple way: a 6-pixel grab zone and a cut line on hover.
 - [ ] **Set the length of a single slice by hand** *(ideas)* (S). Needs the stretching from step 3.
 

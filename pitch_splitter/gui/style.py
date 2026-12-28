@@ -4,10 +4,10 @@
 # and paler for those that are filled in.
 LIGHT = {"surface": "#ffffff", "shade": "#f5f5f5", "grid": "#e7e7e7", "axis": "#c2c2c2",
          "dim": "#666666", "ink": "#191919", "slice": "#257de0", "rest": "#a8a8a8",
-         "muted": "#dcdcdc", "glow": "#dcebfb", "filled": "#8fbdf0"}
+         "muted": "#cccccc", "glow": "#dcebfb", "filled": "#8fbdf0", "ignored": "#ececec"}
 DARK = {"surface": "#191919", "shade": "#212121", "grid": "#303030", "axis": "#474747",
         "dim": "#9c9c9c", "ink": "#efefef", "slice": "#338ced", "rest": "#666666",
-        "muted": "#3a3a3a", "glow": "#1d3450", "filled": "#275a92"}
+        "muted": "#404040", "glow": "#1d3450", "filled": "#275a92", "ignored": "#262626"}
 
 
 def tick_boxes(parent, outline: str = "#8a8a8a", fill: str = LIGHT["slice"]) -> dict:

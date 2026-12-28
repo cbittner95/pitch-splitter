@@ -281,3 +281,29 @@ def test_main_opens_the_gui_with_inputs_and_preset(make_gui, monkeypatch, tmp_pa
     gui.panel.load_preset(preset)
     assert gui.panel.settings() == Settings(tail_ms=9.0) and not gui.errors
     assert any("tail_sm" in item[1] for item in gui.threads.queue.queue)
+
+
+def test_parts_of_a_recording(tmp_path: Path, monkeypatch, capsys):
+    clip = tmp_path / "clip.wav"
+    sf.write(str(clip), sine(261.63, duration_s=2), 44100)
+    monkeypatch.setattr(detection, "detect_notes", lambda *_: [
+        (start, start + 0.3, 60 + number, 0.9, []) for number, start in enumerate((0.1, 0.6, 1.1))])
+
+    def kept(*flags):
+        assert main([str(clip), "-o", str(tmp_path), "--dry-run", "--json", *flags]) == 0
+        summary = json.loads(capsys.readouterr().out)
+        return [entry["midi_note"] for entry in summary["slices"]], summary["ignored_sections"]
+
+    assert kept() == ([60, 61, 62], [])
+    assert kept("--ignore", "0:00.5-1") == ([60, 62], [[0.5, 1]])
+    assert kept("--ignore", "0-0.5", "--ignore", "1-") == ([61], [[0, 0.5], [1, 2]])
+    assert kept("--keep-only", "0.5-1") == ([61], [[0, 0.5], [1, 2]])
+    assert kept("--keep-only", "0-1", "--ignore", "0.5-0.7") == ([60], [[0.5, 0.7], [1, 2]])
+
+    for flags, problem in ((["--ignore", "1-0.5"], "ends before it starts"),
+                           (["--keep-only", "x-1"], "not a time"),
+                           ([str(clip), "--ignore", "0-1"], "single input file")):
+        with pytest.raises(SystemExit) as exc:
+            main([str(clip), "--json", *flags])
+        assert exc.value.code == 2
+        assert problem in json.loads(capsys.readouterr().out)["error"]

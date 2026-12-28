@@ -1,11 +1,12 @@
 """What the window says about things."""
 
+from ..sections import Section, clock, span
 from ..takes import Take
 
 # What the Info box says when there's nothing else to say
 TIPS = ("Click a note to hear it. Double-click it to add it or leave it out. Click the waveform "
-        "to play from there. The mouse wheel zooms, and dragging moves the "
-        "picture.")
+        "to play from there, or drag over it to ignore a part. The mouse wheel zooms, and "
+        "dragging below the waveform moves the picture.")
 
 
 def format_number(value: float | None) -> str:
@@ -14,12 +15,6 @@ def format_number(value: float | None) -> str:
         return ""
     short = f"{value:g}"
     return short if float(short) == value else repr(value)
-
-
-def clock(seconds: float, digits: int = 2) -> str:
-    """Minutes and seconds, such as 1:02.50."""
-    minutes, seconds = divmod(round(seconds, digits), 60)
-    return f"{minutes:.0f}:{seconds:0{digits + 3 if digits else 2}.{digits}f}"
 
 
 def count_of(number: int, thing: str) -> str:
@@ -46,6 +41,16 @@ def describe_take(take: Take, sr: int, separator: str = "  ·  ") -> str:
     if take.why and not take.left_out:
         parts[-1] += f", {take.why}"
     return separator.join(parts)
+
+
+def describe_section(section: Section, known: bool) -> str:
+    """What there is to say about a part of the recording: one of its ignored sections, or
+    not yet."""
+    about = f"{span(section.start, section.end)}, {section.end - section.start:.2f} s long"
+    if not known:
+        return f"Marked: {about}.  Drag its edges to change it, then choose what to do with it."
+    return (f"{'Ignored' if section.on else 'Switched off'}: {about}.  Drag its edges to "
+            "change it.")
 
 
 def describe_processing(info: dict) -> str:

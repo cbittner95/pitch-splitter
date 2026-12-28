@@ -1,6 +1,7 @@
 import csv
 import itertools
 import json
+import math
 import shutil
 from dataclasses import replace
 from pathlib import Path
@@ -385,3 +386,74 @@ def test_notes_that_are_filled_in_have_the_right_pitch(tmp_path: Path, monkeypat
         assert abs(1200 * np.log2(found / hz(entry["midi_note"]))) < 5, entry["filename"]
         if entry["filled_from"]:
             assert np.abs(sound).max() <= 10 ** (-1 / 20) + 1e-4
+
+
+def test_ignored_sections_give_no_slices():
+    sr = 44100
+    played = [(0.1, 60), (0.6, 64), (1.1, 65), (1.6, 67), (2.1, 72)]
+    audio = plucks([(start, hz(pitch)) for start, pitch in played])
+    notes = [(start, start + 0.4, pitch, 0.9) for start, pitch in played]
+    notes[1] = (0.6, 1.4, 64, 0.9)  # still sounds as the next one starts
+
+    def plan(*ignored, picks=None, notes=notes, **settings):
+        s = replace(Settings(audible_only=False), **settings)
+        choice = choose_notes(notes, Listener(audio, sr), s, no_log, no_log, picks, ignored)
+        slices, others = cut_takes(choice, audio, sr, s, no_log)
+        assert len(slices) + len(others) == len(notes)
+        return {take.source: take for take in slices}, {take.source: take for take in others}
+
+    # A note that starts there is left out, and one that reaches into it ends there.
+    slices, others = plan((1.0, 1.3))
+    assert set(slices) == {(60, 0.1), (64, 0.6), (67, 1.6), (72, 2.1)}
+    assert others[65, 1.1].left_out == "ignored"
+    assert others[65, 1.1].why == "starts in an ignored section (0:01.00 to 0:01.30)"
+    assert slices[64, 0.6].end_frame == sr  # without the usual padding
+    assert plan()[0][64, 0.6].end_frame > 1.05 * sr
+    # So they no longer overlap. But a note that goes on after the section still counts there.
+    assert plan()[0][64, 0.6].overlap_ratio > 0.3 and slices[64, 0.6].overlap_ratio == 0
+    ringing = [(0.6, 2.0, 64, 0.9), (1.6, 2.0, 67, 0.9)]
+    assert plan((0.5, 1.5), notes=ringing)[0][67, 1.6].overlap_ratio == 1
+    # Neither padding nor the attack reaches into a section that ends just before the note.
+    assert plan((1.3, 1.6))[0][67, 1.6].start_frame == round(1.6 * sr)
+    assert plan()[0][67, 1.6].start_frame < 1.599 * sr
+
+    # The settings, and choices made by hand, are only about the rest.
+    by_hand = {(65, 1.1): True, (60, 0.1): False}
+    slices, others = plan((1.0, 1.3), picks=by_hand)
+    assert (others[65, 1.1].left_out, others[60, 0.1].left_out) == ("ignored", "picks")
+    assert (65, 1.1) in plan(picks=by_hand)[0]
+    # A note that's cut short may be too short by then.
+    assert plan((0.7, 1.0))[1][64, 0.6].left_out == "min_duration_s"
+    assert not plan((0, 9))[0]
+    # Without attacks to snap to, too
+    assert plan((1.0, 1.3), snap_edges=False)[0][64, 0.6].end_frame == sr
+
+
+def test_ignored_notes_do_not_count_towards_the_key():
+    c_major, far = [60, 62, 64, 65, 67, 69, 71, 72], [61, 63, 66, 68, 70, 73, 75, 78]
+    notes = [(start, end, pitch, 0.9) for start, end, pitch, *_ in notes_of(*c_major, *far)]
+    listener = Listener(np.zeros((9 * 8000, 1), np.float32), 8000)
+    s = Settings(audible_only=False, snap_edges=False)
+    choice = choose_notes(notes, listener, s, no_log, no_log, ignored=[(4, 9)])
+    assert choice.keys[0] == "C major" and choice.key_is_clear
+    assert choose_notes(notes, listener, s, no_log, no_log).keys != choice.keys
+
+
+def test_run_that_ignores_sections(tmp_path: Path, monkeypatch):
+    clip = tmp_path / "clip.wav"
+    sf.write(str(clip), plucks([(0.1, hz(60)), (0.6, hz(62)), (1.1, hz(64))]), 44100)
+    before = clip.read_bytes()
+    monkeypatch.setattr(detection, "detect_notes", lambda *_: [
+        (0.1, 0.5, 60, 0.9, []), (0.6, 1.0, 62, 0.8, []), (1.1, 1.5, 64, 0.9, [])])
+    log: list[str] = []
+    s = Settings(normalize_lufs=None, compress=False, pitch_correct=False)
+    summary = process(clip, tmp_path, s, log=log.append,
+                      ignored=[(0.55, 0.8), (0.7, 1.05), (2, math.inf), (7, 8)])
+    assert [entry["midi_note"] for entry in summary["slices"]] == [60, 64]
+    assert summary["ignored_sections"] == [[0.55, 1.05], [2, 3]]
+    assert ("Ignored:       0:00.55 to 0:01.05, 0:02.00 to 0:03.00; 1 note(s) start there") in log
+    assert summary["warnings"] == [
+        "Nothing to ignore from 0:07.00 to 0:08.00: the recording ends at 0:03.00."]
+    assert clip.read_bytes() == before
+    summary = process(clip, tmp_path, s, log=log.append, ignored=[(0, math.inf)])
+    assert not summary["slices"] and "no slices were written" in summary["warnings"][0]

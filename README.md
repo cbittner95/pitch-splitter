@@ -77,7 +77,7 @@ before writing anything.
 ### The picture and the lists
 
 Below the waveform, notes are drawn by time and pitch. Those that become slices
-are blue, and the others gray. Hollow ones were left out by you.
+are blue, and the others gray. Hollow ones were left out by you. Ignored sections are pale.
 
 - **Point at a note** to see its confidence, how much other notes overlap it,
   how it ranks among the takes of its pitch, or why it's no slice.
@@ -88,6 +88,8 @@ are blue, and the others gray. Hollow ones were left out by you.
   Windows.)
 - **Click the waveform** to play from there. With no note selected, **Play** starts
   at the left edge of the picture.
+- **Drag over the waveform** to mark a part of the recording, for example to
+  [ignore it](#ignoring-parts-of-a-recording).
 - **The list next to Live preview** chooses what the picture shows, and what plays:
   - **Whole recording**.
   - **Mute all but slices**: the recording itself, but silent wherever there's no
@@ -105,20 +107,44 @@ are blue, and the others gray. Hollow ones were left out by you.
 
   This doesn't change what a run writes. While a sound plays, changes of the
   settings count from the next time on.
-- **The mouse wheel** zooms, and with Shift it moves sideways. So does dragging.
+- **The mouse wheel** zooms, and with Shift it moves sideways. So does dragging below
+  the waveform.
 - **Slices** and **Left out** list the same notes. Click a heading to sort them,
   and a tick box to add a note or leave it out. **Show setting** goes to the
-  setting that leaves the selected note out.
-- **Undo changes** forgets which notes of this file you added or left out. They
-  are remembered for each file until you close the window, and aren't part of
-  presets.
+  setting, or the ignored section, that leaves the selected note out.
+- **Undo changes** forgets which notes of this file you added or left out, and its
+  ignored sections. Ctrl+Z only takes back the latest change. They are remembered for
+  each file until you close the window, and aren't part of presets.
 
 | Key | What it does |
 | --- | --- |
-| Space | Play the selected note, or else what the picture shows. Stop with Space or Esc. |
+| Space | Play the selected note or the marked part, or else what the picture shows. Stop with Space or Esc. |
 | Arrow keys | Go to the next note, or to a higher or lower one (after a click in the picture) |
-| Return, Delete | Leave the selected note out, or add it |
+| Return, Delete | Leave the selected note out, or add it. Ignore the marked part. In an ignored section, Return switches it off or on, and Delete removes it. |
+| Ctrl+Z, Ctrl+Shift+Z | Undo or redo what you did to notes and sections (on a Mac: Command) |
 | Ctrl+O, Ctrl+S, Ctrl+Return | Choose files, save a preset, export (on a Mac: Command) |
+
+### Ignoring parts of a recording
+
+No slices come from an ignored section, such as the talking before a song or a loud drum
+fill. The recording itself is never changed, and nothing about this is final.
+
+1. **Drag over the waveform** to mark a part. **Play** plays just that, and its edges can
+   be dragged. Zoom in to be more exact.
+2. Choose **Ignore**. Or choose **Keep only this** to trim the recording, which ignores
+   everything before and after the part.
+3. To change your mind, click the section in the waveform. Then drag its edges, **Switch
+   off** to use its notes again without forgetting it, or **Remove** it.
+
+- A note that starts in an ignored section is left out, even if you added it by hand. The
+  next best take of its pitch takes its place, if there is one.
+- A note that starts before a section and reaches into it ends there. If that makes it
+  shorter than **Min duration**, it's left out.
+- A note that starts in a section but still sounds after it can be heard in the slices
+  there, and counts as overlapping them.
+- **Whole recording** still plays ignored sections, so that you can check them. **Mute all
+  but slices** doesn't.
+- Sections can overlap. The command line has `--ignore` and `--keep-only`.
 
 ### The settings
 
@@ -154,6 +180,7 @@ python pitch_splitter.py INPUT... -o OUTPUT_PARENT_DIR [options]
 python pitch_splitter.py song.mp3 -o ./out --min-confidence 0.2 --tail-ms 30
 python pitch_splitter.py keys.m4a -o ./out --takes-per-pitch 3 --no-pitch-correct
 python pitch_splitter.py guitar.wav -o ./out --one-per-chord
+python pitch_splitter.py song.wav -o ./out --keep-only 0:12-3:05   # trim it
 python pitch_splitter.py song.wav -o ./out --raw   # every take, no processing
 python pitch_splitter.py ./recordings -o ./out --preset my-preset.json
 python pitch_splitter.py song.wav -o ./out --json > result.json
@@ -167,6 +194,16 @@ stop the others.
 saved `--json` result. The defaults (the constants in `pitch_splitter/config.py`)
 are overridden by the preset, then by `--raw`, then by any other flag. With
 `--gui`, or without an `INPUT`, the preset is loaded into the window instead.
+
+### Parts of the recording
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--ignore START-END` | none | Make no slices from this part, such as `0:00-0:12.5` or `75-80` (seconds). `3:05-` means all from there on. Can be repeated. |
+| `--keep-only START-END` | all | Ignore everything but this part. Repeat it to keep several. |
+
+These work as [in the window](#ignoring-parts-of-a-recording), and are about a single
+input file. They aren't part of presets.
 
 ### Detection and slicing
 
@@ -334,7 +371,7 @@ The JSON has `version`, `schema_version`, `dry_run`, `output_dir`, `decoder`,
 `metadata_csv`, `sfz`, `sampler_map`, `notes_detected`, `notes_passed_filters`,
 `notes_kept`, `notes_filled` (how many were filled in, which `notes_kept` leaves
 out), `estimated_key` (such as `"F# minor"`, or null when it isn't
-clear), `settings`, `warnings` (skipped steps, ignored
+clear), `ignored_sections` (a list of `[start, end]` in seconds), `settings`, `warnings` (skipped steps, ignored
 flags, or empty-result notices) and a `slices` list. Its entries have the
 columns of `metadata.csv`, plus `gated_ms` (how much the noise gate silenced)
 when that's on. On failure (including exit code 2 argument/tool errors) it is
@@ -414,6 +451,7 @@ music in one major or minor key.
 | `tuning.py` | Measuring how far a slice is out of tune |
 | `export.py` | Writing `metadata.csv`, `sampler_map.json` and the `.sfz` instrument |
 | `notes.py` | Names of notes and keys |
+| `sections.py` | Parts of a recording that are ignored |
 | `gui/window.py` | The window. Its parts, such as the settings and the picture, are in the other files in `gui/`. |
 
 To add **a setting**:
