@@ -20,17 +20,17 @@ def test_detect_notes_passes_the_settings_on(fake_basic_pitch, tmp_path: Path):
 
     def options(**settings):
         detect_notes(clip, Settings(**settings))
-        return fake_basic_pitch["predict"][-1][1]
+        return fake_basic_pitch["options"][-1]
 
-    # By default, basic-pitch gets its own defaults, so results stay what they were.
-    assert options() == {"onset_threshold": 0.5, "frame_threshold": 0.3}
+    # By default, basic-pitch gets its own defaults. The starts are already inferred.
+    assert options() == {"onset_thresh": 0.5, "frame_thresh": 0.3, "min_note_len": 11,
+                         "infer_onsets": False}
     assert options(min_duration_s=0.128) == options()
+    # basic-pitch keeps notes longer than min_note_len: here 4 frames or more, 46 ms
     changed = options(onset_threshold=0.6, frame_threshold=0.2, min_duration_s=0.05)
-    length_ms = changed.pop("minimum_note_length")
-    assert changed == {"onset_threshold": 0.6, "frame_threshold": 0.2}
-    # basic-pitch keeps notes longer than this many frames: here 4 or more, 46 ms
-    assert round(length_ms / 1000 * 22050 / 256, 6) == 3
-    assert round(options(min_duration_s=0.0)["minimum_note_length"] * 22.05 / 256, 6) == 2
+    assert changed == {"onset_thresh": 0.6, "frame_thresh": 0.2, "min_note_len": 3,
+                       "infer_onsets": False}
+    assert options(min_duration_s=0.0)["min_note_len"] == 2
 
 
 def test_detect_notes_loads_the_model_once_and_remembers_results(
@@ -42,11 +42,10 @@ def test_detect_notes_loads_the_model_once_and_remembers_results(
     first = detect_notes(clip, s)
     # Filters don't matter to the detector, and neither does the file's name.
     assert detect_notes(copy, replace(s, min_confidence=0.9, tail_ms=50.0)) == first
-    assert len(fake_basic_pitch["predict"]) == 1
+    assert len(fake_basic_pitch["files"]) == 1
     detect_notes(other, s)
     detect_notes(clip, replace(s, onset_threshold=0.4))
-    names = [name for name, _options in fake_basic_pitch["predict"]]
-    assert names == ["clip.wav", "other.wav", "clip.wav"]
+    assert fake_basic_pitch["files"] == ["clip.wav", "other.wav", "clip.wav"]
     assert fake_basic_pitch["models"] == 1
 
     monkeypatch.setattr(detection, "MAX_CACHED_DETECTIONS", 2)
@@ -73,7 +72,7 @@ def test_other_thresholds_need_no_new_answers_from_the_network(
     seen = []
     detect_notes(clip, replace(s, onset_threshold=0.4), seen.append)
     assert windows == [0, 1, 2] and len(seen) == 3
-    assert [name for name, _ in fake_basic_pitch["predict"]] == ["clip.wav"] * 3
+    assert fake_basic_pitch["files"] == ["clip.wav"] * 3
 
     # Several files are remembered, as long as there's room.
     def listens_to(path, threshold):
@@ -96,12 +95,17 @@ def test_the_detector_gets_silence_after_the_recording(
     sf.write(str(clip), audio, 48000, subtype="FLOAT")
     duration = len(audio) / 48000
 
-    def predict(path, _model, **_options):
+    def run_inference(path, _model):
         heard.append(sf.read(path, dtype="float32"))
-        return {}, None, [(0.1, 0.5, 60, 0.9, None), (0.5, duration + 0.2, 62, 0.8, None),
-                          (duration + 0.1, duration + 0.4, 64, 0.7, None)]
+        return {"note": np.zeros((100, 88)), "onset": np.zeros((100, 88))}
 
-    monkeypatch.setattr(sys.modules["basic_pitch.inference"], "predict", predict)
+    def model_output_to_notes(_answer, **_options):
+        return None, [(0.1, 0.5, 60, 0.9, None), (0.5, duration + 0.2, 62, 0.8, None),
+                      (duration + 0.1, duration + 0.4, 64, 0.7, None)]
+
+    monkeypatch.setattr(sys.modules["basic_pitch.inference"], "run_inference", run_inference)
+    monkeypatch.setattr(sys.modules["basic_pitch.note_creation"], "model_output_to_notes",
+                        model_output_to_notes)
     found = detect_notes(clip, Settings())
     sound, sr = heard[0]
     assert sr == 48000 and sound.ndim == 1
@@ -119,3 +123,36 @@ def test_notes_at_the_very_end_are_found(tmp_path: Path):
     start, end, pitch, *_rest = max(detect_notes(clip, Settings()))
     assert (start, pitch) == (pytest.approx(89.6, abs=0.05), 60)
     assert 89.9 < end <= 90
+
+
+def test_notes_need_a_start_or_confidence(fake_basic_pitch, tmp_path: Path, monkeypatch):
+    clip, decoded = tmp_path / "clip.wav", []
+    sf.write(str(clip), sine(261.63), 44100)
+    started, sure, unsure = ((start, start + 0.1, pitch, confidence, None) for
+                             start, pitch, confidence in ((0.0, 60, 0.35), (0.2, 62, 0.6),
+                                                          (0.3, 72, 0.4)))
+
+    def model_output_to_notes(answer, melodia_trick, **_options):
+        decoded.append(answer["onset"])
+        return None, [started, sure, unsure] if melodia_trick else [started]
+
+    onsets = np.zeros((100, 88))
+    onsets[10:14, 39] = 0.2, 0.9, 0.9, 0.1  # equally strong twice, which basic-pitch overlooks
+    monkeypatch.setattr(sys.modules["basic_pitch.note_creation"], "get_infered_onsets",
+                        lambda *_answer: onsets.copy())
+    monkeypatch.setattr(sys.modules["basic_pitch.note_creation"], "model_output_to_notes",
+                        model_output_to_notes)
+    assert [event[2] for event in detect_notes(clip, Settings())] == [60, 62]
+    before, first, second = decoded[0][10:13, 39]
+    assert before < first > second == 0.9 and first == pytest.approx(0.9)
+
+
+@pytest.mark.skipif(importlib.util.find_spec("basic_pitch") is None, reason="needs basic-pitch")
+def test_notes_that_swell_are_found(tmp_path: Path):
+    """They have no clear start, so only basic-pitch's melodia trick finds them."""
+    clip, sr = tmp_path / "clip.wav", 44100
+    t = np.arange(4 * sr) / sr
+    swell = np.clip((t - 0.3) / 1.5, 0, 1) ** 1.5 * np.clip((3.8 - t) / 0.1, 0, 1)
+    tones = sum(np.sin(2 * np.pi * hz(60) * k * t) / k for k in range(1, 7))
+    sf.write(str(clip), 0.2 * swell * tones, sr)
+    assert [event[2] for event in detect_notes(clip, Settings()) if event[3] >= 0.5] == [60]

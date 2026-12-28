@@ -19,8 +19,9 @@ os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
 
 DETECTOR_FRAME_S = 256 / 22050   # basic-pitch's time step (about 12 ms)
 DETECTOR_WINDOW = 36164          # how many samples (at 22050 Hz) it analyses at a time
-DETECTOR_MIN_NOTE_S = 0.1277     # it drops shorter notes unless told otherwise...
-DETECTOR_MIN_FRAMES = 2          # ... and below this it reports mostly noise
+DETECTOR_USUAL_FRAMES = 11       # notes no longer than this are dropped, or fewer if asked for...
+DETECTOR_MIN_FRAMES = 2          # ... but below this it reports mostly noise
+SWELL_CONFIDENCE = 0.5           # needed for notes without a clear start; most others are false
 MAX_CACHED_DETECTIONS = 100
 _DETECTIONS: dict[tuple, list] = {}  # recent results, so a run after a preview is quick
 MAX_CACHED_WINDOWS = 400         # about 10 minutes, which take 120 MB
@@ -64,6 +65,33 @@ def _with_silence(audio_path: Path, folder: str) -> Path:
     return copy
 
 
+def _to_notes(answer: dict, s: Settings, min_frames: int) -> list[tuple]:
+    """Turn the network's answer into notes: (start_s, end_s, midi_pitch, amplitude, bends).
+
+    basic-pitch first follows each note from its start. Its "melodia trick" then makes notes
+    of all sound that's left over. Most of those are false or repeat a note, but notes that
+    swell slowly have no clear start, so the ones that it's surer of are kept."""
+    from basic_pitch import note_creation
+
+    # A note starts where the network says so, or where its sound quickly gets stronger.
+    starts = note_creation.get_infered_onsets(answer["onset"], answer["note"])
+    # basic-pitch overlooks a start that's equally strong in two time steps. The strongest one
+    # of a recording often is, because the two kinds of start are scaled to the same maximum.
+    # So make the first step a tiny bit stronger.
+    tied = (starts[1:-1] > starts[:-2]) & (starts[1:-1] == starts[2:])
+    starts[1:-1][tied] = np.nextafter(starts[1:-1][tied], np.inf)
+
+    def notes(melodia_trick: bool) -> list[tuple]:
+        return note_creation.model_output_to_notes(
+            {**answer, "onset": starts}, onset_thresh=s.onset_threshold,
+            frame_thresh=s.frame_threshold, infer_onsets=False, min_note_len=min_frames,
+            melodia_trick=melodia_trick)[1]
+
+    started = {(start, pitch) for start, _end, pitch, *_rest in notes(False)}
+    return [note for note in notes(True)
+            if (note[0], note[2]) in started or note[3] >= SWELL_CONFIDENCE]
+
+
 def detect_notes(audio_path: Path, s: Settings, progress=lambda _fraction: None) -> list:
     """Run basic-pitch and return its note events.
 
@@ -74,18 +102,17 @@ def detect_notes(audio_path: Path, s: Settings, progress=lambda _fraction: None)
     Results are remembered, and so is what the network said about the latest files: the
     thresholds only matter after that, so trying others on them is quick.
     """
-    options = {"onset_threshold": s.onset_threshold, "frame_threshold": s.frame_threshold}
-    if s.min_duration_s < DETECTOR_MIN_NOTE_S:
+    min_frames = DETECTOR_USUAL_FRAMES
+    if s.min_duration_s < DETECTOR_USUAL_FRAMES * DETECTOR_FRAME_S:
         # One frame less than asked for, because note times are rounded to frames;
         # process() then applies the exact minimum.
-        frames = max(DETECTOR_MIN_FRAMES, int(s.min_duration_s / DETECTOR_FRAME_S) - 1)
-        options["minimum_note_length"] = frames * DETECTOR_FRAME_S * 1000
+        min_frames = max(DETECTOR_MIN_FRAMES, int(s.min_duration_s / DETECTOR_FRAME_S) - 1)
 
     about = os.stat(audio_path)
     digest = _digest(audio_path, about.st_size, about.st_mtime_ns)
-    key = (digest, *options.items())
+    key = (digest, s.onset_threshold, s.frame_threshold, min_frames)
     if key not in _DETECTIONS:
-        from basic_pitch.inference import predict  # imported late because it's slow
+        from basic_pitch.inference import run_inference  # imported late because it's slow
 
         model = _detector_model()
         duration = sf.info(str(audio_path)).duration
@@ -113,14 +140,14 @@ def detect_notes(audio_path: Path, s: Settings, progress=lambda _fraction: None)
             model = copy.copy(model)
             model.predict = counted_predict
         with tempfile.TemporaryDirectory() as folder:
-            model_output, _midi_data, note_events = predict(
-                str(_with_silence(audio_path, folder)), model, **options)
+            answer = run_inference(str(_with_silence(audio_path, folder)), model)
         while len(_DETECTIONS) >= MAX_CACHED_DETECTIONS:
             del _DETECTIONS[next(iter(_DETECTIONS))]
-        onsets = model_output.get("onset")  # per time step, for the 88 piano keys
+        onsets = answer["onset"]  # per time step, for the 88 piano keys
         _DETECTIONS[key] = [
             (start, min(end, duration), pitch, *rest[:2], onset_near(onsets, start, int(pitch)))
-            for start, end, pitch, *rest in note_events if start < duration]
+            for start, end, pitch, *rest in _to_notes(answer, s, min_frames)
+            if start < duration]
     return _DETECTIONS[key]
 
 
