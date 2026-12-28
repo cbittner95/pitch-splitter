@@ -20,7 +20,7 @@ from pitch_splitter.gui.window import PitchSplitterGUI
 @pytest.fixture
 def fake_basic_pitch(monkeypatch):
     """Stand-in for basic-pitch that records its calls (it isn't installed in CI)."""
-    calls = {"models": 0, "predict": [], "windows": []}
+    calls = {"models": 0, "files": [], "options": [], "windows": []}
 
     class Model:
         def __init__(self, _path):
@@ -29,18 +29,27 @@ def fake_basic_pitch(monkeypatch):
         def predict(self, window):
             calls["windows"].append(window)
 
-    def predict(path, model, **options):
+    def run_inference(path, model):
         assert isinstance(model, Model)
-        calls["predict"].append((Path(path).name, options))
+        calls["files"].append(Path(path).name)
         for number in range(3):
             model.predict(number)
-        return {}, None, [(0.0, 0.4, 60, 0.9, [0, 1])]
+        return {"note": np.zeros((100, 88)), "onset": np.zeros((100, 88))}
 
-    package, inference = types.ModuleType("basic_pitch"), types.ModuleType("inference")
+    def model_output_to_notes(_answer, melodia_trick, **options):
+        calls["options"].append(options)
+        return None, [(0.0, 0.4, 60, 0.9, [0, 1])]
+
+    package, inference, note_creation = map(
+        types.ModuleType, ("basic_pitch", "inference", "note_creation"))
     package.ICASSP_2022_MODEL_PATH = "model"
-    inference.Model, inference.predict = Model, predict
+    package.note_creation = note_creation
+    inference.Model, inference.run_inference = Model, run_inference
+    note_creation.get_infered_onsets = lambda onsets, _notes: onsets.copy()
+    note_creation.model_output_to_notes = model_output_to_notes
     monkeypatch.setitem(sys.modules, "basic_pitch", package)
     monkeypatch.setitem(sys.modules, "basic_pitch.inference", inference)
+    monkeypatch.setitem(sys.modules, "basic_pitch.note_creation", note_creation)
     monkeypatch.setattr(detection, "_DETECTIONS", {})
     monkeypatch.setattr(detection, "_ANSWERS", {})
     detection._detector_model.cache_clear()

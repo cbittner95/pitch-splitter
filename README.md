@@ -191,6 +191,10 @@ are overridden by the preset, then by `--raw`, then by any other flag. With
 | `--fade-ms` | | Set both fade-in and fade-out to the same length |
 | `--fade-curve` | `cosine` (`linear` with `--raw`) | `cosine` or `linear` fade shape |
 
+A note normally needs a clear start. One without, such as a slow swell, needs a
+confidence of at least 0.5, whatever `--min-confidence` says, because most of the
+less sure ones aren't real notes.
+
 basic-pitch reports every pitch that it finds traces of, so one low note can come
 out as several: itself and its overtones, an octave or more above. It also splits
 held notes, often when another note joins in. `--audible-only` checks each
@@ -281,7 +285,7 @@ peak ceiling → fades.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `--raw` | off | Keep every detected note and take, use 5 ms linear fades, and skip normalization, compression and pitch correction: the original unprocessed output. Flags given alongside it still apply (e.g. `--raw --compress`). |
+| `--raw` | off | Keep every detected note and take, use 5 ms linear fades, and skip normalization, compression and pitch correction: slices just as they were cut. Flags given alongside it still apply (e.g. `--raw --compress`). |
 | `--gate-threshold-db DB` | off | Noise gate: silence whatever stays below this level (dBFS), and drop notes that never reach it. |
 | `--normalize-lufs LUFS` | -18 | Normalize each slice to this integrated loudness. Slices shorter than 400 ms are measured with a shortened gating block. |
 | `--max-gain-db DB` | 24 | Cap positive normalization boost so very quiet bleed doesn't amplify noise |
@@ -376,7 +380,7 @@ The `.sfz` and `sampler_map.json` use at most 100 round robins (SFZ's limit) or
 127 velocity layers per note, taking the best ones. Any further takes are still
 written as WAVs. A run that fails or is interrupted removes its partial folder.
 
-With `--raw`, the WAVs are identical to the script's original output.
+With `--raw`, the WAVs are cut from the recording without any processing but short fades.
 
 Input formats: WAV, AIFF and FLAC (plus MP3/OGG where libsndfile supports them)
 are read directly. Anything else is decoded once by ffmpeg to a temporary
