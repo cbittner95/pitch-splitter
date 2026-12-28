@@ -6,13 +6,13 @@ Run them from the project folder, with its environment active. They use the test
 
 | File | For step | What it does |
 |---|---|---|
-| `isolate.py` | 2 | Cleans one note out of the mix. This is the version to build |
-| `isolate_moving.py` | 2 | The same for a note whose pitch moves. Follows too eagerly: wrong in 9 of 49 piano slices |
-| `rebuild_overtones.py` | 2 | Rebuilds overtones that cleaning damages |
-| `moving_pitch.py` | 1, 2 | Reads a pitch that moves, for speech and vibrato |
-| `try_cleaning.py` | 2 | Shows how the three above are used, and compares slices with the true notes |
-| `live_simpler.py` | 3 | Writes one Ableton Simpler file that plays every slice. Tested in Live 12 Lite |
-| `note_map.py` | 5 | Draws the note map as it is and as proposed, as an SVG |
-| `spectrogram.py` | 5 | Times a spectrogram behind the notes in Tkinter |
+| `isolate.py` | 3 | Cleans one note out of the mix. This is the version to build |
+| `isolate_moving.py` | 3 | The same for a note whose pitch moves. Follows too eagerly: wrong in 9 of 49 piano slices |
+| `rebuild_overtones.py` | 3 | Rebuilds overtones that cleaning damages |
+| `moving_pitch.py` | 1, 3 | Reads a pitch that moves, for speech and vibrato |
+| `try_cleaning.py` | 3 | Shows how the three above are used, and compares slices with the true notes |
+| `live_simpler.py` | 4 | Writes one Ableton Simpler file that plays every slice. Tested in Live 12 Lite |
+| `note_map.py` | 6 | Draws the note map as it is and as proposed, as an SVG |
+| `spectrogram.py` | 6 | Times a spectrogram behind the notes in Tkinter |
 
 `results.txt` holds what the experiments measured.
