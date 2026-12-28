@@ -7,10 +7,11 @@ import numpy as np
 
 from ..config import NOTE_NAMING
 from ..notes import NOTE_NAMES, midi_to_note_name
+from ..sections import Section, clock
 from ..settings import OPTIONS
 from ..takes import Take
 from .style import DARK, LIGHT
-from .texts import clock, count_of, describe_take
+from .texts import count_of, describe_take
 from .track import Track
 
 
@@ -18,16 +19,20 @@ class NoteMap:
     """A picture of a Track: its waveform, and below that every note in it, by time and
     pitch. Notes that become slices are blue, the others gray, and those that the user left
     out are hollow. If some of the track is muted, the waveform is blue where it isn't.
+    Sections that are ignored are pale.
 
     It shows the seconds from `left` to `right`. Its callbacks are select(take) for a click
-    on a note (or beside them: None), toggle(take) for a double click, and listen(seconds)
-    for a click on the waveform."""
+    on a note (or beside them: None), toggle(take) for a double click, listen(seconds) for
+    a click on the waveform, mark(section) after dragging over it, and move(section, new)
+    after dragging one of a section's edges."""
     TICKS = (0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 30, 60, 120, 300, 600, 1800, 3600)
+    REACH = 5  # how many pixels from an edge it can still be grabbed
 
-    def __init__(self, parent, select, toggle, listen):
+    def __init__(self, parent, select, toggle, listen, mark, move):
         import tkinter as tk
         from tkinter import font, ttk
         self.select, self.toggle, self.listen = select, toggle, listen
+        self.mark, self.move = mark, move
         self.frame = ttk.Frame(parent)
         self.frame.columnconfigure(0, weight=1)
         self.frame.rowconfigure(0, weight=1)
@@ -45,6 +50,10 @@ class NoteMap:
         self.notch = 1 if self.on_a_mac and tk.TkVersion < 8.7 else 120  # of the mouse wheel
         self.redrawing = None  # the redraw that is due, if any
         self.grabbed = None    # where the picture was grabbed to move it
+        self.dragged: tuple[Section | None, float, float] | None = None  # see _press()
+        self.new: Section | None = None     # what that part is by now
+        self.sections: tuple[Section, ...] = ()
+        self.marked: Section | None = None  # one of those, or a part that may become one
         self.playhead: float | None = None
         # What draw() has drawn: how big the picture is, where the notes end, the takes and
         # their boxes, and the take that the pointer is at
@@ -92,6 +101,17 @@ class NoteMap:
             self.redraw()
         else:
             self.look_at(self.left, self.right - self.left)
+
+    @property
+    def shown_sections(self) -> tuple[Section, ...]:
+        """The sections as they'd be if the edge that's being dragged stayed where it is."""
+        return tuple(self.new if self.new and section == self.dragged[0] else section
+                     for section in self.sections)
+
+    def show_sections(self, sections: tuple[Section, ...], marked: Section | None) -> None:
+        if (sections, marked) != (self.sections, self.marked):
+            self.sections, self.marked = sections, marked
+            self.redraw()
 
     def say(self, message: str, progress: float | None = None, action=None) -> None:
         """Show a message while there are no notes, and how far finding them is. `action` is
@@ -171,7 +191,8 @@ class NoteMap:
         canvas.delete("all")
         canvas.configure(background=colors["surface"], highlightbackground=colors["axis"],
                          highlightcolor=colors["slice"],
-                         cursor="hand2" if self.action and not self.takes else "")
+                         cursor="sb_h_double_arrow" if self.dragged and self.dragged[0]
+                         else "hand2" if self.action and not self.takes else "")
         if not self.duration:
             self.scrollbar.set(0, 1)
             canvas.create_text(width / 2, height / 2, text=self.message, fill=colors["dim"],
@@ -191,12 +212,24 @@ class NoteMap:
         for pitch in black_keys:
             y = top + (high - pitch) * row
             canvas.create_rectangle(self.keys, y, width, y + row, fill=colors["shade"], width=0)
+        shown, marked = ((), None) if self.track.lined_up else (
+            self.shown_sections, self.new or self.marked)
+        for section in sorted((*shown, *([marked] if marked else [])),
+                              key=lambda section: section is marked):  # that one on top
+            if section.on or section is marked:
+                canvas.create_rectangle(
+                    self.x_of(section.start), self.ruler, self.x_of(section.end), self.bottom,
+                    fill=colors["glow" if section is marked else "ignored"], width=0)
         selected = self.selected_take()
         if selected:
             canvas.create_rectangle(*self._sides_of(selected, self.ruler, self.bottom),
                                     fill=colors["glow"], width=0)
         self._draw_times(colors)
         self._draw_waveform(colors)
+        for section in shown:
+            self._draw_edges(section, colors["dim"], (2, 3))
+        if marked:
+            self._draw_edges(marked, colors["ink"])
 
         thickness = min(14.0, max(3.0, row * 0.8))
         boxes = []
@@ -210,6 +243,7 @@ class NoteMap:
                 canvas.create_rectangle(box, outline=colors["slice"], fill=colors["surface"])
             else:
                 canvas.create_rectangle(box, width=0, fill=colors[
+                    "muted" if take.left_out == "ignored" else
                     "rest" if take.left_out else "filled" if take.shift else "slice"])
             self.drawn.append(take)
             boxes.append(box)
@@ -258,15 +292,37 @@ class NoteMap:
 
     def _draw_waveform(self, colors: dict) -> None:
         if self.track.view == "all":
-            self._draw_peaks(self.track.peaks, colors["rest"])
+            if any(section.on for section in self.shown_sections):
+                self._draw_peaks(self.track.peaks, colors["muted"])
+            self._draw_peaks(self.track.peaks, colors["rest"], but_ignored=True)
             return
         if not self.track.lined_up:
             self._draw_peaks(self.track.recording.peaks, colors["muted"])
         self._draw_peaks(self.track.peaks, colors["slice"])
 
-    def _draw_peaks(self, peaks: np.ndarray, color: str) -> None:
+    def _draw_edges(self, section: Section, color: str, dash=()) -> None:
+        """Where a section starts and ends, and what it is if there's room to say so."""
+        start, end = self.x_of(section.start), self.x_of(section.end)
+        for x in (start, end):
+            if self.keys <= x <= self.width:
+                self.canvas.create_line(x, self.ruler, x, self.bottom, fill=color, dash=dash)
+        left, text = max(self.keys, start), "" if section not in self.shown_sections else (
+            "ignored" if section.on else "switched off")
+        label = self.canvas.create_text(left + 4, self.bottom - 1, anchor="sw", text=text,
+                                        fill=color, font="TkSmallCaptionFont")
+        if self.canvas.bbox(label)[2] > min(end, self.width) - 2:
+            self.canvas.delete(label)
+
+    def _draw_peaks(self, peaks: np.ndarray, color: str, but_ignored: bool = False) -> None:
         loudest, peak_s = self.track.recording.peaks.max(), self.track.recording.peak_s
-        shown = peaks[int(self.left / peak_s):math.ceil(self.right / peak_s)]
+        first = int(self.left / peak_s)
+        shown = peaks[first:math.ceil(self.right / peak_s)]
+        if but_ignored and self.shown_sections:
+            shown = shown.copy()
+            for section in self.shown_sections:
+                if section.on:
+                    shown[max(0, round(section.start / peak_s) - first):
+                          max(0, round(section.end / peak_s) - first)] = 0
         columns = min(self.width - self.keys, shown.size)
         if columns < 2:
             return
@@ -275,15 +331,16 @@ class NoteMap:
         x, middle = np.linspace(self.keys, self.width, columns), self.ruler + self.wave / 2
         above, below = np.stack([x, middle - reach], axis=1), np.stack([x, middle + reach], axis=1)
         self.canvas.create_polygon(np.concatenate([above, below[::-1]]).ravel().tolist(),
-                                   fill=color)
+                                   fill=color, outline="")
 
     def _draw_legend(self, y: float, colors: dict) -> None:
         """How many notes become slices, and why the others don't."""
         reasons = Counter(take.left_out for take in self.takes if take.left_out)
-        by_hand, rest = reasons.pop("picks", 0), sum(reasons.values())
+        by_hand, ignored = reasons.pop("picks", 0), reasons.pop("ignored", 0)
+        rest = sum(reasons.values())
         filled = self.track.filled if self.track.lined_up else 0
         entries = [("slice", "slice", count_of(
-            len(self.takes) - filled - by_hand - rest, "slice"))]
+            len(self.takes) - filled - by_hand - ignored - rest, "slice"))]
         if filled:
             entries.append(("filled", "filled", f"{filled} filled in"))
         if by_hand:
@@ -291,6 +348,8 @@ class NoteMap:
         if rest:
             entries.append(("rest", "rest", f"{rest} left out: " + ", ".join(
                 f"{number} {OPTIONS[name].leaves_out}" for name, number in reasons.most_common())))
+        if ignored:
+            entries.append(("muted", "muted", f"{ignored} ignored"))
         x = self.keys
         if self.track.hidden:
             entries.append(("", "", f"{self.track.hidden} left out, which this view hides"))
@@ -321,8 +380,32 @@ class NoteMap:
         return self.drawn[min(near, key=lambda i: (
             gaps[i], bool(self.drawn[i].left_out), self.boxes[i, 2] - self.boxes[i, 0]))]
 
+    def _on_waveform(self, event) -> bool:
+        return bool(self.duration and event.y < self.ruler + self.wave and event.x >= self.keys)
+
+    def _edge_at(self, x: float) -> tuple[Section, float, float] | None:
+        """The section with an edge near here, when that edge is, and when its other one is."""
+        found = []
+        for section in {*self.sections, *([self.marked] if self.marked else [])}:
+            for edge, other in ((section.start, section.end), (section.end, section.start)):
+                away = abs(self.x_of(edge) - x)
+                # The recording's own ends stay free, to mark a part from there.
+                if away <= self.REACH and 0 < edge < self.duration:
+                    found.append((away, section is not self.marked, other, edge, section))
+        if not found or self.track.lined_up:
+            return None
+        *_order, other, edge, section = min(found, key=lambda each: each[:4])
+        return section, edge, other
+
     def _point(self, event) -> None:
-        self._point_at(self.take_at(event.x, event.y), event.x)
+        if self._on_waveform(event):
+            self._point_at(None)
+            self.canvas.configure(
+                cursor="sb_h_double_arrow" if self._edge_at(event.x) else "")
+        else:
+            self._point_at(self.take_at(event.x, event.y), event.x)
+            if not self.pointed:
+                self.canvas.configure(cursor="")
 
     def _point_at(self, take: Take | None, x: float = 0) -> None:
         """Show what there is to say about the take at the pointer, next to it."""
@@ -349,34 +432,78 @@ class NoteMap:
             width=0, tags="pointed"))
 
     def _press(self, event) -> None:
+        """Grab an edge of a section, or the picture itself. In the waveform, that marks a
+        part of it instead of moving it.
+
+        What is `dragged` is one edge of a part: of which section (None if it's a new part),
+        where its other edge is, and how far the pointer was from the edge."""
         self.canvas.focus_set()
-        take = self.take_at(event.x, event.y)
+        waveform = self._on_waveform(event)
+        take = None if waveform else self.take_at(event.x, event.y)
         if take:
             self.select(take)
-        else:
-            self.grabbed = event.x, self.left, False
+            return
+        self.grabbed = event.x, self.left, False
+        if waveform and not self.track.lined_up:
+            edge = self._edge_at(event.x)
+            self.dragged = ((edge[0], edge[2], self.x_of(edge[1]) - event.x) if edge
+                            else (None, self._time_near(event.x), 0.0))
+
+    def _time_near(self, x: float) -> float:
+        """The time at a point of the picture, or the recording's start or end if that's near."""
+        x = min(max(x, self.keys), self.width)
+        return next((end for end in (0.0, self.duration)
+                     if abs(self.x_of(end) - x) <= self.REACH), self.time_at(x))
+
+    def _dragged_to(self, x: float) -> Section | None:
+        section, other, off = self.dragged
+        start, end = sorted((other, self._time_near(x + off)))
+        return Section(start, end, section.on if section else True) if start < end else None
 
     def _drag(self, event) -> None:
         if self.grabbed:
             x, left, moved = self.grabbed
             if moved or abs(event.x - x) > 3:
                 self.grabbed = x, left, True
+                if self.dragged:
+                    self.new = self._dragged_to(event.x)
+                    self.redraw()
+                    return
                 self.look_at(left - (event.x - x) / self.scale, self.right - self.left)
 
     def _release(self, event) -> None:
         grabbed, self.grabbed = self.grabbed, None
-        if not grabbed or grabbed[2]:  # it wasn't a click, or it was on a note
+        dragged, new, self.dragged, self.new = self.dragged, self.new, None, None
+        if not grabbed:  # it was on a note
             return
-        if self.duration and event.y < self.ruler + self.wave and event.x >= self.keys:
+        if new:
+            self.redraw()
+            if dragged[0] in self.sections:
+                self.move(dragged[0], new)
+            else:
+                self.mark(new)
+        elif grabbed[2]:  # it wasn't a click
+            return
+        elif self._on_waveform(event):
+            if not self.track.lined_up:
+                self.mark(self._section_at(self.time_at(event.x)))
             self.listen(self.time_at(event.x))
         elif self.action and not self.takes:
             self.action()
         else:
             self.select(None)
 
+    def _section_at(self, seconds: float) -> Section | None:
+        """The marked part if it's there, or else the shortest section that is."""
+        there = [section for section in ((self.marked,) if self.marked else ()) + self.sections
+                 if section.start <= seconds < section.end]
+        return self.marked if self.marked in there else min(
+            there, key=lambda section: section.end - section.start, default=None)
+
     def _double_click(self, event) -> None:
-        take = self.take_at(event.x, event.y)
-        if take:
+        if self._on_waveform(event):  # where it means nothing special
+            self._press(event)
+        elif take := self.take_at(event.x, event.y):
             self.toggle(take)
 
     def _wheel(self, event) -> None:

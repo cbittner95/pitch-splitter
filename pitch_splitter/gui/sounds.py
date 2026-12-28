@@ -2,6 +2,7 @@
 
 import contextlib
 import itertools
+import math
 import os
 import shutil
 import subprocess
@@ -96,18 +97,19 @@ class Sounds:
     def spot(self) -> Spot | None:
         """Which spot of a track is playing, or will be soon. None if it's a single take."""
         if self.wanted:
-            track, take, start, _settings = self.wanted
+            track, take, start, *_rest = self.wanted
             return None if take else track.spot_at(start)
         return self._spot_now() if self.playing and not self.latest[1] else None
 
-    def play(self, track: Track, take: Take | None, start: float, settings: Settings) -> None:
+    def play(self, track: Track, take: Take | None, start: float, settings: Settings,
+             end: float = math.inf) -> None:
         """Play a take the way a run with these settings would write it, or else the track
-        from `start` on, as soon as it's ready."""
+        from `start` to `end`, as soon as it's ready."""
         self.stop()
         if not self.player.available:
             self._say("Found no audio player. Install ffmpeg: it comes with ffplay.")
             return
-        self.wanted = track, take, start, settings
+        self.wanted = track, take, start, settings, end
         self._say("Preparing the sound…")
         self._go_on()
 
@@ -144,10 +146,10 @@ class Sounds:
         self.note = note
         self.changed()
 
-    def _frames(self, track: Track, start: float) -> tuple[int, int]:
+    def _frames(self, track: Track, start: float, end: float) -> tuple[int, int]:
         """The first frame of a track to play, and the one after the last."""
-        first = round(start * track.sr)
-        return first, min(track.frames, first + self.LIMIT_S * track.sr)
+        end = min(end, track.duration, start + self.LIMIT_S)
+        return round(start * track.sr), round(end * track.sr)
 
     @staticmethod
     def _key(track: Track, take: Take, settings: Settings) -> tuple:
@@ -159,8 +161,9 @@ class Sounds:
         """Play what's wanted if it's ready. If not, prepare it as soon as the thread is free."""
         if not self.wanted:
             return
-        track, take, start, settings = self.wanted
-        takes = ([take] if take else [part[0] for part in track.parts(*self._frames(track, start))]
+        track, take, start, settings, end = self.wanted
+        takes = ([take] if take
+                 else [part[0] for part in track.parts(*self._frames(track, start, end))]
                  if track.lined_up else [])
         keys = [self._key(track, each, settings) for each in takes]
         if take and keys[0] in self.ready:
@@ -178,12 +181,12 @@ class Sounds:
 
     def _prepare(self, wanted: tuple, ready: dict) -> None:
         """Write a sound to a file (on the sound thread)."""
-        track, take, start, settings = wanted
+        track, take, start, settings, end = wanted
         try:
             if take:
                 path, info = self._prepare_take(track, take, settings, ready)
             else:
-                first, last = self._frames(track, start)
+                first, last = self._frames(track, start, end)
                 if track.lined_up:
                     sound = self._line_up(wanted, first, last, ready)
                 else:
@@ -215,7 +218,7 @@ class Sounds:
 
     def _line_up(self, wanted: tuple, first: int, last: int, ready: dict) -> np.ndarray:
         """These frames of a track that's lined up, with every slice as a run would write it."""
-        track, _take, _start, settings = wanted
+        track, _take, _start, settings, _end = wanted
         parts = track.parts(first, last)
         sound = np.zeros((last - first, 1), np.float32)
         for number, (take, there, here) in enumerate(parts, 1):
@@ -263,7 +266,7 @@ class Sounds:
 
     def _begin(self, path: Path, info: dict) -> None:
         self.latest, self.wanted = self.wanted, None
-        track, take, start, _settings = self.latest
+        track, take, start, _settings, end = self.latest
         try:
             self.player.play(path)
         except (OSError, RuntimeError) as exc:
@@ -272,6 +275,6 @@ class Sounds:
         if take:
             start, end = take.start_frame / track.sr, take.end_frame / track.sr
         else:
-            end = min(track.duration, start + self.LIMIT_S)
+            end = self._frames(track, start, end)[1] / track.sr
         self.playing = start, end, time.monotonic()
         self._say(describe_processing(info) if take else "")

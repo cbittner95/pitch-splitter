@@ -10,6 +10,7 @@ from pathlib import Path
 
 from . import config, pipeline
 from .audio import expand_input
+from .sections import all_but, parse_range, union
 from .settings import (
     NOTE_LIMITS,
     OPTIONS,
@@ -74,6 +75,7 @@ def build_parser(json_mode: bool = False) -> argparse.ArgumentParser:
             "  python pitch_splitter.py song.wav -o ./out\n"
             "  python pitch_splitter.py song.mp3 -o ./out --min-confidence 0.2 --tail-ms 30\n"
             "  python pitch_splitter.py keys.m4a -o ./out --takes-per-pitch 3 --no-pitch-correct\n"
+            "  python pitch_splitter.py song.wav -o ./out --keep-only 0:12-3:05\n"
             "  python pitch_splitter.py song.wav -o ./out --raw   # every take, no processing\n"
             "  python pitch_splitter.py song.wav -o ./out --raw --best-only --pitch-correct\n"
             "  python pitch_splitter.py ./recordings -o ./out --preset my-preset.json\n"
@@ -109,6 +111,14 @@ def build_parser(json_mode: bool = False) -> argparse.ArgumentParser:
         help="start from the settings in a preset saved by the GUI, or in a saved --json "
              "result; other flags override it",
     )
+
+    # These are about one recording, so they aren't settings: see ignored_from_args().
+    g = parser.add_argument_group("parts of the recording (which itself is never changed)")
+    g.add_argument("--ignore", action="append", default=[], metavar="START-END",
+                   help="make no slices from this part, such as 0:00-0:12.5, or 3:05- for all "
+                        "from there on; can be repeated")
+    g.add_argument("--keep-only", action="append", default=[], metavar="START-END",
+                   help="ignore everything but this part; can be repeated to keep several")
 
     # The flags that aren't settings themselves are up to settings_from_args().
     g = parser.add_argument_group("detection and slicing")
@@ -207,6 +217,20 @@ def settings_from_args(args: argparse.Namespace,
     return settings, warnings
 
 
+def ignored_from_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> list:
+    """Which parts of the recording to ignore."""
+    try:
+        ignored = [parse_range(text) for text in args.ignore]
+        if args.keep_only:
+            ignored += all_but(map(parse_range, args.keep_only))
+    except ValueError as exc:
+        parser.error(str(exc))
+    if ignored and (len(args.input) > 1 or args.input[0].is_dir()):
+        parser.error("--ignore and --keep-only are about one recording, so they need a single "
+                     "input file")
+    return union(ignored)
+
+
 def run_cli(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     if isinstance(parser, JsonAwareArgumentParser):
         parser.json_mode = args.json
@@ -222,6 +246,7 @@ def run_cli(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             parser.error(f"no audio files in {path}")
         files += found
     settings, warnings = settings_from_args(args, parser)
+    ignored = ignored_from_args(args, parser)
     output_parent = args.output_dir if args.output_dir is not None else Path.cwd()
     for w in warnings:
         print(f"Warning: {w}", file=sys.stderr)
@@ -235,11 +260,12 @@ def run_cli(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         if args.json:
             # Keep stdout clean for the JSON (basic-pitch prints to stdout too).
             with contextlib.redirect_stdout(sys.stderr):
-                summary = pipeline.process(input_path, output_parent, settings)
+                summary = pipeline.process(input_path, output_parent, settings,
+                                           ignored=ignored)
             summary["warnings"] = warnings + summary.get("warnings", [])
             print(json.dumps(summary, indent=2))
         else:
-            pipeline.process(input_path, output_parent, settings)
+            pipeline.process(input_path, output_parent, settings, ignored=ignored)
     except KeyboardInterrupt:
         print("Interrupted.", file=sys.stderr)
         if args.json:

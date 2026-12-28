@@ -31,7 +31,7 @@ class Take:
     filename: str = ""
     processing: dict = field(default_factory=dict)
     source: tuple[int, float] | None = None  # the detected note it comes from: (pitch, start)
-    left_out: str = ""        # the setting that leaves it out ("picks": the user), if any
+    left_out: str = ""        # the setting that leaves it out, if any, or "picks" or "ignored"
     why: str = ""             # the reason for that in words, or that the user added it
     # A note that's filled in is a copy of another take, whose audio is still at that one's
     # pitch: process_take() moves it. All that was measured is about the original.

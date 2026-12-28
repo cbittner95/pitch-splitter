@@ -33,34 +33,29 @@ Maybe after that:
   correction moves the slice as a whole. Removing the drift would sound more robotic and
   more clearly like a melody.
 
-## Trimming a recording, and ignoring sections
+## Listening only to the part that's kept
 
-Often only part of a recording is worth sampling: not the talking before a song, the applause
-after it, or a loud drum fill in the middle.
+Ignored sections are left out after basic-pitch has listened to the whole recording. That
+way, changing one shows right away, and never changes which notes are found in the rest. The
+price is that trimming a long recording doesn't make the first look any shorter.
 
-- **Ignore a section:** drag over the waveform and choose **Ignore**. It turns pale and gives
-  no slices.
-- **Trim:** choose **Keep only this** instead, which ignores everything before and after.
-- **Nothing is permanent.** The file is never changed. The window only remembers the sections,
-  as it does notes added or left out by hand. Each can be moved, switched off or removed, and
-  there's undo.
+Measured on one computer, with 7 notes per second:
 
-To keep in mind:
+| Length | First look | After changing a threshold |
+|---|---|---|
+| 1 minute | 1.6 s | 0.2 s |
+| 6 minutes | 6 s | 3 s |
+| 20 minutes | 81 s | 75 s |
 
-- Ignoring and trimming are the same thing inside: a list of times to skip. Times stay those of
-  the recording, so gaps aren't closed up. That would only matter for exporting an edited
-  recording, which isn't the goal.
-- A note that starts in an ignored section is left out, and says so in the **Left out** list.
-  One that starts before it ends at its edge. Notes in ignored sections also shouldn't count as
-  covering others, or towards the key.
-- What basic-pitch says about the whole recording can be kept, so that changing a section shows
-  right away. For long recordings, it should be possible to trim first and only listen to the
-  rest. Those two pull in different directions, so try both on an hour of audio.
-- Dragging in the picture already moves it sideways. Marking could be for the waveform only,
-  where a click plays from there.
-- Sections belong to one recording, so they don't go into presets. The command line needs its
-  own way to give them, such as `--ignore 0:00-0:12`.
-- They are lost when the window closes, until edits can be saved to a file (step 5).
+An hour wasn't done after 9 minutes. Most of that isn't the network, but turning its answers
+into notes, which takes more than twice as long for twice the length.
+
+- Try it with silence in place of windows that are ignored as a whole, except for those next
+  to a part that's kept.
+- basic-pitch judges starts by the strongest one of the whole recording, so that could change
+  which notes are found in the rest. Measure how much. If it's more than a little, only do
+  this in recordings over 10 minutes or so.
+- Or turn the answers into notes piece by piece. That would help without trimming too.
 
 ## Playing the slices in the window
 

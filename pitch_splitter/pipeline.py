@@ -1,20 +1,20 @@
 """A whole run, from a recording to its slices: see process().
 
 Pipeline: decode -> detect notes -> join split notes and leave out overtones ->
-[strongest note of each chord] -> filter -> estimate the key -> slice ->
-rank/select takes per pitch -> [copy takes to the pitches that have none] ->
-[noise gate] -> normalize -> compress -> [pitch-correct, and move copies to their
-pitch] -> peak ceiling -> fades -> write WAVs, metadata.csv, <stem>.sfz and
-sampler_map.json.
+[leave out ignored sections] -> [strongest note of each chord] -> filter ->
+estimate the key -> slice -> rank/select takes per pitch -> [copy takes to the
+pitches that have none] -> [noise gate] -> normalize -> compress ->
+[pitch-correct, and move copies to their pitch] -> peak ceiling -> fades ->
+write WAVs, metadata.csv, <stem>.sfz and sampler_map.json.
 """
 
 import contextlib
 import math
 import sys
 import tempfile
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections import Counter
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 import numpy as np
@@ -39,6 +39,7 @@ from .listening import (
     strongest_of_chords,
 )
 from .notes import estimate_key, midi_to_note_name
+from .sections import Range, clock, room_around, span, union
 from .settings import Settings
 from .takes import (
     Take,
@@ -64,6 +65,7 @@ class Choice:
     attacks: dict[float, float]             # detected start -> attack, when snapping to those
     keys: list[str]                         # the two musical keys that fit the notes best
     key_is_clear: bool
+    ignored: list[Range] = field(default_factory=list)  # which parts give no slices
 
 
 PICK_SLACK_S = 0.05  # how far other detector settings may move a note that was picked by hand
@@ -87,12 +89,14 @@ def find_picks(picks: dict[tuple[int, float], bool],
 
 
 def choose_notes(note_events: list, listener: Listener, s: Settings, log=print, warn=print,
-                 picks: dict[tuple[int, float], bool] | None = None) -> Choice:
+                 picks: dict[tuple[int, float], bool] | None = None, ignored=()) -> Choice:
     """Decide which detected notes get a slice, as far as that can be told before they're
     cut out and compared (see cut_takes).
 
     `picks` holds the user's own choices, by a note's (pitch, start): True gives it a
-    slice whatever the settings say, and False leaves it out."""
+    slice whatever the settings say, and False leaves it out. `ignored` holds the parts of
+    the recording that give no slices, as (start, end). Notes that start in them are left
+    out, even picked ones, and notes that reach into them end there."""
     events: list[tuple[float, float, int, float, float | None]] = []
     onsets: dict[tuple[int, float], float] = {}
     out_of_range = 0
@@ -145,7 +149,34 @@ def choose_notes(note_events: list, listener: Listener, s: Settings, log=print, 
     def note_from(event: tuple) -> tuple:
         return (*event[:4], overlaps.get(source_of(event)), event[4], source_of(event))
 
-    picked = find_picks(picks or {}, found)
+    # Up to here, notes in ignored sections count too: they may still sound after them.
+    starts = {event[0] for event in confident}
+    ignored = union(ignored)
+    if ignored:
+        rooms = {source_of(event): room_around(ignored, event[0]) for event in found}
+        for event in found:
+            source = source_of(event)
+            if rooms[source] is None:
+                start, end = ignored[bisect_right(ignored, (event[0], math.inf)) - 1]
+                reasons[source] = "ignored", f"starts in an ignored section ({span(start, end)})"
+            elif event[1] > rooms[source][1] and source in overlaps:
+                others = [other for other in events if source_of(other) != source]
+                overlaps[source] = compute_overlap_ratios(
+                    [*others, (event[0], rooms[source][1], *event[2:])])[-1]
+
+        def in_its_room(events: list[tuple]) -> list[tuple]:
+            return [(start, min(end, rooms[pitch, start][1]), pitch, *rest)
+                    for start, end, pitch, *rest in events if rooms[pitch, start]]
+
+        ignored_notes = [event for event in found if rooms[source_of(event)] is None]
+        confident, usable = in_its_room(confident), in_its_room(found)
+        found = [*ignored_notes, *usable]
+        log(f"Ignored:       {', '.join(span(*part) for part in ignored)}; "
+            f"{len(ignored_notes)} note(s) start there")
+    else:
+        usable = found
+
+    picked = find_picks(picks or {}, usable)
     unwanted = {source for source, wanted in picked.items() if not wanted}
     reasons.update(dict.fromkeys(unwanted, ("picks", "left out by you")))
     notes = [note_from(event) for event in confident if source_of(event) not in unwanted]
@@ -181,7 +212,7 @@ def choose_notes(note_events: list, listener: Listener, s: Settings, log=print, 
 
     if picked:
         chosen = {note[-1] for note in candidates}
-        for event in found:
+        for event in usable:
             source = source_of(event)
             if picked.get(source) and source not in chosen:
                 others = [other for other in events if source_of(other) != source]
@@ -204,14 +235,14 @@ def choose_notes(note_events: list, listener: Listener, s: Settings, log=print, 
         log("Key:           " + (f"{keys[0]} (estimate)" if key_is_clear
                                  else f"unclear, perhaps {keys[0]} or {keys[1]}"))
 
-    starts = {event[0] for event in confident} | {note[0] for note in candidates}
+    starts |= {note[0] for note in candidates}
     return Choice(
         notes=candidates,
         left_out=[(note_from(event), *reasons[source_of(event)])
                   for event in found if source_of(event) in reasons],
         picked=set(picked) - unwanted,
         attacks=listener.attacks_near(sorted(starts)) if s.snap_edges else {},
-        keys=keys, key_is_clear=key_is_clear,
+        keys=keys, key_is_clear=key_is_clear, ignored=ignored,
     )
 
 
@@ -233,7 +264,9 @@ def cut_takes(choice: Choice, audio: np.ndarray, sr: int, s: Settings,
         # tails, ...) will still be audible in the slice.
         start_s, end_s, pitch, conf, overlap, bend_cents, source = note
         end_frame = min(audio.shape[0], int(round(end_s * sr)) + tail)
-        if start_s in choice.attacks:
+        # Padding and attacks don't reach into ignored sections.
+        first, last = room_around(choice.ignored, start_s) or (0.0, math.inf)
+        if start_s in choice.attacks and choice.attacks[start_s] < last:
             start_s = choice.attacks[start_s]
             # End just before the attack of a note that starts as this one ends, but
             # keep the minimum duration and at least half of the note.
@@ -241,7 +274,9 @@ def cut_takes(choice: Choice, audio: np.ndarray, sr: int, s: Settings,
             following = bisect_left(attacks, earliest)
             if following < len(attacks):
                 end_frame = min(end_frame, int(round((attacks[following] - 0.004) * sr)))
-        start_frame = max(0, int(round(start_s * sr)) - pre)
+        start_frame = max(round(first * sr), int(round(start_s * sr)) - pre)
+        if last < math.inf:
+            end_frame = min(end_frame, round(last * sr))
         return Take(
             pitch, midi_to_note_name(pitch, s.note_naming), conf, start_frame, end_frame,
             audio[start_frame:end_frame], overlap_ratio=overlap, bend_range_cents=bend_cents,
@@ -324,13 +359,14 @@ def _slice_entry(t: Take, sr: int) -> dict:
 
 def process(input_path: Path, parent_dir: Path, settings: Settings | None = None,
             log=print, progress=None,
-            picks: dict[tuple[int, float], bool] | None = None) -> dict:
+            picks: dict[tuple[int, float], bool] | None = None, ignored=()) -> dict:
     """Detect notes in input_path and write slices to a new folder in parent_dir.
 
     `log` receives every progress message (the GUI passes a thread-safe one).
     `progress` is called often with the fraction done so far. It may raise an
     exception (such as Cancelled) to stop the run, which then leaves no output.
-    `picks` adds or leaves out single notes: see choose_notes().
+    `picks` adds or leaves out single notes, and `ignored` leaves out parts of the
+    recording: see choose_notes().
     Returns a summary dict (output folder, counts, settings, and one entry per slice).
     """
     s = settings or Settings()
@@ -360,7 +396,13 @@ def process(input_path: Path, parent_dir: Path, settings: Settings | None = None
             analysis_path, s, stage(0.0, 1.0 if s.dry_run else 0.4))
     log(f"Notes detected: {len(note_events)}")
 
-    choice = choose_notes(note_events, Listener(audio, sr), s, log, warn, picks)
+    duration = total_frames / sr
+    for start, end in ignored:
+        if start >= duration and end < math.inf:
+            warn(f"Nothing to ignore from {span(start, end)}: the recording ends at "
+                 f"{clock(duration)}.")
+    ignored = union((start, min(end, duration)) for start, end in ignored)
+    choice = choose_notes(note_events, Listener(audio, sr), s, log, warn, picks, ignored)
     slicing = stage(0.4, 1.0)
     takes, others = cut_takes(choice, audio, sr, s, log, warn)
     if not takes:
@@ -390,6 +432,7 @@ def process(input_path: Path, parent_dir: Path, settings: Settings | None = None
         "notes_kept": sum(not take.shift for take in takes),
         "notes_filled": sum(take.shift != 0 for take in takes),
         "estimated_key": choice.keys[0] if choice.key_is_clear else None,
+        "ignored_sections": [[round(start, 4), round(end, 4)] for start, end in ignored],
         "settings": asdict(s),
         "warnings": warnings,
         "slices": slices,

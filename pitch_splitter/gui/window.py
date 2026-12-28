@@ -19,6 +19,7 @@ from ..audio import expand_input
 from ..export import unique_output_dir
 from ..notes import midi_to_note_name
 from ..pipeline import PICK_SLACK_S, Cancelled, choose_notes, cut_takes
+from ..sections import Section, ignored_in, keep_only
 from ..settings import OPTIONS, RAW_SETTINGS, Settings, drop_unavailable_steps
 from ..takes import Take
 from .note_map import NoteMap
@@ -26,7 +27,7 @@ from .recording import Plan, Recording, no_log, version_of
 from .settings_panel import SettingsPanel
 from .sounds import Sounds
 from .style import set_style
-from .texts import TIPS, count_of, describe_take
+from .texts import TIPS, count_of, describe_section, describe_take
 from .threads import Threads
 from .track import VIEWS, Track
 from .widgets import InfoBox, TakeTable, show_error
@@ -102,6 +103,12 @@ class PitchSplitterGUI:
         self.selected: tuple | None = None   # the key of the selected one
         self.picks: dict[Path, dict[tuple[int, float], bool]] = {}  # see choose_notes()
         self.wishes: dict[tuple[int, float], bool] = {}  # see toggle()
+        self.sections: dict[Path, tuple[Section, ...]] = {}  # the ignored ones of each file
+        self.marked: Section | None = None   # one of those, or a part that may become one
+        # What there was before each change of a file's picks and sections, and what has
+        # been undone: see _remember()
+        self.past: dict[Path, list[tuple]] = {}
+        self.undone: dict[Path, list[tuple]] = {}
 
         self.temp = tempfile.TemporaryDirectory(prefix="pitch-splitter-",
                                                 ignore_cleanup_errors=True)
@@ -193,7 +200,8 @@ class PitchSplitterGUI:
             "have to repeat it."))
         panes = ttk.PanedWindow(view, orient="vertical")
         panes.grid(row=1, column=0, sticky="nsew")
-        self.map = NoteMap(panes, self.select, self.toggle, self.listen)
+        self.map = NoteMap(panes, self.select, self.toggle, self.listen, self.mark,
+                           self.move_section)
         self.view_box = ttk.Combobox(head, state="readonly", width=17,
                                      values=list(VIEWS.values()))
         self.view_box.current(0)
@@ -249,15 +257,35 @@ class PitchSplitterGUI:
             for text, width, command in (
                 ("Play", 6, self.play_or_stop), ("Leave out", 9, self._toggle_selected),
                 ("Show setting", 12, self._show_reason),
-                ("Undo changes", 12, self._forget_picks))]
+                ("Undo changes", 12, self._forget_changes))]
+        # These take the place of the two for a note while a part of the recording is marked.
+        self.ignore_btn, self.keep_btn, self.switch_btn, self.remove_btn = [
+            ttk.Button(strip, command=command, width=width, text=text)
+            for text, width, command in (
+                ("Ignore", 9, self.ignore_marked), ("Keep only this", 12, self.keep_marked),
+                ("Switch off", 9, self.switch_section), ("Remove", 12, self.remove_section))]
+        for column, button, title, about in (
+                (1, self.ignore_btn, "Ignore", "Makes no slices from the marked part. The "
+                 "recording itself is never changed, and you can change your mind at any time."),
+                (2, self.keep_btn, "Keep only this", "Trims the recording: ignores everything "
+                 "before and after the marked part. The recording itself is never changed."),
+                (1, self.switch_btn, "Switch off, or on", "Makes slices from this section again, "
+                 "but remembers it, so that you can compare or change your mind."),
+                (2, self.remove_btn, "Remove", "Forgets this section, so that the notes in it "
+                 "can become slices again.")):
+            button.grid(row=0, column=column, padx=(0, 6))
+            button.grid_remove()
+            self.info.explain((button,), title, about)
         for column, (button, title, about) in enumerate(zip(
                 buttons, ("Play", "Leave out, or add", "Show setting", "Undo changes"), (
                     "Plays the selected note, or else what the picture shows, from its left "
                     "edge on. The space bar does the same.",
                     "Changes whether the selected note becomes a slice, whatever the settings "
                     "say. A double click does the same, and so does the Delete key.",
-                    "Goes to the setting that leaves this note out.",
-                    "Forgets which notes of this recording you added or left out."))):
+                    "Goes to the setting, or the ignored section, that leaves this note out.",
+                    "Forgets which notes of this recording you added or left out, and all its "
+                    f"ignored sections. {'Command' if self.map.on_a_mac else 'Ctrl'}+Z only takes "
+                    "back the latest change."))):
             button.grid(row=0, column=column, padx=(0, 6))
             self.info.explain((button,), title, about)
         for column, (text, var, about) in enumerate((
@@ -304,8 +332,11 @@ class PitchSplitterGUI:
         control = "Command" if self.map.on_a_mac else "Control"
         for key, action in ((f"<{control}-o>", self.pick_files),
                             (f"<{control}-s>", self.panel.save_preset),
-                            (f"<{control}-Return>", self.run), ("<Escape>", self.sounds.stop)):
+                            (f"<{control}-Return>", self.run), ("<Escape>", self._escape)):
             self.root.bind(key, lambda _event, action=action: action())
+        for key, action in (("z", self.undo), ("Z", self.redo), ("Shift-z", self.redo),
+                            ("y", self.redo)):
+            self.root.bind(f"<{control}-{key}>", functools.partial(self._undo_key, action))
         self.root.bind("<space>", self._space_key)
         self.root.bind_class("TSpinbox", "<space>", self._space_key)  # it's of no use in there
         self.root.bind("<FocusIn>", self._come_back, add="+")
@@ -314,7 +345,7 @@ class PitchSplitterGUI:
                              lambda event: event.widget.selection_clear(), add="+")
         for widget in (self.map.canvas, self.slice_table.tree, self.other_table.tree):
             for key in ("<Return>", "<Delete>", "<BackSpace>"):
-                widget.bind(key, lambda _event: self._toggle_selected())
+                widget.bind(key, functools.partial(self._change_selected, key != "<Return>"))
             # Otherwise this would count as <Return> too.
             widget.bind(f"<{control}-Return>", lambda _event: None)
 
@@ -325,6 +356,17 @@ class PitchSplitterGUI:
             return None
         self.play_or_stop()
         return "break"
+
+    def _undo_key(self, action, event) -> None:
+        """Undo or redo, but not while typing: that would seem to be about the text."""
+        if event.widget.winfo_class() not in ("TEntry", "TCombobox", "TSpinbox", "TScale"):
+            action()
+
+    def _escape(self) -> None:
+        if self.sounds.busy:
+            self.sounds.stop()
+        else:
+            self.mark(None)
 
     def _accept_drops(self, frame) -> bool:
         """Let files be dropped on the window, if tkinterdnd2 is there to help with that."""
@@ -395,6 +437,7 @@ class PitchSplitterGUI:
             self._stop_looking()
             self.shown, self.recording, self.plan, self.trouble = path, None, None, ""
             self.wishes.clear()
+            self.marked = None
         if path:
             self.file_box.current(self.files.index(path))
         self._show_all()
@@ -415,15 +458,16 @@ class PitchSplitterGUI:
         self._describe_run()
         if settings and self.shown and self.v_live.get():
             picks = dict(self.picks.get(self.shown, {}))
-            look = self.shown, version_of(self.shown), picks, {
+            ignored = ignored_in(self.sections.get(self.shown, ()))
+            look = self.shown, version_of(self.shown), picks, ignored, {
                 name: getattr(settings, name) for name, option in OPTIONS.items()
                 if not option.same_slices}
             if look != self.latest_look:
                 self.latest_look = look
-                self.waiting_look = self.shown, settings, picks
+                self.waiting_look = self.shown, settings, picks, ignored
                 self._next_job()
 
-    def _look(self, path: Path, settings: Settings, picks: dict) -> None:
+    def _look(self, path: Path, settings: Settings, picks: dict, ignored: list) -> None:
         """Find out what a run would make of a file (on the job thread)."""
         def progress(fraction: float) -> None:
             if self.leaving.is_set():
@@ -437,7 +481,8 @@ class PitchSplitterGUI:
                 self.threads.tell(self._on_recording, recording)
             progress(0.0)
             notes = detection.detect_notes(recording.analysis_path, settings, progress)
-            choice = choose_notes(notes, recording.listener, settings, no_log, no_log, picks)
+            choice = choose_notes(notes, recording.listener, settings, no_log, no_log, picks,
+                                  ignored)
             self.threads.tell(self._on_plan, Plan(recording, picks, choice, *cut_takes(
                 choice, recording.audio, recording.sr, settings, no_log)))
         except Cancelled:
@@ -498,6 +543,7 @@ class PitchSplitterGUI:
         before, self.track = self.track, Track(self.recording, [*slices, *others],
                                                self.view if plan else "all")
         self.map.show(self.track, self.panel.naming, self.selected)
+        self.map.show_sections(self.sections.get(self.shown, ()), self.marked)
         message, action = self._message()
         self.map.say(message, action=action)
         # Notes whose boxes the user ticks or clears also stay where they were, to be changed
@@ -571,7 +617,8 @@ class PitchSplitterGUI:
     # -- the selected note
     def select(self, take: Take | None) -> None:
         """Select a note everywhere, and play it."""
-        self.selected = take.key if take else None
+        self.selected, self.marked = take.key if take else None, None
+        self.map.show_sections(self.sections.get(self.shown, ()), None)
         self.map.highlight(self.selected)
         listed = [table.highlight(self.selected) for table in (self.slice_table, self.other_table)]
         current = self.tables.index("current")
@@ -583,9 +630,11 @@ class PitchSplitterGUI:
 
     def toggle(self, take: Take) -> None:
         """Make a slice of a note, or leave it out, whatever the settings say. (Notes that are
-        filled in are up to the settings and the other slices.)"""
-        if take.shift:
+        filled in are up to the settings and the other slices, and in ignored sections there
+        are no slices.)"""
+        if take.shift or take.left_out == "ignored":
             return
+        self._remember()
         picks = self.picks.setdefault(self.shown, {})
         earlier = [(pitch, start) for pitch, start in picks if pitch == take.pitch
                    and abs(start - take.source[1]) <= PICK_SLACK_S]
@@ -605,26 +654,123 @@ class PitchSplitterGUI:
         if self.selected:
             self.toggle(self.takes[self.selected])
 
-    def _forget_picks(self) -> None:
-        self.picks.pop(self.shown, None)
-        self.wishes.clear()
-        self._changed()
+    def _change_selected(self, delete: bool, _event=None) -> None:
+        """Do what Return or Delete does to whatever is selected."""
+        if not self.marked:
+            self._toggle_selected()
+        elif self.marked not in self.sections.get(self.shown, ()):
+            self.ignore_marked()
+        elif delete:
+            self.remove_section()
+        else:
+            self.switch_section()
 
     def _show_reason(self) -> None:
-        self.panel.show(self.takes[self.selected].left_out)
+        take = self.takes[self.selected]
+        if take.left_out == "ignored":
+            section = next((section for section in self.sections.get(self.shown, ())
+                            if section.on and section.start <= take.source[1] < section.end), None)
+            if section:
+                if self.track.lined_up:
+                    self.switch_view("all")
+                self.mark(section)
+                if section.end < self.map.left or section.start > self.map.right:
+                    self.map.look_at(section.start, self.map.right - self.map.left)
+        else:
+            self.panel.show(take.left_out)
+
+    # -- ignored sections, and undoing changes
+    def mark(self, section: Section | None) -> None:
+        """Select a section, or a part of the recording that may become one."""
+        self.select(None)
+        self.marked = section
+        self.map.show_sections(self.sections.get(self.shown, ()), section)
+        self._describe_choice()
+
+    def _set_sections(self, sections, marked: Section | None = None) -> None:
+        self._remember()
+        self.sections[self.shown] = tuple(sorted(
+            set(sections), key=lambda section: (section.start, section.end, section.on)))
+        self.mark(marked)
+        self._changed()
+
+    def _replace_section(self, old: Section, *new: Section) -> None:
+        self._set_sections([*(section for section in self.sections[self.shown]
+                              if section != old), *new], next(iter(new), None))
+
+    def ignore_marked(self) -> None:
+        self._set_sections([*self.sections.get(self.shown, ()), self.marked], self.marked)
+
+    def keep_marked(self) -> None:
+        self._set_sections(keep_only(self.sections.get(self.shown, ()), self.marked.start,
+                                     self.marked.end, self.recording.duration))
+
+    def move_section(self, section: Section, new: Section) -> None:
+        self._replace_section(section, new)
+
+    def switch_section(self) -> None:
+        self._replace_section(self.marked, replace(self.marked, on=not self.marked.on))
+
+    def remove_section(self) -> None:
+        self._replace_section(self.marked)
+
+    def _changes(self) -> tuple:
+        """What the user has changed about the shown file."""
+        return dict(self.picks.get(self.shown, {})), self.sections.get(self.shown, ())
+
+    def _remember(self) -> None:
+        """Make it possible to undo the change that comes next."""
+        self.past.setdefault(self.shown, []).append(self._changes())
+        self.undone.pop(self.shown, None)
+
+    def _bring_back(self, changes: tuple) -> None:
+        for kind, content in zip((self.picks, self.sections), changes):
+            kind.pop(self.shown, None)
+            if content:
+                kind[self.shown] = content
+        self.wishes.clear()
+        self.latest_look = None
+        self.mark(None)
+        self._changed()
+
+    def undo(self) -> None:
+        if self.past.get(self.shown):
+            self.undone.setdefault(self.shown, []).append(self._changes())
+            self._bring_back(self.past[self.shown].pop())
+
+    def redo(self) -> None:
+        if self.undone.get(self.shown):
+            self.past.setdefault(self.shown, []).append(self._changes())
+            self._bring_back(self.undone[self.shown].pop())
+
+    def _forget_changes(self) -> None:
+        self._remember()
+        self._bring_back(({}, ()))
 
     def _describe_choice(self) -> None:
-        """Say what's known about the selected note, and offer what can be done with it."""
-        take, picks = self.takes.get(self.selected), self.picks.get(self.shown, {})
+        """Say what's known about the selected note or part, and offer what can be done
+        with it."""
+        take = self.takes.get(self.selected)
+        known = self.marked in self.sections.get(self.shown, ())
+        for buttons, fitting in (((self.toggle_btn, self.why_btn), not self.marked),
+                                 ((self.ignore_btn, self.keep_btn), self.marked and not known),
+                                 ((self.switch_btn, self.remove_btn), known)):
+            for button in buttons:
+                button.grid() if fitting else button.grid_remove()
         playable = take or self.track.duration or self.sounds.busy
         for button, possible in ((self.play_btn, playable),
-                                 (self.toggle_btn, take and not take.shift),
-                                 (self.why_btn, take and take.left_out in self.panel.controls),
-                                 (self.undo_btn, picks)):
+                                 (self.toggle_btn, take and not take.shift
+                                  and take.left_out != "ignored"),
+                                 (self.why_btn, take and (take.left_out == "ignored" or
+                                                         take.left_out in self.panel.controls)),
+                                 (self.undo_btn, any(self._changes()))):
             button.state(["!disabled" if possible else "disabled"])
         self.play_btn.configure(text="Stop" if self.sounds.busy else "Play")
         self.toggle_btn.configure(text="Add" if take and take.left_out else "Leave out")
-        about = (describe_take(take, self.recording.sr) if take
+        self.switch_btn.configure(
+            text="Switch on" if self.marked and not self.marked.on else "Switch off")
+        about = (describe_section(self.marked, known) if self.marked
+                 else describe_take(take, self.recording.sr) if take
                  else "Select a note to see why it is a slice, or why it isn't." if self.takes
                  else "")
         self.v_details.set(f"{about}\n{self.sounds.note if self.heard == self.selected else ''}")
@@ -635,6 +781,8 @@ class PitchSplitterGUI:
             self.sounds.stop()
         elif self.selected:
             self._hear(self.takes[self.selected])
+        elif self.marked:
+            self._hear(None, self.marked.start, self.marked.end)
         elif self.track.duration:
             self.listen(self.map.left)
 
@@ -642,13 +790,14 @@ class PitchSplitterGUI:
         """Play what the picture shows, from a moment on."""
         self._hear(None, start)
 
-    def _hear(self, take: Take | None, start: float = 0.0) -> None:
-        """Play a take, or what the picture shows from `start` on, as soon as it's ready."""
+    def _hear(self, take: Take | None, start: float = 0.0, end: float = math.inf) -> None:
+        """Play a take, or what the picture shows from `start` to `end`, as soon as it's
+        ready."""
         settings = self.panel.read()[0] or self.settings  # those before a mistake
         if not self.v_processed.get():
             settings = Settings(**RAW_SETTINGS)
         self.heard = self.selected
-        self.sounds.play(self.track, take, start, settings)
+        self.sounds.play(self.track, take, start, settings, end)
 
     def _show_sound(self) -> None:
         """Show that a sound has started or ended, and what there is to say about it."""
@@ -710,7 +859,8 @@ class PitchSplitterGUI:
         self.progress["value"] = 0
         self.v_status.set(f"{'Previewing' if dry_run else 'Processing'} {len(files)} file(s)…")
         self._stop_looking()  # what it has found out about the file so far is remembered
-        self.waiting_run = files, output, settings, copy.deepcopy(self.picks)
+        self.waiting_run = files, output, settings, copy.deepcopy(self.picks), {
+            path: ignored_in(sections) for path, sections in self.sections.items()}
         self._next_job()
 
     def stop(self):
@@ -721,7 +871,8 @@ class PitchSplitterGUI:
             self.stop_btn.state(["disabled"])
             self.v_status.set("Stopping…")
 
-    def _work(self, files: list[Path], output: str, settings: Settings, picks: dict):
+    def _work(self, files: list[Path], output: str, settings: Settings, picks: dict,
+              ignored: dict):
         """Process the files (on the job thread)."""
         summaries, failures, stopped = [], 0, False
 
@@ -740,7 +891,7 @@ class PitchSplitterGUI:
                     parent = Path(output).expanduser() if output else path.parent
                     summaries.append(pipeline.process(
                         path, parent, settings, log=self.log, progress=progress,
-                        picks=picks.get(path)))
+                        picks=picks.get(path), ignored=ignored.get(path, ())))
                 except Cancelled:
                     stopped = True
                     break
