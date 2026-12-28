@@ -46,6 +46,7 @@ Optional system tools:
 | ffmpeg | M4A/AAC, Opus, WMA, video files, and anything else soundfile can't read | `brew install ffmpeg` | `sudo apt install ffmpeg` |
 | Rubber Band CLI | `--fill-missing` | `brew install rubberband` | `sudo apt install rubberband-cli` |
 | tkinter | the GUI only | included with python.org Python | `sudo apt install python3-tk` |
+| PortAudio | quicker playback in the GUI, with `sounddevice` | included with `sounddevice` | `sudo apt install libportaudio2` |
 
 If `pyloudnorm` or `soxr` is missing, the default normalization
 or pitch correction is skipped with a warning and the rest of the run goes ahead.
@@ -83,9 +84,8 @@ are blue, and the others gray. Hollow ones were left out by you. Ignored section
   how it ranks among the takes of its pitch, or why it's no slice.
 - **Click a note** to select and hear it. **With processing** plays it the way a
   run would write it, with loudness, compression and pitch correction. Without,
-  you hear the recording itself. (This uses a player that the system has:
-  `afplay`, `pw-play`, `paplay`, `aplay`, `ffplay` or SoX, and nothing extra on
-  Windows.)
+  you hear the recording itself. Switch it to compare: the selected note plays again
+  the other way, and slices that are lined up go on from the same moment.
 - **Click the waveform** to play from there. With no note selected, **Play** starts
   at the left edge of the picture.
 - **Drag over the waveform** to mark a part of the recording, for example to
@@ -123,6 +123,11 @@ are blue, and the others gray. Hollow ones were left out by you. Ignored section
 | Return, Delete | Leave the selected note out, or add it. Ignore the marked part. In an ignored section, Return switches it off or on, and Delete removes it. |
 | Ctrl+Z, Ctrl+Shift+Z | Undo or redo what you did to notes and sections (on a Mac: Command) |
 | Ctrl+O, Ctrl+S, Ctrl+Return | Choose files, save a preset, export (on a Mac: Command) |
+
+Sounds play through `sounddevice`, which `pip install -e ".[gui]"` includes. If it's missing
+or fails, the window uses a player that the system has: `afplay`, `pw-play`, `paplay`,
+`aplay`, `ffplay` or SoX, and nothing extra on Windows. After connecting other headphones,
+pause for ten seconds, or the sound may still go to the old output.
 
 ### Ignoring parts of a recording
 
@@ -452,6 +457,7 @@ music in one major or minor key.
 | `export.py` | Writing `metadata.csv`, `sampler_map.json` and the `.sfz` instrument |
 | `notes.py` | Names of notes and keys |
 | `sections.py` | Parts of a recording that are ignored |
+| `gui/player.py` | Playback: the mixer that adds up sounds, and the players. |
 | `gui/window.py` | The window. Its parts, such as the settings and the picture, are in the other files in `gui/`. |
 
 To add **a setting**:

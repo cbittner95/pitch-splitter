@@ -100,18 +100,20 @@ def make_gui(monkeypatch):
 
 class FakePlayer:
     """Instead of the speakers: remembers what was played."""
-    available, sounding, broken = True, False, ""
+    sounding, broken, delay = False, "", 0.0
 
     def __init__(self):
         self.played: list[np.ndarray] = []
 
-    def play(self, path):
+    def play(self, sound, _sr, _soft=False):
         if self.broken:
-            raise OSError(self.broken)
-        self.played.append(sf.read(str(path), always_2d=True)[0])
+            raise RuntimeError(self.broken)
+        self.played.append(sound)
 
     def stop(self):
         self.sounding = False
+
+    close = stop
 
     @property
     def busy(self):
@@ -138,7 +140,7 @@ def live_gui(make_gui, monkeypatch, tmp_path: Path):
         (start, end, pitch, confidence, []) for (pitch, start), (end, confidence) in FOUND.items()
         if confidence >= s.frame_threshold - 0.1])
     gui = make_gui()
-    gui.sounds.player = FakePlayer()
+    gui.sounds.player = gui.sounds.spare = FakePlayer()
     gui.panel.vars["pitch_correct"].set(False)
     gui.v_inputs.set(str(tmp_path / "clip.wav"))
     settle(gui)

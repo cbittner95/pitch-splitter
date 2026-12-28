@@ -8,6 +8,8 @@ TIPS = ("Click a note to hear it. Double-click it to add it or leave it out. Cli
         "to play from there, or drag over it to ignore a part. The mouse wheel zooms, and "
         "dragging below the waveform moves the picture.")
 
+SLOW_SOUND = "Sounds start and stop faster with sounddevice: pip install sounddevice."
+
 
 def format_number(value: float | None) -> str:
     """Shortest text that reads back as exactly `value` (blank for None)."""

@@ -1,72 +1,20 @@
 """Hearing notes and tracks."""
 
-import contextlib
-import itertools
 import math
-import os
-import shutil
-import subprocess
 import time
 from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
-import soundfile as sf
 
 from .. import processing
 from ..pipeline import Cancelled
 from ..settings import Settings
 from ..takes import Take
+from .player import LivePlayer, SystemPlayer
 from .texts import describe_processing
 from .threads import Threads
 from .track import Spot, Track
-
-
-class Player:
-    """Plays one sound at a time, with a player that the system already has."""
-    COMMANDS = (("afplay",), ("pw-play",), ("paplay",), ("aplay", "-q"),
-                ("ffplay", "-nodisp", "-autoexit", "-loglevel", "error"), ("play", "-q"))
-
-    def __init__(self):
-        found = ([shutil.which(name), *options] for name, *options in self.COMMANDS)
-        self.command = next((command for command in found if command[0]), None)
-        self.process: subprocess.Popen | None = None
-
-    @property
-    def available(self) -> bool:
-        return os.name == "nt" or self.command is not None
-
-    def play(self, path: Path) -> None:
-        self.stop()
-        if os.name == "nt":
-            import winsound
-            winsound.PlaySound(str(path), winsound.SND_FILENAME | winsound.SND_ASYNC)
-        else:
-            self.process = subprocess.Popen(
-                [*self.command, str(path)], stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-
-    def stop(self) -> None:
-        if os.name == "nt":
-            import winsound
-            winsound.PlaySound(None, 0)
-        elif self.process:
-            self.process.kill()
-            self.process.communicate()
-            self.process = None
-
-    @property
-    def busy(self) -> bool:
-        """Whether the sound is still going, as far as can be told."""
-        return self.process is not None and self.process.poll() is None
-
-    def fault(self) -> str:
-        """What went wrong, if the player gave up."""
-        if self.process is None or not self.process.poll():
-            return ""
-        process, self.process = self.process, None
-        message = process.communicate()[1].strip() or f"{self.command[0]} failed"
-        return message.splitlines()[-1]
 
 
 class Sounds:
@@ -77,12 +25,18 @@ class Sounds:
 
     LIMIT_S = 300  # how much of a track to play at most
     KEEP = 30      # how many prepared takes to keep at least
+    REST_S = 10    # how long to keep the sound card after a sound, so that the next starts at once
 
     def __init__(self, threads: Threads, folder: Path, log, changed):
-        self.threads, self.folder, self.log, self.changed = threads, folder, log, changed
-        self.player = Player()
-        self.ready: dict[tuple, tuple[Path, dict]] = {}         # the takes that are prepared
-        self.numbers = itertools.count()                        # for the names of their files
+        self.threads, self.log, self.changed = threads, log, changed
+        self.player = self.spare = SystemPlayer(folder)         # the spare is for when it fails
+        self.why_spare = ""                                     # why there's no better player
+        try:
+            self.player = LivePlayer()
+        except RuntimeError as exc:
+            self.why_spare = str(exc)
+        self.used = -math.inf                                   # when the player was last in use
+        self.ready: dict[tuple, tuple[np.ndarray, dict]] = {}   # the takes that are prepared
         self.wanted: tuple | None = None                        # what is being prepared
         self.latest: tuple | None = None                        # what was played last
         self.playing: tuple[float, float, float] | None = None  # from, to, and since when
@@ -106,12 +60,26 @@ class Sounds:
         """Play a take the way a run with these settings would write it, or else the track
         from `start` to `end`, as soon as it's ready."""
         self.stop()
-        if not self.player.available:
-            self._say("Found no audio player. Install ffmpeg: it comes with ffplay.")
-            return
         self.wanted = track, take, start, settings, end
         self._say("Preparing the sound…")
         self._go_on()
+
+    def switch(self, settings: Settings) -> None:
+        """Go on with other settings, from the moment that's playing by then."""
+        if self.wanted or self.playing:
+            track, take, start, _settings, end = self.wanted or self.latest
+            if self.playing:
+                start = self._time_now()
+            self.wanted = track, take, start, settings, end
+            self._go_on()
+
+    def rest(self) -> None:
+        """Let go of the sound card if it isn't in use."""
+        if self.playing or self.player.busy:
+            self.used = time.monotonic()
+        elif time.monotonic() - self.used > self.REST_S:
+            self.used = math.inf  # until the next sound
+            self.player.close()
 
     def stop(self) -> None:
         """Stop the sound, or preparing it."""
@@ -135,7 +103,7 @@ class Sounds:
 
     def _time_now(self) -> float:
         start, _end, since = self.playing
-        return start + time.monotonic() - since
+        return start + max(0.0, time.monotonic() - since)
 
     def _spot_now(self) -> Spot:
         track, take, *_rest = self.latest
@@ -173,47 +141,42 @@ class Sounds:
                 if key in self.ready:
                     self.ready[key] = self.ready.pop(key)
             while len(self.ready) > max(self.KEEP, len(keys)):
-                old, _info = self.ready.pop(next(iter(self.ready)))
-                with contextlib.suppress(OSError):
-                    old.unlink()
+                del self.ready[next(iter(self.ready))]
             self.threads.start("sound", self._prepare, self.wanted, dict(self.ready),
                                then=self._go_on)
 
     def _prepare(self, wanted: tuple, ready: dict) -> None:
-        """Write a sound to a file (on the sound thread)."""
+        """Make a sound (on the sound thread)."""
         track, take, start, settings, end = wanted
         try:
             if take:
-                path, info = self._prepare_take(track, take, settings, ready)
+                sound, info = self._prepare_take(track, take, settings, ready)
             else:
-                first, last = self._frames(track, start, end)
+                (first, last), info = self._frames(track, start, end), {}
                 if track.lined_up:
                     sound = self._line_up(wanted, first, last, ready)
                 else:
                     sound = track.recording.audio[first:last]
                     if track.view == "muted":
                         sound = sound * self._openings(track, first, last, settings)
-                # One file will do for tracks, which can be large.
-                path, info = self.folder / "track.wav", {}
-                self._write(path, sound, track.sr)
+                sound = self._playable(sound)
         except Cancelled:
             pass
         except Exception as exc:
             self.threads.tell(self._failed, wanted, str(exc))
         else:
-            self.threads.tell(self._prepared, wanted, path, info)
+            self.threads.tell(self._prepared, wanted, sound, info)
 
     def _prepare_take(self, track: Track, take: Take, settings: Settings,
-                      ready: dict) -> tuple[Path, dict]:
-        """Write a take the way a run would, unless that's `ready`. Returns the file, and what
-        processing did."""
+                      ready: dict) -> tuple[np.ndarray, dict]:
+        """Process a take the way a run would, unless that's `ready`. Returns its sound, and
+        what processing did."""
         key = self._key(track, take, settings)
         if key not in ready:
-            path, info = self.folder / f"take {next(self.numbers)}.wav", {}
-            self._write(path, processing.process_take(
-                replace(take, processing=info), track.sr, settings, self.log), track.sr)
-            ready[key] = path, info
-            self.threads.tell(self.ready.__setitem__, key, (path, info))
+            info: dict = {}
+            ready[key] = self._playable(processing.process_take(
+                replace(take, processing=info), track.sr, settings, self.log)), info
+            self.threads.tell(self.ready.__setitem__, key, ready[key])
         return ready[key]
 
     def _line_up(self, wanted: tuple, first: int, last: int, ready: dict) -> np.ndarray:
@@ -226,8 +189,7 @@ class Sounds:
                 raise Cancelled
             if self._key(track, take, settings) not in ready:
                 self.threads.tell(self._on_part, wanted, f"{number} of {len(parts)}")
-            path, _info = self._prepare_take(track, take, settings, ready)
-            part = sf.read(str(path), dtype="float32", always_2d=True)[0]
+            part, _info = self._prepare_take(track, take, settings, ready)
             if part.shape[1] > sound.shape[1]:
                 sound = np.zeros((last - first, part.shape[1]), np.float32)
             part = part[here]  # which pitch correction can have made a bit shorter
@@ -246,10 +208,10 @@ class Sounds:
         return gain
 
     @staticmethod
-    def _write(path: Path, sound: np.ndarray, sr: int) -> None:
+    def _playable(sound: np.ndarray) -> np.ndarray:
         if sound.shape[1] > 2:
             sound = sound.mean(axis=1, keepdims=True)
-        sf.write(str(path), np.clip(sound, -1, 1), sr, subtype="PCM_16")
+        return np.clip(sound, -1, 1).astype(np.float32)
 
     def _on_part(self, wanted: tuple, which: str) -> None:
         if wanted is self.wanted:
@@ -260,21 +222,35 @@ class Sounds:
             self.wanted = None
             self._say(f"Couldn't prepare the sound: {reason}")
 
-    def _prepared(self, wanted: tuple, path: Path, info: dict) -> None:
+    def _prepared(self, wanted: tuple, sound: np.ndarray, info: dict) -> None:
         if wanted is self.wanted:
-            self._begin(path, info)
+            self._begin(sound, info)
 
-    def _begin(self, path: Path, info: dict) -> None:
-        self.latest, self.wanted = self.wanted, None
-        track, take, start, _settings, end = self.latest
-        try:
-            self.player.play(path)
-        except (OSError, RuntimeError) as exc:
-            self._say(f"Couldn't play it: {exc}")
-            return
+    def _begin(self, sound: np.ndarray, info: dict) -> None:
+        track, take, start, _settings, end = self.wanted
         if take:
             start, end = take.start_frame / track.sr, take.end_frame / track.sr
         else:
             end = self._frames(track, start, end)[1] / track.sr
-        self.playing = start, end, time.monotonic()
+            if self.playing:  # it went on while this was prepared: see switch()
+                late = min(end, self._time_now()) - start
+                start, sound = start + late, sound[round(late * track.sr):]
+        self.latest, self.wanted, self.playing = self.wanted, None, None
+        try:
+            self._play(sound, track.sr, soft=not take)
+        except (OSError, RuntimeError) as exc:
+            self._say(f"Couldn't play it: {exc}")
+            return
+        self.used = time.monotonic()
+        self.playing = start, end, self.used + self.player.delay
         self._say(describe_processing(info) if take else "")
+
+    def _play(self, sound: np.ndarray, sr: int, soft: bool) -> None:
+        try:
+            self.player.play(sound, sr, soft)
+        except RuntimeError as exc:
+            if self.player is self.spare or not self.spare.available:
+                raise
+            self.log(f"Playing with {self.spare} from now on, as sounddevice failed: {exc}")
+            self.player = self.spare
+            self.player.play(sound, sr, soft)

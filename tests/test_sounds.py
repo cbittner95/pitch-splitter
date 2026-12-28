@@ -1,6 +1,4 @@
-import os
 import re
-import shutil
 import threading
 import time
 from pathlib import Path
@@ -11,7 +9,6 @@ import soundfile as sf
 
 from helpers import pump, settle
 from pitch_splitter import processing
-from pitch_splitter.gui.sounds import Player
 from pitch_splitter.processing import measure_lufs, process_take
 
 
@@ -96,11 +93,6 @@ def test_hearing_notes(live_gui, tmp_path: Path, monkeypatch):
     pump(gui, until=lambda: gui.sounds.playing)
     assert gui.sounds.playing[0] == gui.takes[64, 0.6].start_frame / 44100
 
-    player.available = False
-    gui.play_or_stop()
-    gui.play_or_stop()
-    assert "ffplay" in gui.v_details.get()
-
 
 def test_sounds_that_come_too_late(live_gui):
     gui = live_gui
@@ -108,7 +100,7 @@ def test_sounds_that_come_too_late(live_gui):
     gui.play_or_stop()  # while it's still being prepared
     settle(gui)
     assert not gui.sounds.player.played
-    for start in (2.0, 0.0):  # which share a file
+    for start in (2.0, 0.0):
         gui.listen(start)
         pump(gui, until=lambda: gui.sounds.playing)
         assert len(gui.sounds.player.played[-1]) == round((3.0 - start) * 44100)
@@ -123,32 +115,6 @@ def test_sounds_that_come_too_late(live_gui):
     assert gui.v_details.get().splitlines()[1:] == []
     gui.select(gui.takes[60, 0.1])
     assert gui.v_details.get().splitlines()[1].startswith("Processing: ")
-
-
-@pytest.mark.skipif(os.name == "nt", reason="uses a shell script as the player")
-def test_player(tmp_path: Path, monkeypatch):
-    script, sound = tmp_path / "paplay", tmp_path / "sound.wav"
-    monkeypatch.setattr(shutil, "which", lambda name: str(script) if name == "paplay" else None)
-    player = Player()
-    assert player.available and player.command == [str(script)]
-    script.write_text('#!/bin/sh\necho "$1" > "$0.played"\nexec sleep 30\n')
-    script.chmod(0o755)
-    player.play(sound)
-    deadline = time.monotonic() + 10
-    while not (tmp_path / "paplay.played").exists():
-        assert time.monotonic() < deadline
-        time.sleep(0.01)
-    assert player.busy and player.fault() == ""
-    process = player.process
-    player.stop()
-    assert process.returncode is not None and not player.busy  # and no zombie is left
-
-    script.write_text('#!/bin/sh\necho "first line" >&2\necho "no speakers" >&2\nexit 1\n')
-    player.play(sound)
-    player.process.wait(10)
-    assert player.fault() == "no speakers" and player.fault() == ""
-    monkeypatch.setattr(shutil, "which", lambda _name: None)
-    assert os.name == "nt" or not Player().available
 
 
 def test_hearing_only_the_slices(live_gui, tmp_path: Path):
@@ -290,7 +256,6 @@ def test_preparing_many_slices(live_gui, monkeypatch):
     gui.select(gui.takes[67, 1.6])
     pump(gui, until=lambda: gui.sounds.playing)
     assert len(gui.sounds.ready) == 2
-    assert len(list(Path(gui.temp.name).glob("take *.wav"))) == 2
 
 
 def test_closing_does_not_wait_for_every_slice(live_gui, monkeypatch):
@@ -313,3 +278,71 @@ def test_closing_does_not_wait_for_every_slice(live_gui, monkeypatch):
     pump(gui, until=lambda: destroyed)
     assert len(begun) == 1
     monkeypatch.setattr(gui.root, "destroy", destroy)
+
+
+def test_comparing_with_and_without_processing(live_gui):
+    gui = live_gui
+    player = gui.sounds.player
+    box = next(box for box in gui.play_btn.master.winfo_children()
+               if box.winfo_class() == "TCheckbutton" and box["text"] == "With processing")
+    gui.select(gui.takes[60, 0.1])
+    pump(gui, until=lambda: gui.sounds.playing)
+    for number in (2, 3):  # the note plays again, the other way
+        box.invoke()
+        pump(gui, until=lambda number=number: len(player.played) == number)
+        assert gui.sounds.playing[0] == gui.takes[60, 0.1].start_frame / 44100
+    assert np.array_equal(player.played[0], player.played[2])
+    assert not np.allclose(player.played[0], player.played[1], atol=0.01)
+    gui.sounds.stop()
+    gui.v_play.set(False)
+    box.invoke()
+    settle(gui)
+    assert len(player.played) == 3
+
+    # Slices that are lined up go on from the same moment.
+    gui.switch_view("up")
+    gui.root.update()
+    gui.listen(0.2)
+    pump(gui, until=lambda: gui.sounds.playing)
+    pump(gui, until=lambda: gui.sounds._time_now() > 0.3)
+    box.invoke()
+    assert gui.sounds.playing  # the old sound goes on until the new one is there
+    pump(gui, until=lambda: len(player.played) == 5)
+    start = gui.sounds.playing[0]
+    assert 0.3 < start < 0.8
+    assert len(player.played[4]) == pytest.approx((gui.track.duration - start) * 44100, abs=2)
+
+    # The recording itself isn't processed, so there's nothing to switch.
+    gui.switch_view("all")
+    pump(gui, until=lambda: len(player.played) == 6)
+    box.invoke()
+    settle(gui)
+    assert len(player.played) == 6 and gui.sounds.playing
+
+
+def test_when_the_better_player_fails(live_gui):
+    gui = live_gui
+    spare = gui.sounds.spare
+    spare.available, gui.sounds.player = True, type(spare)()
+    better = gui.sounds.player
+    better.broken = "Error querying device -1"
+    gui.select(gui.takes[60, 0.1])
+    pump(gui, until=lambda: gui.sounds.playing)
+    assert len(spare.played) == 1 and gui.sounds.player is spare
+    settle(gui)
+    assert "as sounddevice failed: Error querying device -1" in gui.log_box.get("1.0", "end")
+
+
+def test_letting_go_of_the_sound_card(live_gui, monkeypatch):
+    gui, closed = live_gui, []
+    monkeypatch.setattr(gui.sounds.player, "close", lambda: closed.append(1), raising=False)
+    gui.sounds.REST_S = 0.2
+    gui.select(gui.takes[60, 0.1])
+    pump(gui, until=lambda: gui.sounds.playing)
+    closed.clear()
+    pump(gui, until=lambda: not gui.sounds.playing)
+    assert not closed
+    pump(gui, until=lambda: closed)
+    before = time.monotonic()
+    pump(gui, until=lambda: time.monotonic() > before + 0.5)
+    assert len(closed) == 1

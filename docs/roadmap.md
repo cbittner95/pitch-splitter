@@ -27,7 +27,7 @@ This comes before cleaning because it makes the later steps easier to judge: on 
 
 - [x] **Trim a recording, and ignore sections of it** (M). Drag over the waveform to mark a section that gives no slices, or to keep only that part. The recording itself never changes, and every section can be changed, switched off or removed at any time.
 - [ ] **Listen only to the part that's kept, in long recordings** *(ideas)* (S). The whole recording is still searched for notes, which takes 6 s for 6 minutes but 81 s for 20.
-- [ ] **Playback through `sounddevice`** (M), for several sounds at once, an instant start and stop, and an instant before/after. Today, an outside program plays one sound at a time, which rules out chords.
+- [x] **Playback through `sounddevice`** (M). It can mix several sounds, stops with a 5 ms fade instead of a click, and switching **With processing** lets you compare at once. Without `sounddevice`, the outside program still plays one sound at a time. Measured on Linux with a virtual sound card: 27 to 38 ms from the call to the sound, and no gaps in 30 s while notes were being detected and processed. Not measured on a Mac yet.
 - [ ] **One description of the instrument, shared by all writers** (S). `write_sfz` and `write_sampler_map` each work out zones themselves, and `pipeline.py` has one `if` per file. The keyboard needs the same answer to which slice a key plays, and so does every new export format.
 - [ ] **Play the slices with the computer keyboard** *(ideas)* (S), laid out as in Ableton Live. It should sound like the exported instrument. Needs the two items above.
 - [ ] **A keyboard on the screen** *(ideas)* (M), to play with the mouse. It lights up what sounds, and shows which keys have a slice of their own.

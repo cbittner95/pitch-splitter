@@ -22,6 +22,7 @@ dependencies = [
 
 [project.optional-dependencies]
 gui = [
+    "sounddevice",  # to start and stop sounds at once
     "tkinterdnd2",  # to drop files on the window
 ]
 dev = [

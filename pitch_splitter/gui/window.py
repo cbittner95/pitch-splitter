@@ -27,7 +27,7 @@ from .recording import Plan, Recording, no_log, version_of
 from .settings_panel import SettingsPanel
 from .sounds import Sounds
 from .style import set_style
-from .texts import TIPS, count_of, describe_section, describe_take
+from .texts import SLOW_SOUND, TIPS, count_of, describe_section, describe_take
 from .threads import Threads
 from .track import VIEWS, Track
 from .widgets import InfoBox, TakeTable, show_error
@@ -114,6 +114,8 @@ class PitchSplitterGUI:
                                                 ignore_cleanup_errors=True)
         self.sounds = Sounds(self.threads, Path(self.temp.name), self.log, self._show_sound)
         self.heard: tuple | None = None      # what was selected for the latest sound
+        if self.sounds.why_spare:
+            self.log(f"{SLOW_SOUND} ({self.sounds.why_spare})")
 
         root.withdraw()  # until it's complete and has its size
         root.title("Pitch Splitter")
@@ -287,13 +289,17 @@ class PitchSplitterGUI:
                     f"ignored sections. {'Command' if self.map.on_a_mac else 'Ctrl'}+Z only takes "
                     "back the latest change."))):
             button.grid(row=0, column=column, padx=(0, 6))
+            if button is self.play_btn and self.sounds.why_spare:
+                about = f"{about} {SLOW_SOUND}"
             self.info.explain((button,), title, about)
         for column, (text, var, about) in enumerate((
                 ("Play on click", self.v_play, "Plays a note as soon as you select it."),
                 ("With processing", self.v_processed, "Plays notes the way a run would write "
                  "them, with the settings under Level and Pitch. Turn this off to hear the "
-                 "recording itself.")), 5):
-            box = ttk.Checkbutton(strip, text=text, variable=var)
+                 "recording itself. Switching it plays the selected note again, so that you can "
+                 "compare.")), 5):
+            box = ttk.Checkbutton(strip, text=text, variable=var,
+                                  command=self._compare if var is self.v_processed else "")
             box.grid(row=0, column=column, padx=(8, 0))
             self.info.explain((box,), text, about)
         ttk.Label(strip, textvariable=self.v_details, justify="left").grid(
@@ -793,11 +799,21 @@ class PitchSplitterGUI:
     def _hear(self, take: Take | None, start: float = 0.0, end: float = math.inf) -> None:
         """Play a take, or what the picture shows from `start` to `end`, as soon as it's
         ready."""
-        settings = self.panel.read()[0] or self.settings  # those before a mistake
-        if not self.v_processed.get():
-            settings = Settings(**RAW_SETTINGS)
         self.heard = self.selected
-        self.sounds.play(self.track, take, start, settings, end)
+        self.sounds.play(self.track, take, start, self._sound_settings(), end)
+
+    def _sound_settings(self) -> Settings:
+        if not self.v_processed.get():
+            return Settings(**RAW_SETTINGS)
+        return self.panel.read()[0] or self.settings  # those before a mistake
+
+    def _compare(self) -> None:
+        """Let the user hear the difference that processing makes."""
+        if self.sounds.spot:
+            if self.track.lined_up:
+                self.sounds.switch(self._sound_settings())
+        elif self.selected and (self.v_play.get() or self.sounds.busy):
+            self._hear(self.takes[self.selected])
 
     def _show_sound(self) -> None:
         """Show that a sound has started or ended, and what there is to say about it."""
@@ -972,6 +988,7 @@ class PitchSplitterGUI:
         if self.sounds.playing:
             spot = self.sounds.follow()
             self.map.move_playhead(spot and self.track.find(spot))
+        self.sounds.rest()
 
     def log(self, msg) -> None:
         """Safe to call from any thread."""
@@ -1003,7 +1020,7 @@ class PitchSplitterGUI:
         if event.widget is self.root:
             self._stop_looking()
             self.stopping.set()
-            self.sounds.player.stop()
+            self.sounds.player.close()
             self.temp.cleanup()
 
 

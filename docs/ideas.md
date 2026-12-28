@@ -79,7 +79,9 @@ To keep in mind:
 - Slices are processed when they're first played, which takes a moment. The keyboard needs them
   ready beforehand, prepared in the background whenever the settings change.
 - The delay between key and sound is what makes it feel playable. It has to be measured on a
-  Mac.
+  Mac. `LATENCY_S` in `gui/player.py` sets most of it. On Linux, 20 ms still had no gaps in a
+  6 s test, but 10 ms did.
+- `Mixer` in `gui/player.py` already plays several sounds at once, each with its own fade-out.
 - `sounddevice` brings all it needs on macOS and Windows, but on Linux PortAudio has to be
   installed. Without it, the window should still work, with today's playback and no keyboard.
 - The on-screen keyboard takes up height that the notes need too, so it should be possible to
