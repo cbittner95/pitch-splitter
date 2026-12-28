@@ -33,6 +33,63 @@ Maybe after that:
   correction moves the slice as a whole. Removing the drift would sound more robotic and
   more clearly like a melody.
 
+## Trimming a recording, and ignoring sections
+
+Often only part of a recording is worth sampling: not the talking before a song, the applause
+after it, or a loud drum fill in the middle.
+
+- **Ignore a section:** drag over the waveform and choose **Ignore**. It turns pale and gives
+  no slices.
+- **Trim:** choose **Keep only this** instead, which ignores everything before and after.
+- **Nothing is permanent.** The file is never changed. The window only remembers the sections,
+  as it does notes added or left out by hand. Each can be moved, switched off or removed, and
+  there's undo.
+
+To keep in mind:
+
+- Ignoring and trimming are the same thing inside: a list of times to skip. Times stay those of
+  the recording, so gaps aren't closed up. That would only matter for exporting an edited
+  recording, which isn't the goal.
+- A note that starts in an ignored section is left out, and says so in the **Left out** list.
+  One that starts before it ends at its edge. Notes in ignored sections also shouldn't count as
+  covering others, or towards the key.
+- What basic-pitch says about the whole recording can be kept, so that changing a section shows
+  right away. For long recordings, it should be possible to trim first and only listen to the
+  rest. Those two pull in different directions, so try both on an hour of audio.
+- Dragging in the picture already moves it sideways. Marking could be for the waveform only,
+  where a click plays from there.
+- Sections belong to one recording, so they don't go into presets. The command line needs its
+  own way to give them, such as `--ignore 0:00-0:12`.
+- They are lost when the window closes, until edits can be saved to a file (step 5).
+
+## Playing the slices in the window
+
+Play the instrument before exporting it, to hear if it's any good.
+
+- **With the computer keyboard**, laid out as in Ableton Live: A to K are the white keys, and W,
+  E, T, Y and U the black ones. Z and X change the octave, C and V how hard a key is hit.
+- **With a keyboard on the screen**, below the picture, by mouse. Keys that sound light up. Keys
+  with a slice of their own look different from those that borrow a neighbor's, and filled-in
+  ones do too. Pointing at a key could light up its note in the picture, and the other way round.
+
+It should sound like the exported `.sfz`, or it would mislead: the same slice for each key, the
+same turns between takes or layers by loudness, and the same fade after letting go.
+
+To keep in mind:
+
+- Letters are also typed into fields, and Space, Return, Delete and the arrow keys already do
+  something. So playing needs a switch that shows clearly when it's on.
+- While a key is held down, the system sends it again and again. That has to count as one press,
+  and may work differently on a Mac. Keyboards also differ in how many keys they notice at once.
+- Slices are processed when they're first played, which takes a moment. The keyboard needs them
+  ready beforehand, prepared in the background whenever the settings change.
+- The delay between key and sound is what makes it feel playable. It has to be measured on a
+  Mac.
+- `sounddevice` brings all it needs on macOS and Windows, but on Linux PortAudio has to be
+  installed. Without it, the window should still work, with today's playback and no keyboard.
+- The on-screen keyboard takes up height that the notes need too, so it should be possible to
+  hide it.
+
 ## Changing the length of slices, but not their pitch
 
 Slices come out as long as the notes were, so some are very short and others long.
