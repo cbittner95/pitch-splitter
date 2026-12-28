@@ -56,7 +56,7 @@ CUSTOM = Settings(
     onset_threshold=0.45, frame_threshold=0.123456, min_duration_s=0.1234567891,
     min_confidence=0.123456789, audible_only=False, one_per_chord=True,
     min_note=0, max_note=66, max_overlap=0.25,
-    merge_gap_ms=0.0, snap_edges=True, pre_roll_ms=12345.678, tail_ms=0.0,
+    merge_gap_ms=0.0, snap_edges=False, pre_roll_ms=12345.678, tail_ms=0.0,
     fade_in_ms=1.5, fade_out_ms=33.0, fade_curve="linear", takes_per_pitch=3,
     rank_by="isolation", fill_missing=True, fill_range="octaves", fill_low=40, fill_high=90,
     fill_max_shift=5, gate_threshold_db=-55.5, normalize_lufs=-23.5, max_gain_db=None,

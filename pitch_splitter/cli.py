@@ -134,8 +134,8 @@ def build_parser(json_mode: bool = False) -> argparse.ArgumentParser:
         "processing (on by default with conservative settings)")
     g.add_argument("--raw", action="store_true",
                    help="keep every detected note and take, and skip normalization, "
-                        "compression and pitch correction (the original unprocessed "
-                        "output); flags given alongside it still apply")
+                        "compression, pitch correction and --snap-edges (slices just as they "
+                        "were cut); flags given alongside it still apply")
     add_flags(g, "gate_threshold_db", "normalize_lufs", "max_gain_db")
     g.add_argument("--no-normalize", action="store_true",
                    help="skip loudness normalization")

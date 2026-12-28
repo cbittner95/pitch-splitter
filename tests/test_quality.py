@@ -15,7 +15,7 @@ from pitch_splitter.settings import Settings  # noqa: E402
 from quality import scores  # noqa: E402
 from quality.pieces import PIECES, SR, SoundFont, piece  # noqa: E402
 
-PLAIN = Settings(audible_only=False, merge_gap_ms=None, pitch_correct=False)
+PLAIN = Settings(audible_only=False, merge_gap_ms=None, snap_edges=False, pitch_correct=False)
 
 
 @pytest.fixture(scope="module")

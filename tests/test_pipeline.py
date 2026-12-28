@@ -98,7 +98,8 @@ def test_dry_run_lists_the_slices(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(detection, "detect_notes", lambda *_: [
         (1.0, 1.5, 60, 0.8, []), (59.999, 61.0, 60, 0.9, []), (62.0, 63.0, 64, 0.5, [])])
     log: list[str] = []
-    process(clip, tmp_path / "out", Settings(dry_run=True, pre_roll_ms=0), log=log.append)
+    s = Settings(dry_run=True, pre_roll_ms=0, snap_edges=False)
+    process(clip, tmp_path / "out", s, log=log.append)
     lines = [line for line in log if line.startswith("  [")]
     assert lines == [
         "  [  1/2] 060_C3_001.wav     1:00.00   1.01 s  conf 0.90  overlap   0%  take 1/2",
@@ -156,7 +157,7 @@ def test_more_takes_than_a_sampler_can_map(tmp_path: Path, monkeypatch, mode, li
     monkeypatch.setattr(detection, "detect_notes", lambda *_: [
         (i * 0.01, i * 0.01 + 0.2, 60, 0.9, []) for i in range(130)])
     s = Settings(normalize_lufs=None, compress=False, pitch_correct=False,
-                    takes_per_pitch=0, export_mode=mode, audible_only=False)
+                    takes_per_pitch=0, export_mode=mode, audible_only=False, snap_edges=False)
     summary = process(wav_path, tmp_path / "out", s)
     assert any("C3 (130)" in w and f"best {limit}" in w for w in summary["warnings"])
     assert summary["notes_kept"] == len(list(Path(summary["output_dir"]).glob("*.wav"))) == 130

@@ -65,9 +65,9 @@ def test_snap_edges(tmp_path: Path, monkeypatch):
             dry_run=True, takes_per_pitch=0, **settings), log=lambda _m: None)
         return np.array(sorted((e["start_time_s"], e["end_time_s"]) for e in summary["slices"]))
 
-    assert edges() == pytest.approx(np.array(
+    assert edges(snap_edges=False) == pytest.approx(np.array(
         [(0.515, 1.045), (1.025, 1.605), (1.115, 1.705), (2.015, 2.505)]), abs=0.0001)
-    assert edges(snap_edges=True) == pytest.approx(np.array(
+    assert edges() == pytest.approx(np.array(
         [(0.495, 0.996), (0.995, 1.605), (1.095, 1.705), (1.995, 2.505)]), abs=0.001)
     # Padding still applies before the attack, and never brings the next one back.
     assert edges(snap_edges=True, pre_roll_ms=20, tail_ms=30)[0] == pytest.approx(
@@ -83,7 +83,8 @@ def test_snap_edges(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(detection, "detect_notes", lambda *_: [
         (0.51, 0.91, 60, 0.6, []), (0.91, 1.4, 60, 0.9, []),
         (1.51, 1.91, 60, 0.9, []), (1.91, 2.4, 60, 0.9, [])])
-    assert len(edges(audible_only=False)) == 4 and len(edges()) == 3
+    assert len(edges(snap_edges=False, audible_only=False)) == 4
+    assert len(edges(snap_edges=False)) == 3
     for audible_only in (True, False):
         assert edges(snap_edges=True, audible_only=audible_only) == pytest.approx(np.array(
             [(0.495, 1.405), (1.495, 1.896), (1.895, 2.405)]), abs=0.001)
@@ -93,7 +94,8 @@ def test_snap_edges(tmp_path: Path, monkeypatch):
             for pitch in (0, 60, 127):
                 assert Listener(plucks([], sr), sr).starts(pitch, start) in (True, False)
 
-    assert cli_settings("--dry-run", "--snap-edges")[0].snap_edges is True
+    assert cli_settings("--dry-run")[0].snap_edges is True
+    assert cli_settings("--dry-run", "--no-snap-edges")[0].snap_edges is False
     assert cli_settings("--dry-run", "--raw")[0].snap_edges is False
     assert cli_settings("--dry-run", "--raw", "--snap-edges")[0].snap_edges is True
 
@@ -107,7 +109,8 @@ def found(tmp_path: Path, monkeypatch):
         sf.write(str(clip), audio, 44100)
         monkeypatch.setattr(detection, "detect_notes", lambda *_: events)
         log: list[str] = []
-        s = Settings(dry_run=True, takes_per_pitch=0, pre_roll_ms=0, tail_ms=0, **settings)
+        s = Settings(**{"dry_run": True, "takes_per_pitch": 0, "pre_roll_ms": 0, "tail_ms": 0,
+                        "snap_edges": False, **settings})
         summary = process(clip, tmp_path, s, log=log.append)
         return (sorted((round(entry["start_time_s"], 2), entry["midi_note"])
                        for entry in summary["slices"]), "\n".join(log))
