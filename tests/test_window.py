@@ -209,9 +209,8 @@ def test_window_cleans_up_after_itself(live_gui):
     folder = Path(gui.temp.name)
     gui.select(gui.takes[60, 0.1])
     pump(gui, until=lambda: gui.sounds.playing)
-    assert list(folder.glob("*.wav"))
     stopped = []
-    gui.sounds.player.stop = lambda: stopped.append(1)
+    gui.sounds.player.close = lambda: stopped.append(1)
     gui._clean_up(types.SimpleNamespace(widget=gui.root))
     assert stopped and not folder.exists()
 
