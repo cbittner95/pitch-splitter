@@ -137,11 +137,30 @@ def test_live_player(sounddevice, monkeypatch):
         player.play(steady(0.5, 48000), 48000)
     assert not player.busy and not player.fault()
 
+    # It can recover, even if PortAudio itself had failed to start.
+    def not_started():
+        raise sounddevice.PortAudioError("PortAudio not initialized", -10000)
+
+    sounddevice.broken, sounddevice._terminate = "", not_started
+    player.play(steady(0.5, 48000), 48000)
+    assert player.busy
+
+
+@pytest.mark.parametrize("problem", [
+    "OSError('PortAudio library not found')",
+    "type('PortAudioError', (Exception,), {})('no server', -9999)"])
+def test_sounddevice_that_does_not_load(tmp_path: Path, monkeypatch, problem):
+    (tmp_path / "sounddevice.py").write_text(f"raise {problem}")
+    monkeypatch.syspath_prepend(tmp_path)
+    monkeypatch.delitem(sys.modules, "sounddevice", raising=False)
+    with pytest.raises(RuntimeError, match="^(PortAudio library not found|no server)$"):
+        LivePlayer()
+
 
 def test_real_sounddevice_has_what_is_used():
     try:
-        import sounddevice
-    except (ImportError, OSError) as exc:
+        sounddevice = LivePlayer().device
+    except RuntimeError as exc:
         pytest.skip(str(exc))
     for name in ("_terminate", "_initialize", "query_devices", "OutputStream", "PortAudioError"):
         assert hasattr(sounddevice, name)

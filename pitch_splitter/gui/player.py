@@ -1,5 +1,6 @@
 """Getting sounds to the speakers: with sounddevice, or else a player that the system has."""
 
+import contextlib
 import os
 import shutil
 import subprocess
@@ -81,10 +82,14 @@ class Mixer:
 class LivePlayer:
     """Plays through sounddevice, which starts and stops at once.
 
-    Making one fails if sounddevice or the PortAudio library that it uses isn't there."""
+    Making one raises a RuntimeError if sounddevice, or the PortAudio library that it uses,
+    isn't there or doesn't work."""
 
     def __init__(self):
-        import sounddevice
+        try:
+            import sounddevice
+        except Exception as exc:  # its own kind of error, if the system's sound isn't running
+            raise RuntimeError(exc.args[0] if exc.args else repr(exc)) from exc
         self.device = sounddevice
         self.mixer, self.stream, self.sr = Mixer(), None, 0
         self.asked = 0.0  # when the sound card last asked for a piece
@@ -113,7 +118,8 @@ class LivePlayer:
 
     def _open(self) -> None:
         # PortAudio only looks for devices when it starts, so it would miss new headphones.
-        self.device._terminate()
+        with contextlib.suppress(self.device.PortAudioError):  # if it didn't start last time
+            self.device._terminate()
         self.device._initialize()
         channels = self.device.query_devices(kind="output")["max_output_channels"]
         self.stream = self.device.OutputStream(

@@ -33,7 +33,7 @@ class Sounds:
         self.why_spare = ""                                     # why there's no better player
         try:
             self.player = LivePlayer()
-        except (ImportError, OSError) as exc:  # sounddevice or PortAudio isn't there
+        except RuntimeError as exc:
             self.why_spare = str(exc)
         self.used = -math.inf                                   # when the player was last in use
         self.ready: dict[tuple, tuple[np.ndarray, dict]] = {}   # the takes that are prepared
