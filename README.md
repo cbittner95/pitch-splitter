@@ -455,7 +455,7 @@ music in one major or minor key.
 | `takes.py` | Rating the takes of each note, and filling in notes that have none |
 | `processing.py` | Noise gate, loudness, compression, pitch correction and fades |
 | `tuning.py` | Measuring how far a slice is out of tune |
-| `export.py` | Writing `metadata.csv`, `sampler_map.json` and the `.sfz` instrument |
+| `export.py` | One description of the instrument; writing `metadata.csv`, `sampler_map.json` and the `.sfz` instrument |
 | `notes.py` | Names of notes and keys |
 | `sections.py` | Parts of a recording that are ignored |
 | `gui/player.py` | Playing sounds, with sounddevice or a player that the system has |
@@ -482,7 +482,9 @@ warnings in `settings_from_args()` in `cli.py`. If something must be installed f
 it, say so with `needs`. Also add it to `any_processing` in `settings.py`.
 
 **An export format** is a setting that's on or off too, and a function in
-`export.py`. `process()` in `pipeline.py` calls it next to the others.
+`export.py`. Describe the instrument once with `describe_instrument()` in
+`export.py`, then let every writer use that result. Add the format's writer to
+the `instrument_writers` list in `pipeline.py`; `metadata.csv` stays separate.
 
 What to build next is in [docs/roadmap.md](docs/roadmap.md), and experiments for it are
 in [prototypes/](prototypes/README.md).
