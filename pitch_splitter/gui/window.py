@@ -462,6 +462,8 @@ class PitchSplitterGUI:
         settings = self.panel.refresh()
         self.settings = settings or self.settings
         self._describe_run()
+        if settings:
+            self._keep_up()
         if settings and self.shown and self.v_live.get():
             picks = dict(self.picks.get(self.shown, {}))
             ignored = ignored_in(self.sections.get(self.shown, ()))
@@ -575,13 +577,8 @@ class PitchSplitterGUI:
         self.view_box.state(["!disabled" if self.v_live.get() else "disabled"])
         self._describe_choice()
         self._describe_run()
-        if self.track.view != before.view and self.sounds.spot:
-            # Go on from the same moment, unless it isn't heard in this view.
-            start = self.track.find(self.sounds.spot)
-            if start is None:
-                self.sounds.stop()
-            else:
-                self.listen(start)
+        if not self._keep_up() and self.track.view != before.view:
+            self.sounds.stop()
 
     def switch_view(self, view: str) -> None:
         """Show and play the recording in another way: see VIEWS."""
@@ -807,11 +804,18 @@ class PitchSplitterGUI:
             return Settings(**RAW_SETTINGS)
         return self.panel.read()[0] or self.settings  # those before a mistake
 
+    def _keep_up(self) -> bool:
+        """Have what's playing follow the settings and the picture. Returns False if the moment
+        that's playing isn't in the picture any more: then the old sound goes on."""
+        if self.sounds.spot:
+            return self.sounds.go_on(self.track, None, self._sound_settings())
+        take = self.takes.get(self.heard)
+        return bool(take and self.sounds.go_on(self.track, take, self._sound_settings()))
+
     def _compare(self) -> None:
         """Let the user hear the difference that processing makes."""
         if self.sounds.spot:
-            if self.track.lined_up:
-                self.sounds.switch(self._sound_settings())
+            self._keep_up()
         elif self.selected and (self.v_play.get() or self.sounds.busy):
             self._hear(self.takes[self.selected])
 
@@ -1020,7 +1024,7 @@ class PitchSplitterGUI:
         if event.widget is self.root:
             self._stop_looking()
             self.stopping.set()
-            self.sounds.player.close()
+            self.sounds.player.quit()
             self.temp.cleanup()
 
 

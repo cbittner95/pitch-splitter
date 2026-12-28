@@ -85,7 +85,8 @@ are blue, and the others gray. Hollow ones were left out by you. Ignored section
 - **Click a note** to select and hear it. **With processing** plays it the way a
   run would write it, with loudness, compression and pitch correction. Without,
   you hear the recording itself. Switch it to compare: the selected note plays again
-  the other way, and slices that are lined up go on from the same moment.
+  the other way, and slices that are lined up go on from the same moment. Changing a
+  setting while a slice plays does that too. In a long recording, it can take a moment.
 - **Click the waveform** to play from there. With no note selected, **Play** starts
   at the left edge of the picture.
 - **Drag over the waveform** to mark a part of the recording, for example to
@@ -457,7 +458,8 @@ music in one major or minor key.
 | `export.py` | Writing `metadata.csv`, `sampler_map.json` and the `.sfz` instrument |
 | `notes.py` | Names of notes and keys |
 | `sections.py` | Parts of a recording that are ignored |
-| `gui/player.py` | Playback: the mixer that adds up sounds, and the players. |
+| `gui/player.py` | Playing sounds, with sounddevice or a player that the system has |
+| `gui/speaker.py` | The program that `gui/player.py` runs to mix sounds and hand them to the sound card |
 | `gui/window.py` | The window. Its parts, such as the settings and the picture, are in the other files in `gui/`. |
 
 To add **a setting**:

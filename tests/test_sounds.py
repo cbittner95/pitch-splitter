@@ -67,12 +67,12 @@ def test_hearing_notes(live_gui, tmp_path: Path, monkeypatch):
     gui.select(gui.takes[64, 0.6])
     settle(gui)
     assert len(player.played) == count
-    player.broken = "no speakers"
+    player.trouble = "no speakers"
     gui.play_or_stop()  # stops the recording
     gui.play_or_stop()
     pump(gui, until=lambda: "Preparing" not in gui.v_details.get())
     assert gui.v_details.get().endswith("Couldn't play it: no speakers") and not gui.sounds.playing
-    player.broken = ""
+    player.trouble = ""
 
     # When one can't be prepared, that doesn't matter to another that's wanted by then.
 
@@ -198,8 +198,9 @@ def test_changing_the_view_while_it_plays(live_gui):
     gui.listen(0.7)
     pump(gui, until=lambda: gui.sounds.playing)
     gui.switch_view("muted")  # goes on from there
-    pump(gui, until=lambda: gui.sounds.playing)
-    assert len(player.played) == 2 and 0.7 < gui.sounds.playing[0] < 2
+    pump(gui, until=lambda: len(player.played) == 2)
+    assert player.shifts[1] == 30870 - round(gui.sounds.playing[0] * 44100)
+    assert 0.7 < gui.sounds.playing[0] < 2
     assert len(player.played[1]) == round((3 - gui.sounds.playing[0]) * 44100)
     gui.switch_view("up")  # where the same moment can be in several slices, or in none
     assert not gui.sounds.busy
@@ -207,8 +208,9 @@ def test_changing_the_view_while_it_plays(live_gui):
     gui.listen(0.6)
     pump(gui, until=lambda: gui.sounds.playing)
     assert gui.sounds.spot[0] == (64, 0.6)
+    count = len(player.played)
     gui.switch_view("all")
-    pump(gui, until=lambda: gui.sounds.playing)
+    pump(gui, until=lambda: len(player.played) > count)
     assert 0.6 < gui.sounds.playing[0] < 1.2  # where that slice comes from
 
     # A note that's left out by now is no longer in the picture, but its sound goes on.
@@ -311,6 +313,8 @@ def test_comparing_with_and_without_processing(live_gui):
     start = gui.sounds.playing[0]
     assert 0.3 < start < 0.8
     assert len(player.played[4]) == pytest.approx((gui.track.duration - start) * 44100, abs=2)
+    assert player.shifts[4] == 8820 - round(start * 44100)
+    assert gui.sounds._time_now() > start
 
     # The recording itself isn't processed, so there's nothing to switch.
     gui.switch_view("all")
@@ -320,17 +324,84 @@ def test_comparing_with_and_without_processing(live_gui):
     assert len(player.played) == 6 and gui.sounds.playing
 
 
+def test_settings_that_change_while_it_plays(live_gui):
+    """What's playing goes on from the same moment, with the new settings."""
+    gui = live_gui
+    player, settings = gui.sounds.player, gui.panel.vars
+    gui.switch_view("up")
+    gui.listen(0.1)
+    pump(gui, until=lambda: gui.sounds.playing)
+    settings["comp_threshold_db"].set("-50")
+    pump(gui, until=lambda: len(player.played) == 2)
+    start = gui.sounds.playing[0]
+    assert 0.1 <= start and player.shifts[1] == 4410 - round(start * 44100)
+    take = min(gui.track.slices, key=gui.track.start_of)
+    written = np.clip(process_take(take, 44100, gui.panel.settings()), -1, 1)
+    first = round(start * 44100)
+    assert np.allclose(player.played[1][:len(written) - first], written[first:], atol=1e-4)
+    # Those that make no difference to the sound change nothing.
+    settings["zone_mode"].set("root")
+    settings["min_confidence" if "min_confidence" in settings else "onset_threshold"].set("0.31")
+    settle(gui)
+    assert len(player.played) <= 3 and gui.sounds.playing
+
+    # A single note, too
+    gui.sounds.stop()
+    gui.select(gui.takes[60, 0.1])
+    pump(gui, until=lambda: gui.sounds.playing)
+    count, before = len(player.played), gui.sounds._time_now()
+    settings["compress"].set(False)
+    pump(gui, until=lambda: len(player.played) > count)
+    assert player.shifts[-1] == 0 and gui.sounds._time_now() >= before
+
+    # Processing has nothing to do with the recording itself.
+    gui.sounds.stop()
+    gui.switch_view("all")
+    gui.listen(0.0)
+    pump(gui, until=lambda: gui.sounds.playing)
+    count = len(player.played)
+    settings["compress"].set(True)
+    settle(gui)
+    assert len(player.played) == count and gui.sounds.playing
+
+    # With all but the slices muted, more slices can be heard as soon as there are more.
+    gui.switch_view("muted")
+    pump(gui, until=lambda: len(player.played) == count + 1)
+    settings["takes_per_pitch"].set("0")
+    pump(gui, until=lambda: len(player.played) == count + 2)
+    assert np.count_nonzero(player.played[-1]) > np.count_nonzero(player.played[-2])
+
+
+def test_change_that_is_ready_too_late(live_gui, monkeypatch):
+    gui, go_on = live_gui, threading.Event()
+    gui.select(gui.takes[60, 0.1])
+    pump(gui, until=lambda: gui.sounds.playing)
+    monkeypatch.setattr(processing, "process_take", lambda take, *_: go_on.wait(20) and take.audio)
+    gui.panel.vars["compress"].set(False)
+    pump(gui, until=lambda: not gui.sounds.playing)
+    assert not gui.sounds.busy and gui.play_btn["text"] == "Play"
+    go_on.set()
+    settle(gui)
+    assert len(gui.sounds.player.played) == 1
+
+
 def test_when_the_better_player_fails(live_gui):
     gui = live_gui
     spare = gui.sounds.spare
-    spare.available, gui.sounds.player = True, type(spare)()
-    better = gui.sounds.player
-    better.broken = "Error querying device -1"
+    better = gui.sounds.player = type(spare)()
+    spare.available = True
     gui.select(gui.takes[60, 0.1])
     pump(gui, until=lambda: gui.sounds.playing)
-    assert len(spare.played) == 1 and gui.sounds.player is spare
-    settle(gui)
-    assert "as sounddevice failed: Error querying device -1" in gui.log_box.get("1.0", "end")
+    better.broken, better.fault = True, lambda: "Error querying device -1"
+    pump(gui, until=lambda: spare.played)  # the same sound again
+    assert np.array_equal(spare.played[0], better.played[0]) and gui.sounds.player is spare
+    pump(gui, until=lambda: "as sounddevice failed: Error querying device -1" in
+         gui.log_box.get("1.0", "end"))
+
+    # That can show before anything has been played.
+    gui.sounds.stop()
+    gui.sounds.player = better
+    pump(gui, until=lambda: gui.sounds.player is spare)
 
 
 def test_letting_go_of_the_sound_card(live_gui, monkeypatch):
