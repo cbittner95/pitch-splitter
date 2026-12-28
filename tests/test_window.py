@@ -210,7 +210,7 @@ def test_window_cleans_up_after_itself(live_gui):
     gui.select(gui.takes[60, 0.1])
     pump(gui, until=lambda: gui.sounds.playing)
     stopped = []
-    gui.sounds.player.close = lambda: stopped.append(1)
+    gui.sounds.player.quit = lambda: stopped.append(1)
     gui._clean_up(types.SimpleNamespace(widget=gui.root))
     assert stopped and not folder.exists()
 

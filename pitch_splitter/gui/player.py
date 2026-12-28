@@ -1,174 +1,120 @@
-"""Getting sounds to the speakers: with sounddevice, or else a player that the system has."""
+"""Playing sounds: with sounddevice, or else with a player that the system has.
 
-import contextlib
+A sound is an array (frames, channels). `since` is the moment, by time.monotonic(), when the
+first frame of the latest one was heard, or would have been if it was swapped in later."""
+
+import importlib.util
+import json
 import os
 import shutil
 import subprocess
+import sys
+import threading
 import time
 from pathlib import Path
 
 import numpy as np
 import soundfile as sf
 
-FADE_S = 0.005    # how long a sound takes to stop, so that it doesn't click
-LATENCY_S = 0.03  # how far ahead sound is made: less is quicker, but has gaps sooner
-PATIENCE_S = 1.0  # how long the sound card may be quiet before it counts as gone
-
-
-class Voice:
-    """One sound that is playing."""
-
-    def __init__(self, sound: np.ndarray, fade_in: int = 0):
-        self.sound, self.place = sound, 0
-        self.fade_in = fade_in           # how many frames it takes to get to full level
-        self.fade_out: int | None = None  # how many it takes to end from now on, if it should
-        self.faded = 0                   # how many of those are over
-
-    @property
-    def done(self) -> bool:
-        return self.place >= len(self.sound) or (
-            self.fade_out is not None and self.faded >= self.fade_out)
-
-    def next(self, frames: int) -> np.ndarray:
-        part = self.sound[self.place:self.place + frames]
-        if self.place < self.fade_in:
-            ramp = np.arange(self.place, self.place + len(part)) / self.fade_in
-            part = part * np.minimum(1, ramp, dtype=np.float32)[:, np.newaxis]
-        fade_out = self.fade_out  # which the window may set at any time
-        if fade_out is not None:
-            ramp = 1 - np.arange(self.faded, self.faded + len(part)) / max(1, fade_out)
-            part = part * np.maximum(0, ramp, dtype=np.float32)[:, np.newaxis]
-            self.faded += len(part)
-        self.place += len(part)
-        return part
-
-
-class Mixer:
-    """Adds up any number of sounds, piece by piece.
-
-    The window starts and ends sounds while the sound card's own thread asks for the next
-    piece. So only the window changes the list of voices, and always for a new one."""
-
-    def __init__(self):
-        self.voices: tuple[Voice, ...] = ()
-
-    @property
-    def busy(self) -> bool:
-        return any(not voice.done for voice in self.voices)
-
-    def start(self, sound: np.ndarray, fade_in: int = 0) -> Voice:
-        """Play a sound (frames, channels), along with those that are playing already."""
-        voice = Voice(sound, fade_in)
-        self.voices = (*(each for each in self.voices if not each.done), voice)
-        return voice
-
-    def end(self, voice: Voice, frames: int) -> None:
-        """Fade a sound out."""
-        if voice.fade_out is None:
-            voice.fade_out = frames
-
-    def fill(self, piece: np.ndarray) -> None:
-        """Write what comes next to a piece (frames, channels) of the output."""
-        piece.fill(0)
-        for voice in self.voices:
-            if not voice.done:
-                part = voice.next(len(piece))
-                if piece.shape[1] == 1:
-                    part = part.mean(axis=1, keepdims=True)
-                piece[:len(part)] += part  # mono goes to both sides
-        np.clip(piece, -1, 1, out=piece)
+from . import speaker
 
 
 class LivePlayer:
-    """Plays through sounddevice, which starts and stops at once.
+    """Plays through sounddevice, in a program of its own: see speaker.py. Sounds start and
+    stop at once, and can change while they play.
 
-    Making one raises a RuntimeError if sounddevice, or the PortAudio library that it uses,
-    isn't there or doesn't work."""
+    Making one raises a RuntimeError if sounddevice isn't installed. If it doesn't work, a
+    `fault` tells so later, and the player is `broken`."""
+    COMMAND = (sys.executable, speaker.__file__)
+    gapless = True
 
-    def __init__(self):
-        try:
-            import sounddevice
-        except Exception as exc:  # its own kind of error, if the system's sound isn't running
-            raise RuntimeError(exc.args[0] if exc.args else repr(exc)) from exc
-        self.device = sounddevice
-        self.mixer, self.stream, self.sr = Mixer(), None, 0
-        self.asked = 0.0  # when the sound card last asked for a piece
+    def __init__(self, folder: Path):
+        if importlib.util.find_spec("sounddevice") is None:
+            raise RuntimeError("it isn't installed")
+        self.folder = folder  # for sounds on their way
+        self.number, self.since, self.latency = 0, 0.0, 0.0
+        self.busy = self.broken = self.leaving = False
+        self.trouble = ""
+        self.process = subprocess.Popen(
+            self.COMMAND, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, text=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        threading.Thread(target=self._listen, daemon=True).start()
 
-    @property
-    def delay(self) -> float:
-        """How many seconds after it's made a sound is heard."""
-        return self.stream.latency if self.stream else 0.0
+    def play(self, sound: np.ndarray, sr: int, soft: bool = False,
+             frames: int | None = None) -> None:
+        """Play a sound instead of what is playing. If it's `soft`, it fades in, for sounds
+        that start in the middle of something. If this is only the beginning of it, `frames`
+        says how long it will be: swap in the rest before that is heard."""
+        self.since = time.monotonic() + self.latency  # until it's known better
+        self._send_sound("play", sound, frames, sr, soft)
 
-    def play(self, sound: np.ndarray, sr: int, soft: bool = False) -> None:
-        """Play a sound instead of those that are playing. If it's `soft`, it fades in, for
-        sounds that start in the middle of something."""
-        if self.stream and (self.sr != sr or not self._alive):
-            self.close()
-        fade = round(FADE_S * sr)
-        for voice in self.mixer.voices:
-            self.mixer.end(voice, fade)
-        self.mixer.start(sound, fade if soft else 0)
-        if not self.stream:
-            self.sr = sr
-            try:
-                self._open()
-            except self.device.PortAudioError as exc:
-                self.close()
-                raise RuntimeError(exc.args[0]) from exc
-
-    def _open(self) -> None:
-        # PortAudio only looks for devices when it starts, so it would miss new headphones.
-        with contextlib.suppress(self.device.PortAudioError):  # if it didn't start last time
-            self.device._terminate()
-        self.device._initialize()
-        channels = self.device.query_devices(kind="output")["max_output_channels"]
-        self.stream = self.device.OutputStream(
-            self.sr, channels=min(2, channels), dtype="float32", latency=LATENCY_S,
-            callback=self._fill)
-        self.asked = time.monotonic()
-        self.stream.start()
-
-    def _fill(self, piece: np.ndarray, *_about) -> None:
-        self.asked = time.monotonic()
-        self.mixer.fill(piece)
-
-    @property
-    def _alive(self) -> bool:
-        """Whether the sound card still takes sound. When headphones are disconnected, it may
-        just never ask again."""
-        return bool(self.stream and self.stream.active
-                    and time.monotonic() - self.asked < PATIENCE_S)
+    def swap(self, sound: np.ndarray, sr: int, shift: int, frames: int | None = None) -> None:
+        """Go over to another version of what's playing, without a gap. Frame n + `shift` of it
+        comes where frame n of the old one would have."""
+        self.since -= shift / sr
+        self._send_sound("swap", sound, frames, shift)
 
     def stop(self) -> None:
-        for voice in self.mixer.voices:
-            self.mixer.end(voice, round(FADE_S * self.sr))
+        self.busy = False
+        self._send("stop")
 
     def close(self) -> None:
         """Let go of the sound card. The next sound takes a moment longer to start."""
-        stream, self.stream, self.mixer = self.stream, None, Mixer()
-        if stream:
-            stream.close()
+        self.busy = False
+        self._send("close")
 
-    @property
-    def busy(self) -> bool:
-        return self.mixer.busy and self._alive
+    def quit(self) -> None:
+        self.busy, self.leaving = False, True
+        try:
+            self.process.stdin.close()
+            self.process.wait(2)
+        except (OSError, subprocess.TimeoutExpired):
+            self.process.kill()
+            self.process.wait()
 
     def fault(self) -> str:
-        """What went wrong, if it stopped by itself."""
-        if self.mixer.busy and self.stream and not self._alive:
-            self.close()
-            return "the sound output is gone. Try again to use another one."
-        return ""
+        """What went wrong since the last time, if anything."""
+        trouble, self.trouble = self.trouble, ""
+        return trouble
+
+    def _send_sound(self, command: str, sound: np.ndarray, frames: int | None,
+                    *details) -> None:
+        file = self.folder / f"sound {self.number + 1}.npy"
+        np.save(file, sound)
+        self.number += 1
+        self.busy = True
+        self._send(command, self.number, str(file), frames or len(sound), *details)
+
+    def _send(self, *command) -> None:
+        try:
+            self.process.stdin.write(json.dumps(command) + "\n")
+            self.process.stdin.flush()
+        except (OSError, ValueError):  # it's gone, which _listen() notices too
+            self.busy = False
+
+    def _listen(self) -> None:
+        """Take in what the other program tells (on a thread of its own)."""
+        for line in self.process.stdout:
+            told = json.loads(line)
+            if "fault" in told:
+                self.trouble, self.broken, self.busy = told["fault"], told["broken"], False
+            elif told.get("begun") == self.number:
+                self.since, self.latency = told["at"], told["latency"]
+            elif told.get("ended") == self.number:
+                self.busy = False
+        if not self.leaving and not self.broken:
+            self.trouble, self.broken, self.busy = "it stopped working", True, False
 
 
 class SystemPlayer:
     """Plays one sound at a time, by starting a player that the system already has."""
     COMMANDS = (("afplay",), ("pw-play",), ("paplay",), ("aplay", "-q"),
                 ("ffplay", "-nodisp", "-autoexit", "-loglevel", "error"), ("play", "-q"))
-    delay = 0.0  # is unknown
+    broken = gapless = False
 
     def __init__(self, folder: Path):
-        self.file = folder / "sound.wav"
+        self.file, self.since = folder / "sound.wav", 0.0
         found = ([shutil.which(name), *options] for name, *options in self.COMMANDS)
         self.command = next((command for command in found if command[0]), None)
         self.process: subprocess.Popen | None = None
@@ -180,12 +126,14 @@ class SystemPlayer:
     def available(self) -> bool:
         return os.name == "nt" or self.command is not None
 
-    def play(self, sound: np.ndarray, sr: int, soft: bool = False) -> None:
+    def play(self, sound: np.ndarray, sr: int, soft: bool = False,
+             frames: int | None = None) -> None:
         self.stop()
         if not self.available:
             raise RuntimeError("found no audio player. Install sounddevice with pip, or ffmpeg, "
                                "which comes with ffplay.")
         sf.write(str(self.file), sound, sr, subtype="PCM_16")
+        self.since = time.monotonic()  # or a bit later, but it doesn't say
         if os.name == "nt":
             import winsound
             winsound.PlaySound(str(self.file), winsound.SND_FILENAME | winsound.SND_ASYNC)
@@ -193,6 +141,12 @@ class SystemPlayer:
             self.process = subprocess.Popen(
                 [*self.command, str(self.file)], stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+
+    def swap(self, sound: np.ndarray, sr: int, shift: int, frames: int | None = None) -> None:
+        """Go over to another version of what's playing, with a short gap: see LivePlayer."""
+        first = max(0, round((time.monotonic() - self.since) * sr) + shift)
+        self.play(sound[first:], sr)
+        self.since -= first / sr
 
     def stop(self) -> None:
         if os.name == "nt":
@@ -203,7 +157,7 @@ class SystemPlayer:
             self.process.communicate()
             self.process = None
 
-    close = stop
+    close = quit = stop
 
     @property
     def busy(self) -> bool:

@@ -5,6 +5,7 @@ import importlib.util
 import os
 import shutil
 import sys
+import time
 import types
 from pathlib import Path
 
@@ -14,6 +15,7 @@ import soundfile as sf
 
 from helpers import hz, plucks, pump, settle
 from pitch_splitter import detection
+from pitch_splitter.gui import sounds
 from pitch_splitter.gui.window import PitchSplitterGUI
 
 
@@ -79,6 +81,7 @@ def make_gui(monkeypatch):
                             lambda name: None if name in missing else object())
         monkeypatch.setattr(shutil, "which",
                             lambda name: None if name in missing else f"/bin/{name}")
+        monkeypatch.setattr(sounds, "LivePlayer", lambda _folder: FakePlayer())
         gui = PitchSplitterGUI(root, prefill)
         gui.errors = []
         monkeypatch.setattr(gui.filedialog, "askopenfilenames", lambda **_kw: ())
@@ -100,20 +103,28 @@ def make_gui(monkeypatch):
 
 class FakePlayer:
     """Instead of the speakers: remembers what was played."""
-    sounding, broken, delay = False, "", 0.0
+    sounding, broken, gapless, trouble, since = False, False, False, "", 0.0
 
     def __init__(self):
         self.played: list[np.ndarray] = []
+        self.shifts: list[int | None] = []  # how each took the place of the one before
 
-    def play(self, sound, _sr, _soft=False):
-        if self.broken:
-            raise RuntimeError(self.broken)
+    def play(self, sound, _sr, soft=False, frames=None):
+        if self.trouble:
+            raise RuntimeError(self.trouble)
+        self.since = time.monotonic()
         self.played.append(sound)
+        self.shifts.append(None)
+
+    def swap(self, sound, sr, shift, frames=None):
+        self.since -= shift / sr
+        self.played.append(sound)
+        self.shifts.append(shift)
 
     def stop(self):
         self.sounding = False
 
-    close = stop
+    close = quit = stop
 
     @property
     def busy(self):
