@@ -372,6 +372,43 @@ def test_settings_that_change_while_it_plays(live_gui):
     assert np.count_nonzero(player.played[-1]) > np.count_nonzero(player.played[-2])
 
 
+def test_playing_before_everything_is_ready(live_gui, monkeypatch):
+    gui, player, allowed = live_gui, live_gui.sounds.player, threading.Semaphore(1)
+    gui.panel.vars["takes_per_pitch"].set("0")
+    settle(gui)
+    gui.sounds.AHEAD_S, player.gapless = 0.1, True
+    seen = []
+
+    def slowly(take, _sr, settings, _log):
+        assert allowed.acquire(timeout=20)
+        seen.append(settings.comp_threshold_db)
+        return take.audio * 0 + settings.comp_threshold_db / -100
+
+    monkeypatch.setattr(processing, "process_take", slowly)
+    slider = gui.panel.vars["comp_threshold_db"]
+    slider.set("-10")
+    gui.switch_view("up")
+    gui.listen(0.0)
+    pump(gui, until=lambda: gui.sounds.playing)  # with one of three slices
+    assert len(player.played) == 1 and np.allclose(player.played[0][:1000], 0.1)
+    assert len(player.played[0]) < gui.track.frames / 2
+
+    # Changes go on with the first slices too. One that's on its way isn't given up for the
+    # next, or a slider would have no effect until it's let go.
+    for value in ("-20", "-30", "-40"):
+        slider.set(value)
+        pump(gui, until=lambda value=value: gui.settings.comp_threshold_db == float(value))
+    allowed.release(2)
+    pump(gui, until=lambda: len(player.played) == 2)
+    assert np.allclose(player.played[1][:1000], 0.2)
+    allowed.release(10)
+    pump(gui, until=lambda: len(player.played[-1]) > gui.track.frames * 0.6)
+    settle(gui)
+    assert np.allclose(player.played[-1][:1000], 0.4) and -30 not in seen
+    assert np.allclose(player.played[-1][-1000:], 0.4)
+    assert player.shifts[-1] == 0  # the rest just takes its place
+
+
 def test_change_that_is_ready_too_late(live_gui, monkeypatch):
     gui, go_on = live_gui, threading.Event()
     gui.select(gui.takes[60, 0.1])

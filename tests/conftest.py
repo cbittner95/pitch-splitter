@@ -103,20 +103,20 @@ def make_gui(monkeypatch):
 
 class FakePlayer:
     """Instead of the speakers: remembers what was played."""
-    sounding, broken, trouble, since = False, False, "", 0.0
+    sounding, broken, gapless, trouble, since = False, False, False, "", 0.0
 
     def __init__(self):
         self.played: list[np.ndarray] = []
         self.shifts: list[int | None] = []  # how each took the place of the one before
 
-    def play(self, sound, _sr, soft=False):
+    def play(self, sound, _sr, soft=False, frames=None):
         if self.trouble:
             raise RuntimeError(self.trouble)
         self.since = time.monotonic()
         self.played.append(sound)
         self.shifts.append(None)
 
-    def swap(self, sound, sr, shift):
+    def swap(self, sound, sr, shift, frames=None):
         self.since -= shift / sr
         self.played.append(sound)
         self.shifts.append(shift)

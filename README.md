@@ -86,7 +86,7 @@ are blue, and the others gray. Hollow ones were left out by you. Ignored section
   run would write it, with loudness, compression and pitch correction. Without,
   you hear the recording itself. Switch it to compare: the selected note plays again
   the other way, and slices that are lined up go on from the same moment. Changing a
-  setting while a slice plays does that too. In a long recording, it can take a moment.
+  setting while a slice plays does that too.
 - **Click the waveform** to play from there. With no note selected, **Play** starts
   at the left edge of the picture.
 - **Drag over the waveform** to mark a part of the recording, for example to

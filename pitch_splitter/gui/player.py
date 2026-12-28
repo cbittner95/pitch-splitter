@@ -26,6 +26,7 @@ class LivePlayer:
     Making one raises a RuntimeError if sounddevice isn't installed. If it doesn't work, a
     `fault` tells so later, and the player is `broken`."""
     COMMAND = (sys.executable, speaker.__file__)
+    gapless = True
 
     def __init__(self, folder: Path):
         if importlib.util.find_spec("sounddevice") is None:
@@ -40,17 +41,19 @@ class LivePlayer:
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         threading.Thread(target=self._listen, daemon=True).start()
 
-    def play(self, sound: np.ndarray, sr: int, soft: bool = False) -> None:
+    def play(self, sound: np.ndarray, sr: int, soft: bool = False,
+             frames: int | None = None) -> None:
         """Play a sound instead of what is playing. If it's `soft`, it fades in, for sounds
-        that start in the middle of something."""
+        that start in the middle of something. If this is only the beginning of it, `frames`
+        says how long it will be: swap in the rest before that is heard."""
         self.since = time.monotonic() + self.latency  # until it's known better
-        self._send_sound("play", sound, sr, soft)
+        self._send_sound("play", sound, frames, sr, soft)
 
-    def swap(self, sound: np.ndarray, sr: int, shift: int) -> None:
+    def swap(self, sound: np.ndarray, sr: int, shift: int, frames: int | None = None) -> None:
         """Go over to another version of what's playing, without a gap. Frame n + `shift` of it
         comes where frame n of the old one would have."""
         self.since -= shift / sr
-        self._send_sound("swap", sound, shift)
+        self._send_sound("swap", sound, frames, shift)
 
     def stop(self) -> None:
         self.busy = False
@@ -75,12 +78,13 @@ class LivePlayer:
         trouble, self.trouble = self.trouble, ""
         return trouble
 
-    def _send_sound(self, command: str, sound: np.ndarray, *details) -> None:
+    def _send_sound(self, command: str, sound: np.ndarray, frames: int | None,
+                    *details) -> None:
         file = self.folder / f"sound {self.number + 1}.npy"
         np.save(file, sound)
         self.number += 1
         self.busy = True
-        self._send(command, self.number, str(file), *details)
+        self._send(command, self.number, str(file), frames or len(sound), *details)
 
     def _send(self, *command) -> None:
         try:
@@ -107,7 +111,7 @@ class SystemPlayer:
     """Plays one sound at a time, by starting a player that the system already has."""
     COMMANDS = (("afplay",), ("pw-play",), ("paplay",), ("aplay", "-q"),
                 ("ffplay", "-nodisp", "-autoexit", "-loglevel", "error"), ("play", "-q"))
-    broken = False
+    broken = gapless = False
 
     def __init__(self, folder: Path):
         self.file, self.since = folder / "sound.wav", 0.0
@@ -122,7 +126,8 @@ class SystemPlayer:
     def available(self) -> bool:
         return os.name == "nt" or self.command is not None
 
-    def play(self, sound: np.ndarray, sr: int, soft: bool = False) -> None:
+    def play(self, sound: np.ndarray, sr: int, soft: bool = False,
+             frames: int | None = None) -> None:
         self.stop()
         if not self.available:
             raise RuntimeError("found no audio player. Install sounddevice with pip, or ffmpeg, "
@@ -137,7 +142,7 @@ class SystemPlayer:
                 [*self.command, str(self.file)], stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
 
-    def swap(self, sound: np.ndarray, sr: int, shift: int) -> None:
+    def swap(self, sound: np.ndarray, sr: int, shift: int, frames: int | None = None) -> None:
         """Go over to another version of what's playing, with a short gap: see LivePlayer."""
         first = max(0, round((time.monotonic() - self.since) * sr) + shift)
         self.play(sound[first:], sr)

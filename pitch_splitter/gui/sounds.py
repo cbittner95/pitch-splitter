@@ -25,6 +25,7 @@ class Sounds:
 
     LIMIT_S = 300  # how much of a track to play at most
     KEEP = 30      # how many prepared takes to keep at least
+    AHEAD_S = 3    # how much of slices that are lined up to prepare before they start
     REST_S = 10    # how long to keep the sound card after a sound, so that the next starts at once
 
     def __init__(self, threads: Threads, folder: Path, log, changed):
@@ -42,6 +43,7 @@ class Sounds:
         self.playing: tuple[float, float] | None = None         # from when to when
         self.going_on = False                                   # whether what's wanted should
                                                                 # take the place of that
+        self.waiting: tuple | None = None                       # what to go on with after that
         self.note = ""
 
     @property
@@ -65,6 +67,7 @@ class Sounds:
         from `start` to `end`, as soon as it's ready."""
         self.stop()
         self.wanted, self.going_on = (track, take, start, settings, end), False
+        self.waiting = None
         self._say("Preparing the sound…")
         self._go_on()
 
@@ -81,10 +84,17 @@ class Sounds:
             if track.lined_up:
                 end = math.inf
         new = track, take, start, settings, end
-        if self._content(*new) != self._content(*(self.wanted or self.latest)):
+        if self.going_on and self.wanted:  # That comes first, or else nothing would change
+            self.waiting = track, take, settings  # for as long as a slider moves.
+        elif self._content(*new) != self._content(*(self.wanted or self.latest)):
             self.wanted, self.going_on = new, bool(self.playing)
             self._go_on()
         return True
+
+    def _go_on_waiting(self) -> None:
+        if self.waiting:
+            waiting, self.waiting = self.waiting, None
+            self.go_on(*waiting)
 
     def rest(self) -> None:
         """Let go of the sound card if it isn't in use."""
@@ -101,7 +111,7 @@ class Sounds:
         self.player.stop()
         if self.wanted:
             self.note = ""
-        self.playing = self.wanted = None
+        self.playing = self.wanted = self.waiting = None
         self.changed()
 
     def follow(self) -> Spot | None:
@@ -115,7 +125,7 @@ class Sounds:
             self.play(*self.latest)
             return None
         if self.going_on:  # but this isn't ready yet: it's too late for it
-            self.wanted = None
+            self.wanted = self.waiting = None
         if fault:
             self.note = f"Couldn't play it: {fault}"
         self.changed()
@@ -171,6 +181,7 @@ class Sounds:
         keys = [self._key(track, each, settings) for each in takes]
         if take and keys[0] in self.ready:
             self._begin(*self.ready[keys[0]])
+            self._go_on_waiting()
         elif "sound" not in self.threads.busy:
             for key in keys:  # these are the last to go
                 if key in self.ready:
@@ -200,7 +211,7 @@ class Sounds:
         except Exception as exc:
             self.threads.tell(self._failed, wanted, str(exc))
         else:
-            self.threads.tell(self._prepared, wanted, sound, info)
+            self.threads.tell(self._prepared, wanted, sound, info, len(sound))
 
     def _prepare_take(self, track: Track, take: Take, settings: Settings,
                       ready: dict) -> tuple[np.ndarray, dict]:
@@ -215,13 +226,19 @@ class Sounds:
         return ready[key]
 
     def _line_up(self, wanted: tuple, first: int, last: int, ready: dict) -> np.ndarray:
-        """These frames of a track that's lined up, with every slice as a run would write it."""
+        """These frames of a track that's lined up, with every slice as a run would write it.
+        The beginning can play while the rest is being prepared."""
         track, _take, _start, settings, _end = wanted
         parts = track.parts(first, last)
         sound = np.zeros((last - first, 1), np.float32)
+        enough = self.AHEAD_S * track.sr if self.player.gapless else math.inf
         for number, (take, there, here) in enumerate(parts, 1):
-            if wanted is not self.wanted:  # by now
+            if wanted is not self.wanted and not self._is_playing(wanted):  # by now
                 raise Cancelled
+            if there.start >= enough:
+                self.threads.tell(self._prepared, wanted, self._playable(sound[:there.start]), {},
+                                  len(sound))
+                enough = 2 * there.start
             if self._key(track, take, settings) not in ready:
                 self.threads.tell(self._on_part, wanted, f"{number} of {len(parts)}")
             part, _info = self._prepare_take(track, take, settings, ready)
@@ -256,12 +273,20 @@ class Sounds:
         if wanted is self.wanted:
             self.wanted = None
             self._say(f"Couldn't prepare the sound: {reason}")
+            self._go_on_waiting()
 
-    def _prepared(self, wanted: tuple, sound: np.ndarray, info: dict) -> None:
+    def _is_playing(self, wanted: tuple) -> bool:
+        return bool(self.playing) and not self.wanted and wanted is self.latest
+
+    def _prepared(self, wanted: tuple, sound: np.ndarray, info: dict, frames: int) -> None:
+        """A sound is ready, or at least its beginning. All of it will have so many `frames`."""
         if wanted is self.wanted:
-            self._begin(sound, info)
+            self._begin(sound, info, frames)
+            self._go_on_waiting()
+        elif self._is_playing(wanted):  # there's more of it now
+            self.player.swap(sound, wanted[0].sr, 0, frames)
 
-    def _begin(self, sound: np.ndarray, info: dict) -> None:
+    def _begin(self, sound: np.ndarray, info: dict, frames: int | None = None) -> None:
         track, take, start, _settings, end = self.wanted
         if take:
             start, end = take.start_frame / track.sr, take.end_frame / track.sr
@@ -274,9 +299,9 @@ class Sounds:
         self.latest, self.wanted, self.playing = self.wanted, None, None
         try:
             if shift is None:
-                self.player.play(sound, track.sr, soft=not take)
+                self.player.play(sound, track.sr, not take, frames)
             else:
-                self.player.swap(sound, track.sr, shift)
+                self.player.swap(sound, track.sr, shift, frames)
         except (OSError, RuntimeError) as exc:
             self._say(f"Couldn't play it: {exc}")
             return

@@ -4,8 +4,8 @@ It's a program of its own because Python does one thing at a time: in the window
 the sound would break off whenever the window is busy for a moment. It starts quickly, as it
 uses nothing else of this package.
 
-Commands come in as lines of JSON, such as ["play", 1, "sound.npy", 44100, false], which calls
-that method of Speaker. What there is to tell goes out as lines of JSON too."""
+Commands come in as lines of JSON, such as ["stop"], which calls that method of Speaker. What
+there is to tell goes out as lines of JSON too."""
 
 import contextlib
 import json
@@ -114,10 +114,11 @@ class Speaker:
         self.number, self.begun = 0, False
         self.asked = 0.0                       # when the sound card last asked for a piece
 
-    def play(self, number: int, file: str, sr: int, soft: bool) -> None:
+    def play(self, number: int, file: str, frames: int, sr: int, soft: bool) -> None:
         """Play a sound instead of what is playing. If it's `soft`, it fades in, for sounds that
-        start in the middle of something."""
-        sound = self._load(file)
+        start in the middle of something. If it will be longer than the file, `frames` says how
+        long."""
+        sound = self._load(file, frames)
         if self.stream and (self.sr != sr or not self._alive):
             self.close()
         self.sr = sr
@@ -131,9 +132,9 @@ class Speaker:
                 self.close()
                 self.tell(fault=str(exc.args[0]), broken=True)
 
-    def swap(self, number: int, file: str, shift: int) -> None:
+    def swap(self, number: int, file: str, frames: int, shift: int) -> None:
         """Go over to another version of what's playing: see Mixer."""
-        sound = self._load(file)
+        sound = self._load(file, frames)
         self.number = number
         if self.voice:
             self.voice, self.begun = self.mixer.swap(
@@ -167,10 +168,14 @@ class Speaker:
                       broken=False)
 
     @staticmethod
-    def _load(file: str) -> np.ndarray:
+    def _load(file: str, frames: int) -> np.ndarray:
         sound = np.load(file)
         Path(file).unlink()
-        return sound
+        if len(sound) == frames:
+            return sound
+        whole = np.zeros((frames, sound.shape[1]), np.float32)
+        whole[:len(sound)] = sound
+        return whole
 
     def _open(self) -> None:
         # PortAudio only looks for devices when it starts, so it would miss new headphones.

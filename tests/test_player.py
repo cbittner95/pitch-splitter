@@ -129,7 +129,7 @@ def test_speaker(sounddevice, monkeypatch, tmp_path: Path):
 
     speaker.stop()  # there's nothing to stop yet
     speaker.check()
-    speaker.play(1, saved(0.5), sr, False)
+    speaker.play(1, saved(0.5), sr, sr, False)
     assert not list(tmp_path.iterdir())  # the file isn't needed any more
     stream, = sounddevice.streams
     assert (stream.samplerate, stream.channels) == (sr, 2)
@@ -140,26 +140,28 @@ def test_speaker(sounddevice, monkeypatch, tmp_path: Path):
     assert told[0]["begun"] == 1 and told[0]["at"] == pytest.approx(time.monotonic() + 0.02, abs=1)
 
     # The next one takes its place at once, without opening anything.
-    speaker.play(2, saved(-0.25), sr, True)
+    speaker.play(2, saved(-0.25), sr, sr, True)
     change = stream.ask(fade + 100)
     assert np.all(change[fade:] == -0.25) and change[0, 0] == 0.5
     assert np.abs(np.diff(change[:, 0])).max() < 1.01 * 0.75 / fade
     told.clear()
-    speaker.swap(3, saved(0.25, 2000), 1000)
+    speaker.swap(3, saved(0.25, 1500), 3000, 1000)  # with 1500 more to come
     stream.ask(500)
     speaker.check()
     assert [list(what)[0] for what in told] == ["begun"] and told[0]["begun"] == 3
     stream.ask(500)
     speaker.check()
+    assert not stream.ask(3000 - 1000 - fade - 100 - 1000).any() and len(told) == 1
+    speaker.check()
     assert told[1:] == [{"ended": 3}]
-    speaker.swap(4, saved(0.25), 0)  # too late
+    speaker.swap(4, saved(0.25), sr, 0)  # too late
     assert told[2:] == [{"ended": 4}]
-    speaker.play(5, saved(0.5), sr, False)
+    speaker.play(5, saved(0.5), sr, sr, False)
     speaker.stop()
     assert not stream.ask(fade + 100)[fade:].any() and len(sounddevice.streams) == 1
 
     # Another sample rate needs another stream. So does a stream that broke off.
-    speaker.play(6, saved(0.5), 48000, False)
+    speaker.play(6, saved(0.5), sr, 48000, False)
     assert stream.closed and sounddevice.streams[-1].samplerate == 48000
     assert len(sounddevice.looked) == 2  # for new headphones, for example
     told.clear()
@@ -167,18 +169,18 @@ def test_speaker(sounddevice, monkeypatch, tmp_path: Path):
     speaker.check()
     speaker.check()
     assert len(told) == 1 and told[0]["fault"].startswith("the sound output is gone")
-    speaker.play(7, saved(0.5), 48000, False)
+    speaker.play(7, saved(0.5), sr, 48000, False)
     monkeypatch.setattr("pitch_splitter.gui.speaker.PATIENCE_S", 0.05)
     time.sleep(0.1)  # or one that never asks for more
     speaker.check()
     assert len(told) == 2 and not told[1]["broken"] and len(sounddevice.streams) == 3
-    speaker.play(8, saved(0.5), 48000, False)
+    speaker.play(8, saved(0.5), sr, 48000, False)
     assert len(sounddevice.streams) == 4
     speaker.close()
     assert sounddevice.streams[-1].closed
 
     sounddevice.broken = "Invalid sample rate"
-    speaker.play(9, saved(0.5), 48000, False)
+    speaker.play(9, saved(0.5), sr, 48000, False)
     speaker.check()
     assert told[2:] == [{"fault": "Invalid sample rate", "broken": True}]
 
@@ -187,7 +189,7 @@ def test_speaker(sounddevice, monkeypatch, tmp_path: Path):
         raise sounddevice.PortAudioError("PortAudio not initialized", -10000)
 
     sounddevice.broken, sounddevice._terminate = "", not_started
-    speaker.play(10, saved(0.5), 48000, False)
+    speaker.play(10, saved(0.5), sr, 48000, False)
     assert len(sounddevice.streams) == 5
 
 
