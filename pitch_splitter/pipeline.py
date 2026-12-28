@@ -25,6 +25,7 @@ from .audio import load_audio, peak_of, quietest_level, rms_of, to_db
 from .config import OUTPUT_SUBTYPE
 from .export import (
     MAX_GROUP_TAKES,
+    describe_instrument,
     unique_output_dir,
     write_metadata_csv,
     write_sampler_map,
@@ -470,11 +471,18 @@ def process(input_path: Path, parent_dir: Path, settings: Settings | None = None
 
         if csv_path:
             write_metadata_csv(csv_path, slices)
-        if sfz_path:
-            write_sfz(sfz_path, takes, s.zone_mode, s.export_mode, s.ampeg_release_s)
-        if map_path:
-            write_sampler_map(map_path, takes, sr, s.zone_mode, input_path.name,
-                              s.export_mode, s.ampeg_release_s, s.note_naming)
+        if sfz_path or map_path:
+            instrument = describe_instrument(takes, s.zone_mode, s.export_mode)
+        instrument_writers = [
+            (sfz_path, lambda path: write_sfz(
+                path, takes, s.zone_mode, s.export_mode, s.ampeg_release_s, instrument)),
+            (map_path, lambda path: write_sampler_map(
+                path, takes, sr, s.zone_mode, input_path.name, s.export_mode,
+                s.ampeg_release_s, s.note_naming, instrument)),
+        ]
+        for path, writer in instrument_writers:
+            if path:
+                writer(path)
     except BaseException:  # including Ctrl-C
         # Don't leave a partial folder that looks like a finished one. Remove only
         # what this run wrote; rmdir keeps the folder if anything else is in it.

@@ -3,6 +3,7 @@ metadata.csv."""
 
 import csv
 import json
+from dataclasses import dataclass
 from pathlib import Path
 
 from .config import AMPEG_RELEASE_S, EXPORT_MODE, NOTE_NAMING, ZONE_EDGE_SEMITONES
@@ -71,34 +72,92 @@ def group_by_pitch(takes: list[Take], export_mode: str) -> dict[int, list[Take]]
     return by_pitch
 
 
+@dataclass(frozen=True)
+class InstrumentLayer:
+    """One sample and the place it has in this key's export."""
+
+    take: Take
+    lovel: int
+    hivel: int
+    position: int
+
+
+@dataclass(frozen=True)
+class InstrumentZone:
+    """One root note and the MIDI keys and layers that use it."""
+
+    root_note: int
+    lokey: int
+    hikey: int
+    layers: tuple[InstrumentLayer, ...]
+
+
+@dataclass(frozen=True)
+class InstrumentDescription:
+    """The plain-Python answer for zones, round robins and velocity layers."""
+
+    export_mode: str
+    zones: tuple[InstrumentZone, ...]
+
+    def slices_for(self, key: int, velocity: int = 127) -> list[Take]:
+        """Return the takes that can play for a key and velocity, in play order."""
+        for zone in self.zones:
+            if not zone.lokey <= key <= zone.hikey:
+                continue
+            if self.export_mode == "round-robin":
+                return [layer.take for layer in zone.layers]
+            return [layer.take for layer in zone.layers
+                    if layer.lovel <= velocity <= layer.hivel]
+        return []
+
+
+def describe_instrument(
+    takes: list[Take],
+    mode: str,
+    export_mode: str = EXPORT_MODE,
+) -> InstrumentDescription:
+    """Work out once what zones and take positions an instrument has."""
+    by_pitch = group_by_pitch(takes, export_mode)
+    zones = key_zones(list(by_pitch), mode)
+    instrument_zones = []
+    for pitch, group in by_pitch.items():
+        lo, hi = zones[pitch]
+        vel_bounds = velocity_ranges(len(group))
+        layers = tuple(
+            InstrumentLayer(take=t, lovel=lovel, hivel=hivel, position=position)
+            for position, (t, (lovel, hivel)) in enumerate(zip(group, vel_bounds), start=1)
+        )
+        instrument_zones.append(InstrumentZone(pitch, lo, hi, layers))
+    return InstrumentDescription(export_mode, tuple(instrument_zones))
+
+
 def write_sfz(
     path: Path,
     takes: list[Take],
     mode: str,
     export_mode: str = EXPORT_MODE,
     ampeg_release_s: float = AMPEG_RELEASE_S,
+    instrument: InstrumentDescription | None = None,
 ) -> None:
     """Write a plain SFZ instrument: one <group> per root note, one opcode per
     line, CRLF line endings, and sample paths that are bare filenames, so they
     resolve from the .sfz file's own folder. No comments, <control> or
     default_path, for the widest player compatibility (sforzando, sfizz,
     SFZ Studio and other mobile players)."""
-    by_pitch = group_by_pitch(takes, export_mode)
-    zones = key_zones(list(by_pitch), mode)
+    instrument = instrument or describe_instrument(takes, mode, export_mode)
     lines = []
-    for pitch, group in by_pitch.items():
-        lo, hi = zones[pitch]
-        lines += ["<group>", f"lokey={lo}", f"hikey={hi}", f"pitch_keycenter={pitch}",
+    for zone in instrument.zones:
+        lines += ["<group>", f"lokey={zone.lokey}", f"hikey={zone.hikey}",
+                  f"pitch_keycenter={zone.root_note}",
                   f"ampeg_release={ampeg_release_s:g}"]
-        if export_mode == "round-robin" and len(group) > 1:
-            lines.append(f"seq_length={len(group)}")
-        vel_bounds = velocity_ranges(len(group))
-        for pos, (t, (lovel, hivel)) in enumerate(zip(group, vel_bounds), start=1):
-            lines += ["<region>", f"sample={t.filename}"]
-            if export_mode == "velocity":
-                lines += [f"lovel={lovel}", f"hivel={hivel}"]
-            elif len(group) > 1:
-                lines.append(f"seq_position={pos}")
+        if instrument.export_mode == "round-robin" and len(zone.layers) > 1:
+            lines.append(f"seq_length={len(zone.layers)}")
+        for layer in zone.layers:
+            lines += ["<region>", f"sample={layer.take.filename}"]
+            if instrument.export_mode == "velocity":
+                lines += [f"lovel={layer.lovel}", f"hivel={layer.hivel}"]
+            elif len(zone.layers) > 1:
+                lines.append(f"seq_position={layer.position}")
     path.write_bytes("".join(f"{line}\r\n" for line in lines).encode("ascii"))
 
 
@@ -111,16 +170,15 @@ def write_sampler_map(
     export_mode: str = EXPORT_MODE,
     ampeg_release_s: float = AMPEG_RELEASE_S,
     naming: str = NOTE_NAMING,
+    instrument: InstrumentDescription | None = None,
 ) -> None:
     """Write the same zones and round-robin or velocity groups as JSON."""
-    by_pitch = group_by_pitch(takes, export_mode)
-    zones = key_zones(list(by_pitch), mode)
+    instrument = instrument or describe_instrument(takes, mode, export_mode)
     zone_list = []
-    for pitch, group in by_pitch.items():
-        lo, hi = zones[pitch]
+    for zone in instrument.zones:
         entries = []
-        vel_bounds = velocity_ranges(len(group))
-        for pos, (t, (lovel, hivel)) in enumerate(zip(group, vel_bounds), start=1):
+        for layer in zone.layers:
+            t = layer.take
             entry = {
                 "sample": t.filename,
                 "take_rank": t.take_rank,
@@ -131,27 +189,27 @@ def write_sampler_map(
             if t.shift:
                 entry["filled_from"] = t.filled_from
                 entry["fill_shift_semitones"] = t.shift
-            if export_mode == "velocity":
-                entry["lovel"] = lovel
-                entry["hivel"] = hivel
+            if instrument.export_mode == "velocity":
+                entry["lovel"] = layer.lovel
+                entry["hivel"] = layer.hivel
             else:
-                entry["seq_position"] = pos
+                entry["seq_position"] = layer.position
             entries.append(entry)
-        prefix = "velocity_layer" if export_mode == "velocity" else "round_robin"
+        prefix = "velocity_layer" if instrument.export_mode == "velocity" else "round_robin"
         zone_list.append({
-            "root_note": pitch,
-            "root_name": midi_to_note_name(pitch, naming),
-            "lokey": lo,
-            "hikey": hi,
-            "export_mode": export_mode,
-            f"{prefix}_count": len(group),
-            "velocity_layers" if export_mode == "velocity" else "round_robin": entries,
+            "root_note": zone.root_note,
+            "root_name": midi_to_note_name(zone.root_note, naming),
+            "lokey": zone.lokey,
+            "hikey": zone.hikey,
+            "export_mode": instrument.export_mode,
+            f"{prefix}_count": len(zone.layers),
+            "velocity_layers" if instrument.export_mode == "velocity" else "round_robin": entries,
         })
     label = "Ableton (MIDI 60 = C3)" if naming == "ableton" else "Standard (MIDI 60 = C4)"
     path.write_text(json.dumps({
         "version": __version__, "schema_version": SCHEMA_VERSION,
         "source": source, "sample_rate": sr, "zone_mode": mode,
-        "export_mode": export_mode, "ampeg_release_s": ampeg_release_s,
+        "export_mode": instrument.export_mode, "ampeg_release_s": ampeg_release_s,
         "note_naming": label, "zones": zone_list,
     }, indent=2) + "\n", encoding="utf-8")
 
